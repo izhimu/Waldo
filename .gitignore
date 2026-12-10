@@ -1,0 +1,6 @@
+/target
+Cargo.lock
+waldo.toml
+*.jsonl
+.env
+.env.*

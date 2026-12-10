@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Build a native macOS Waldo.app bundle (supports Apple Silicon, Intel, or Universal binary).
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "$ROOT_DIR"
+
+TARGET="${1:-}"
+if [[ -n "$TARGET" ]]; then
+  cargo build --release --target "$TARGET"
+  BIN_PATH="target/$TARGET/release/waldo"
+else
+  cargo build --release
+  BIN_PATH="target/release/waldo"
+fi
+
+APP_DIR="target/macos/Waldo.app"
+rm -rf "$APP_DIR"
+mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+
+cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/waldo"
+chmod +x "$APP_DIR/Contents/MacOS/waldo"
+cp "packaging/macos/Info.plist" "$APP_DIR/Contents/Info.plist"
+
+if command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
+  ICONSET_DIR="$(mktemp -d)/AppIcon.iconset"
+  mkdir -p "$ICONSET_DIR"
+  for sz in 16 32 128 256; do
+    sips -z "$sz" "$sz" "assets/icon.png" --out "$ICONSET_DIR/icon_${sz}x${sz}.png" >/dev/null
+    sz2=$((sz * 2))
+    sips -z "$sz2" "$sz2" "assets/icon.png" --out "$ICONSET_DIR/icon_${sz}x${sz}@2x.png" >/dev/null
+  done
+  iconutil -c icns "$ICONSET_DIR" -o "$APP_DIR/Contents/Resources/AppIcon.icns"
+fi
+
+echo "Built macOS bundle: $APP_DIR"

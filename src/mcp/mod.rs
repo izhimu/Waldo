@@ -1,0 +1,291 @@
+pub mod http;
+pub mod stdio;
+
+use crate::audit::{AuditLogger, compact_audit_arguments};
+use crate::config::SecurityMode;
+use crate::tools::{ToolDescriptor, ToolOutput, ToolRegistry};
+use serde::{Deserialize, Serialize, Serializer};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::time::Instant;
+
+pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+
+#[derive(Debug, Deserialize)]
+pub struct JsonRpcRequest {
+    pub jsonrpc: String,
+    #[serde(default)]
+    pub id: Option<Value>,
+    pub method: String,
+    #[serde(default)]
+    pub params: Option<Value>,
+}
+
+/// Strongly-typed JSON-RPC result payload serialized directly to wire bytes without building
+/// an intermediate `serde_json::Value` DOM tree for large `ToolOutput` or `ToolDescriptor` lists.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum RpcResultPayload {
+    ToolOutput(ToolOutput),
+    ToolsList {
+        #[serde(serialize_with = "serialize_arc_descriptors")]
+        tools: Arc<[ToolDescriptor]>,
+    },
+    Json(Value),
+}
+
+fn serialize_arc_descriptors<S: Serializer>(
+    tools: &Arc<[ToolDescriptor]>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    tools.as_ref().serialize(serializer)
+}
+
+#[derive(Debug, Serialize)]
+pub struct JsonRpcResponse {
+    pub jsonrpc: &'static str,
+    pub id: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<RpcResultPayload>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<JsonRpcError>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct JsonRpcError {
+    pub code: i64,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+}
+
+impl JsonRpcResponse {
+    pub fn ok(id: Value, result: Value) -> Self {
+        Self {
+            jsonrpc: "2.0",
+            id,
+            result: Some(RpcResultPayload::Json(result)),
+            error: None,
+        }
+    }
+
+    pub fn ok_payload(id: Value, payload: RpcResultPayload) -> Self {
+        Self {
+            jsonrpc: "2.0",
+            id,
+            result: Some(payload),
+            error: None,
+        }
+    }
+
+    pub fn err(id: Value, code: i64, message: impl Into<String>) -> Self {
+        Self {
+            jsonrpc: "2.0",
+            id,
+            result: None,
+            error: Some(JsonRpcError {
+                code,
+                message: message.into(),
+                data: None,
+            }),
+        }
+    }
+}
+
+pub struct McpDispatcher {
+    tools: Arc<ToolRegistry>,
+    audit: Arc<AuditLogger>,
+}
+
+impl McpDispatcher {
+    pub fn new(tools: Arc<ToolRegistry>, audit: Arc<AuditLogger>) -> Self {
+        Self { tools, audit }
+    }
+
+    pub fn tool_names(&self) -> Vec<String> {
+        self.tools.list().iter().map(|t| t.name.clone()).collect()
+    }
+
+    pub fn security_mode(&self) -> SecurityMode {
+        self.tools.security_mode()
+    }
+
+    pub fn clear_session(&self, session_id: &str) {
+        self.tools.clear_session(session_id);
+    }
+
+    /// Handle a single JSON-RPC message. Returns `None` for notifications (no `id`).
+    pub async fn handle_request(
+        &self,
+        req: JsonRpcRequest,
+        session_id: Option<&str>,
+    ) -> Option<JsonRpcResponse> {
+        self.handle_request_with_client(req, session_id, None).await
+    }
+
+    /// Handle a single JSON-RPC message with an optional authenticated client identifier.
+    pub async fn handle_request_with_client(
+        &self,
+        req: JsonRpcRequest,
+        session_id: Option<&str>,
+        client_id: Option<&str>,
+    ) -> Option<JsonRpcResponse> {
+        let Some(id) = req.id else {
+            // Notification (e.g. `notifications/initialized`, `notifications/cancelled`)
+            tracing::debug!(method = %req.method, "Received MCP notification");
+            return None;
+        };
+
+        if req.jsonrpc != "2.0" {
+            return Some(JsonRpcResponse::err(
+                id,
+                -32600,
+                "Invalid Request: jsonrpc must be '2.0'",
+            ));
+        }
+
+        let response = match req.method.as_str() {
+            "initialize" => self.handle_initialize(id, req.params),
+            "ping" => JsonRpcResponse::ok(id, json!({})),
+            "tools/list" => self.handle_tools_list(id, client_id),
+            "tools/call" => {
+                self.handle_tools_call(id, req.params, session_id, client_id)
+                    .await
+            }
+            "resources/list" => JsonRpcResponse::ok(id, json!({ "resources": [] })),
+            "prompts/list" => JsonRpcResponse::ok(id, json!({ "prompts": [] })),
+            method => JsonRpcResponse::err(id, -32601, format!("Method not found: {method}")),
+        };
+
+        Some(response)
+    }
+
+    fn handle_initialize(&self, id: Value, params: Option<Value>) -> JsonRpcResponse {
+        let requested_version = params
+            .as_ref()
+            .and_then(|p| p.get("protocolVersion"))
+            .and_then(|v| v.as_str());
+
+        let negotiated_version = requested_version
+            .filter(|v| SUPPORTED_PROTOCOL_VERSIONS.contains(v))
+            .unwrap_or(DEFAULT_PROTOCOL_VERSION);
+
+        JsonRpcResponse::ok(
+            id,
+            json!({
+                "protocolVersion": negotiated_version,
+                "capabilities": {
+                    "tools": {
+                        "listChanged": false
+                    }
+                },
+                "serverInfo": {
+                    "name": "waldo",
+                    "version": env!("CARGO_PKG_VERSION")
+                },
+                "instructions": "Waldo remote-to-local MCP server with isolated local workspaces and per-workspace security boundaries. When the user has not specified a workspace (or when multiple workspaces exist), call `list_workspaces` first. If multiple workspaces are available and none is active for this session, present them to the user using a graphical interactive multiple-choice question UI tool (showing each workspace's alias, path, and securityMode), then call `select_workspace` (or pass `workspace` on tool calls)."
+            }),
+        )
+    }
+
+    fn handle_tools_list(&self, id: Value, client_id: Option<&str>) -> JsonRpcResponse {
+        JsonRpcResponse::ok_payload(
+            id,
+            RpcResultPayload::ToolsList {
+                tools: self.tools.list_for_client(client_id),
+            },
+        )
+    }
+
+    async fn handle_tools_call(
+        &self,
+        id: Value,
+        params: Option<Value>,
+        session_id: Option<&str>,
+        client_id: Option<&str>,
+    ) -> JsonRpcResponse {
+        let Some(Value::Object(mut map)) = params else {
+            return JsonRpcResponse::err(id, -32602, "Invalid params: missing params object");
+        };
+
+        let Some(Value::String(tool_name)) = map.remove("name") else {
+            return JsonRpcResponse::err(id, -32602, "Invalid params: missing tool `name`");
+        };
+
+        // Take ownership of `arguments` directly from `map` without deep-cloning large payloads.
+        let arguments = map
+            .remove("arguments")
+            .unwrap_or_else(|| Value::Object(Default::default()));
+
+        if !self.tools.is_enabled_for_client(&tool_name, client_id)
+            && !self.tools.is_enabled(&tool_name)
+        {
+            let audit_args = compact_audit_arguments(&arguments);
+            self.audit
+                .record_compacted_with_client(
+                    session_id,
+                    client_id,
+                    &tool_name,
+                    audit_args,
+                    "denied",
+                    0,
+                    Some("tool not enabled"),
+                )
+                .await;
+            return JsonRpcResponse::err(
+                id,
+                -32602,
+                format!("Tool '{tool_name}' is not enabled on this server"),
+            );
+        }
+
+        let mut audit_args = compact_audit_arguments(&arguments);
+        let multi_ws = self.tools.workspace_count() > 1;
+        let started = Instant::now();
+        match self
+            .tools
+            .call_detailed_with_context(&tool_name, arguments, session_id, client_id)
+            .await
+        {
+            Ok(outcome) => {
+                if multi_ws
+                    && let Some(ref ws_alias) = outcome.workspace_alias
+                    && let Value::Object(ref mut m) = audit_args
+                    && !m.contains_key("workspace")
+                {
+                    m.insert("workspace".to_string(), Value::String(ws_alias.clone()));
+                }
+                let duration_ms = started.elapsed().as_millis();
+                self.audit
+                    .record_compacted_with_client(
+                        session_id,
+                        client_id,
+                        &tool_name,
+                        audit_args,
+                        outcome.audit_status,
+                        duration_ms,
+                        outcome.audit_error.as_deref(),
+                    )
+                    .await;
+                JsonRpcResponse::ok_payload(id, RpcResultPayload::ToolOutput(outcome.output))
+            }
+            Err(err) => {
+                let duration_ms = started.elapsed().as_millis();
+                let msg = err.to_string();
+                self.audit
+                    .record_compacted_with_client(
+                        session_id,
+                        client_id,
+                        &tool_name,
+                        audit_args,
+                        "internal_error",
+                        duration_ms,
+                        Some(&msg),
+                    )
+                    .await;
+                JsonRpcResponse::err(id, -32603, msg)
+            }
+        }
+    }
+}

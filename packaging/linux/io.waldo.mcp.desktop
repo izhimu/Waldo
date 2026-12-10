@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Waldo
+GenericName=Remote-to-Local MCP Server
+Comment=Secure remote-to-local AI MCP sandbox bridge and OAuth 2.1 console
+Exec=waldo
+Icon=io.waldo.mcp
+Terminal=false
+Categories=Development;Utility;
+StartupWMClass=io.waldo.mcp
+Keywords=MCP;AI;OAuth;Sandbox;Waldo;

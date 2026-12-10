@@ -1,0 +1,232 @@
+<p align="center">
+  <img src="assets/logo.svg" width="76" height="76" alt="Waldo Logo" />
+</p>
+
+# Waldo
+
+[![最新正式版](https://img.shields.io/github/v/release/izhimu/Waldo?label=Release)](https://github.com/izhimu/Waldo/releases/latest)
+[![构建与测试](https://img.shields.io/github/actions/workflow/status/izhimu/Waldo/ci-release.yml?label=CI)](https://github.com/izhimu/Waldo/actions/workflows/ci-release.yml)
+[![支持 Linux、macOS 和 Windows](https://img.shields.io/badge/Platforms-Linux%20%7C%20macOS%20%7C%20Windows-455a64)](#安装与快速开始)
+[![MIT License](https://img.shields.io/badge/License-MIT-2563eb)](Cargo.toml)
+
+安全、合规、受控地将 **Gemini、ChatGPT、Muse** 等云端 AI 平台接入本地电脑，让远端模型在明确的工作区沙箱与权限边界内完成文件检索、精准编辑与受控命令执行。
+
+Waldo 基于 **Rust** 与 **CPUI** 构建，通过 **单一可执行文件（原生桌面控制台 + 托盘常驻 + 无头服务端 + Stdio CLI）**，配合 **OAuth 2.1 + PKCE 本机实时批准**、**多工作区隔离**与 **JSONL 审计日志**，实现零长效静态密钥的本地远程 MCP（Model Context Protocol）接入。
+
+[主要功能](#主要功能) · [系统架构](#系统架构) · [工具集设计](#工具集设计) · [安装与快速开始](#安装与快速开始) · [安全与合规边界](#安全与合规边界) · [从源码开发](#从源码开发) · [路线图](#路线图) · [参与贡献](#参与贡献)
+
+> [!NOTE]
+> Waldo 源自科幻经典中用于远程精密操控的机械手 *Waldo*。当前 `v0.1.0` 已完整实现 Streamable HTTP / Stdio 双传输、内置 OAuth 2.1 + PKCE 授权网关、多工作区按客户端隔离、参考 `pi-agent` 的 10 项核心工具、全量集成测试与跨平台原生桌面控制台；请求限流与高危操作二次确认见[路线图](#路线图)。
+
+## 主要功能
+
+- **零静态密钥的 OAuth 2.1 + PKCE 授权闸门**
+  - 默认启用 **OAuth 2.1 + PKCE (`S256`) + 6 位一次性动态配对码 + 本机实时批准**，无需提前配置或记忆长效管理员口令，也不暴露个人订阅凭证。
+  - 完整实现 RFC 9728（Protected Resource Metadata）、RFC 8414（Authorization Server Metadata）自动发现与可选的 RFC 7591 动态客户端注册，支持签发、轮换与随时吊销短期 Access / Refresh Token。
+  - 同时兼容静态 Bearer Token（`WALDO_AUTH_TOKEN`）与纯本地 `Stdio` 模式，便于 CLI 脚本与桌面客户端直连。
+- **多工作区沙箱与按客户端权限隔离**
+  - 通过 `[[workspaces]]` 与桌面端「工作区」视图管理多个本地根目录，每个工作区可独立配置权限预设（`read-only` / `workspace-write` / `full`）与 **Git 仓库写保护**（`require_git_repo_for_write`）。
+  - 支持 `[client_workspaces]` 按 OAuth 客户端分配可访问的工作区子集；模型会话通过 `list_workspaces` 与 `select_workspace` 在授权范围内绑定当前工作区，避免跨项目误操作。
+  - 内置规范化路径解析与符号链接逃逸拦截，默认自动屏蔽 `.env`、`.env.*`、`.ssh`、`.aws`、`.gnupg`、`*.pem`、`*.key`、`.git/config` 等高敏路径，并支持自定义 `denied_globs`。
+- **参考 `pi-agent` 的极简高效工具集**
+  - 按权限划分只读探索、文件修改与受控命令执行三组核心工具，内置统一输出截断保护（默认 `2000 行 / 50KB`），避免大文件或长日志撑爆云端模型上下文。
+  - 原生复用 ripgrep 生态 crate（`ignore`、`grep-searcher`、`grep-regex`）实现尊重 `.gitignore` 的高性能本地搜索；`write` / `edit` 采用同路径串行写入锁防止并发覆盖。
+- **结构化审计与原生桌面控制台（Linux / macOS / Windows）**
+  - 每次远端会话、工具调用、修改 Diff 与沙箱拦截均记录为结构化 **JSONL 审计日志**，可在桌面端「活动记录」按全部 / 写入变更 / 拦截异常实时搜索与抽屉详情追溯。
+  - 桌面端基于纯 CPU 渲染的 **CPUI** 构建，零 GPU 依赖、静默驻留零开销，关闭主窗口后自动收起至系统托盘（Linux 采用纯 D-Bus `StatusNotifierItem`，无 GTK 依赖）。
+  - 内置浅色 / 深色双主题（`Mod+D`）、简体中文 / English 双语实时切换（`Mod+L`）、全局命令面板（`Mod+K`）与 `Mod+1..5` / `Mod+,` 键盘导航，并支持 `WALDO_REDUCE_MOTION=1` 减弱动效。
+
+## 系统架构
+
+```mermaid
+flowchart LR
+    Platform["远端 AI 平台\n(Gemini / ChatGPT / Muse)"]
+    Tunnel["HTTPS 暴露层\n(Cloudflare Tunnel / Tailscale / 反向代理)"]
+    Server["Waldo MCP 网关\n(Streamable HTTP + OAuth 2.1 / Stdio)"]
+    Guard["安全与合规护栏\n(多工作区边界 · 敏感路径屏蔽 · 命令黑名单 · 审计)"]
+    Tools["本地工具执行层\n(workspaces · read · ls · find · grep · write · edit · bash/powershell)"]
+
+    Platform -- "MCP over HTTPS\n(OAuth 2.1 / Bearer)" --> Tunnel
+    Tunnel --> Server
+    Server --> Guard
+    Guard --> Tools
+```
+
+Waldo 原生支持两种传输模式：
+1. **Remote HTTP 模式（默认）**：监听本地回环（默认 `127.0.0.1:8787`），通过 `/mcp` 提供 MCP Streamable HTTP（兼容 SSE）与 `/health` 健康检查，配合 Cloudflare Tunnel、Tailscale Funnel 或反向代理安全暴露给云端 AI 平台。
+2. **Stdio 模式**：通过 `waldo serve --transport stdio` 供本地桌面端或 CLI MCP 客户端直接拉起。
+
+## 工具集设计
+
+工具语义与输出保护参考 `pi-agent` 经过实战验证的工具体系，除工作区发现工具外，其余工具均按工作区的 `mode` 与 `[tools].enabled` 自动启用或禁用：
+
+| 分组 | 工具名 | 功能说明 | 安全边界与输出保护 |
+| --- | --- | --- | --- |
+| **工作区会话** | `list_workspaces` / `select_workspace` | 列出当前客户端已授权工作区，并绑定会话默认工作区 | 按 `[client_workspaces]` 过滤授权列表；支持单次调用通过 `workspace` 参数显式指定目标工作区。 |
+| **只读探索** | `read` | 分页读取文本文件（1-indexed `offset` / `limit`）并支持常见图片返回 | 头部截断：最多 2000 行或 50KB；敏感路径强制拒绝。 |
+| **只读探索** | `ls` | 列出目录内容（按字母排序，目录带 `/` 后缀，包含隐藏文件） | 最多 500 条或 50KB，自动遵循工作区路径沙箱。 |
+| **只读探索** | `find` | 按 glob 模式查找文件，默认尊重 `.gitignore` | 基于 `ignore` 高速遍历，最多 1000 条或 50KB。 |
+| **只读探索** | `grep` | 按正则或字面量检索文件内容，支持上下文行与文件过滤 | 基于 `grep-searcher`，最多 100 条匹配或 50KB，单行超 500 字符截断。 |
+| **文件修改** | `write` | 创建新文件或完整覆写文件，自动创建缺失的父目录 | 需开启 `workspace-write` / `full`；支持 Git 仓库写保护与同路径串行队列锁。 |
+| **文件修改** | `edit` | 精准文本替换，支持单次提交多个互不重叠修改并返回 Unified Diff | 基于原文件一次性匹配，要求 `oldText` 唯一且不重叠；受同路径串行锁保护。 |
+| **命令执行** | `bash` / `powershell` | 在 Linux / macOS 执行 `bash`，或在 Windows 执行 `powershell`（UTF-8） | 仅 `full` 模式开启；受 `denied_command_patterns` 过滤，尾部截断（2000 行 / 50KB），完整输出落盘供 `read` 查阅，超时强杀进程树。 |
+
+<details>
+<summary>权限预设与默认启用工具对照</summary>
+
+| 权限预设 (`mode`) | 默认启用工具 | 适用场景 |
+| --- | --- | --- |
+| `read-only`（默认） | `list_workspaces`, `select_workspace`, `read`, `ls`, `find`, `grep` | 安全浏览、代码审计、问题排查（零本地修改风险） |
+| `workspace-write` | 只读工具 + `write`, `edit` | 受控代码修改（配合 `require_git_repo_for_write = true` 可随时 `git diff` / 回滚） |
+| `full` | 读写工具 + `bash`（Windows 为 `powershell`） | 需远端协助运行编译、测试等本地命令的工作区 |
+
+</details>
+
+## 安装与快速开始
+
+### 1. 下载或安装
+
+前往 [GitHub Releases](https://github.com/izhimu/Waldo/releases) 下载对应平台产物（或按[从源码开发](#从源码开发)自行编译）：
+
+| 平台与架构 | 发行包与启动方式 |
+| --- | --- |
+| **Linux**（`x86_64`） | 解压 `waldo-linux-x86_64.tar.gz` 后直接运行 `./waldo`；配套桌面入口文件 `io.waldo.mcp.desktop` 与图标 `icon.png`。 |
+| **macOS**（Apple Silicon / Intel） | 解压 `waldo-macos-aarch64.app.zip` 或 `waldo-macos-x86_64.app.zip`，将 `Waldo.app` 拖入「应用程序」；CLI 路径为 `/Applications/Waldo.app/Contents/MacOS/waldo`。 |
+| **Windows**（`x64`） | 解压 `waldo-windows-x86_64.zip` 后双击 `waldo.exe` 启动桌面端（Release 模式无黑框控制台，在终端带参数运行时自动挂载父控制台输出）。 |
+
+### 2. 启动桌面控制台并暴露 HTTPS 隧道
+
+首次直接运行 `waldo` 时，会在系统用户目录自动完成配置与零静态密钥 OAuth 2.1 初始化，并打开 5 页签原生桌面控制台（**概览 / 工作区 / 活动记录 / 访问与授权 / 设置**）：
+
+```sh
+# 启动原生桌面控制台（默认监听 127.0.0.1:8787）
+waldo
+
+# 在另一个终端使用 Cloudflare Tunnel（或 Tailscale / 反向代理）暴露 HTTPS
+cloudflared tunnel --url http://127.0.0.1:8787
+```
+
+> [!TIP]
+> 无桌面环境（如远程 Linux 服务器 / 容器）可运行 `waldo serve` 启动无头服务端，收到授权请求时终端会直接打印一次性 6 位动态配对码。
+
+### 3. 在远端 AI 平台完成 OAuth 2.1 配对
+
+1. 在远端 AI 平台（Gemini / ChatGPT / Muse 等）的「连接到自定义 MCP 服务器」弹窗中填入：
+   - **MCP 服务器网址**：`https://<你的隧道域名>/mcp`
+   - **OAuth 客户端 ID**：可在 Waldo「访问与授权」中新建或复制客户端 ID（默认纯 PKCE `S256` 免密钥；若平台表单强制要求 Client Secret，可按需生成）。
+2. 发起连接后，浏览器授权页会展示本次会话专属的 **6 位动态配对码**（如 `K7M-9P2`）。
+3. 本地 Waldo 桌面端自动从托盘唤起并置顶弹出**独立本机批准页**，集中展示客户端标识、回调来源、授权工作区与有效权限；核对配对码一致后点击**「确认配对码并批准」**，浏览器无需输入任何口令即可自动完成跳转并签发短期令牌。
+
+<details>
+<summary>跨平台持久化目录、CLI 自检与静态 Bearer / Stdio 用法</summary>
+
+#### 用户目录持久化位置
+
+| 操作系统 | 配置与自动凭证目录（`waldo.toml` / `secrets.json` / `ui.json`） | 审计日志目录（`audit.jsonl`） |
+| --- | --- | --- |
+| **Linux** | `~/.config/waldo/`（遵循 `$XDG_CONFIG_HOME`） | `~/.local/share/waldo/`（遵循 `$XDG_DATA_HOME`） |
+| **macOS** | `~/Library/Application Support/waldo/` | `~/Library/Application Support/waldo/` |
+| **Windows** | `%APPDATA%\waldo\` | `%LOCALAPPDATA%\waldo\` |
+
+#### 常用 CLI 子命令
+
+```sh
+waldo init                     # 在用户配置目录生成示例 waldo.toml（支持 -o/--output 与 --force）
+waldo check                    # 校验配置文件、工作区沙箱边界、启用工具与 OAuth/鉴权就绪状态
+waldo gui                      # 显式启动原生桌面控制台（支持 --bind / --mode / --root 覆盖）
+waldo serve                    # 启动无头 MCP 服务端（支持 --transport http|stdio）
+waldo serve --transport stdio  # 以 Stdio 模式供本地 MCP 客户端直接拉起
+```
+
+#### 多工作区与按客户端隔离示例（`waldo.toml`）
+
+```toml
+[[workspaces]]
+id = "waldo"
+alias = "Waldo"
+path = "/path/to/Waldo"
+mode = "workspace-write"
+require_git_repo_for_write = true
+
+[[workspaces]]
+id = "notes"
+alias = "Notes"
+path = "/path/to/Notes"
+mode = "read-only"
+
+[client_workspaces]
+waldo-gemini = ["waldo", "notes"]
+waldo-chatgpt = ["notes"]
+```
+
+完整配置说明见 [waldo.example.toml](waldo.example.toml)。如仅用于本地脚本直连，也可在「设置」或配置文件中使用环境变量 `WALDO_AUTH_TOKEN` 启用静态 Bearer Token。
+
+</details>
+
+## 安全与合规边界
+
+Waldo 严格定位于**个人或团队授权环境下的合规本地辅助工具**，使用时请遵守以下边界：
+
+1. **仅走官方 MCP 接入**：只通过各平台官方提供的自定义远程 MCP、官方 API 或官方 CLI 接入，不逆向网页接口、不提取或封装个人订阅 OAuth 凭证。
+2. **最小权限原则**：默认以 `read-only` 模式运行；开放写入权限时建议保留 `require_git_repo_for_write = true`，确保每次修改均可审阅和回滚。
+3. **敏感数据防护**：将私有代码库暴露给云端模型前，请确认远端平台已启用不用于模型训练的隐私/企业保护，并善用 `denied_globs` 阻断密钥与凭据外泄。
+4. **公网暴露禁令**：`allow_unauthenticated = true` 仅限本机 `127.0.0.1` 调试，严禁在公网隧道或非受信任网络中开启无鉴权模式。
+
+## 从源码开发
+
+### 运行桌面端与无头服务端
+
+```sh
+# 1. 运行带有原生桌面控制台的完整版（Linux 需预先安装 X11/Wayland 开发头文件）
+cargo run
+
+# 2. 仅运行或编译无头 CLI / HTTP 服务端（零 GUI 依赖）
+cargo run --no-default-features -- serve
+cargo build --release --no-default-features
+```
+
+> Linux 编译 GUI 版本需要：`pkg-config`、`libxkbcommon-dev`、`libwayland-dev`、`libx11-dev`。
+
+### 运行测试
+
+```sh
+cargo test
+```
+
+### 构建跨平台发行包
+
+仓库内置与 GitHub Actions 发布流水线一致的本地打包脚本（详见 [ci-release.yml](.github/workflows/ci-release.yml)）：
+
+- **macOS**：运行 `./packaging/macos/bundle-macos.sh`（可选传入目标三元组如 `aarch64-apple-darwin`），生成带 Retina `AppIcon.icns` 的 `target/macos/Waldo.app`。
+- **Windows**：在 PowerShell 中运行 `.\packaging\windows\package-windows.ps1`，生成包含 `waldo.exe`、`waldo.ico`、`waldo.example.toml` 与 `README.md` 的压缩包 `target/windows-dist/Waldo-<target>.zip`。
+- **Linux**：运行 `cargo build --release`，主二进制位于 `target/release/waldo`，配套桌面入口位于 [io.waldo.mcp.desktop](packaging/linux/io.waldo.mcp.desktop)。
+
+<details>
+<summary>核心技术栈</summary>
+
+- **语言与异步运行时**：Rust (2024 edition) + `tokio`
+- **HTTP 与 MCP 协议**：`axum` + `tower-http` + 自研轻量 MCP JSON-RPC 2.0 分发层（Streamable HTTP / SSE + Stdio）
+- **文件检索与 Diff**：`ignore`、`globset`、`grep-searcher`、`grep-regex`、`similar`
+- **桌面 GUI 与系统托盘**：`cpui`（纯 CPU 渲染）+ `tray-icon`（Linux `ksni` / Windows / macOS 原生托盘）
+- **配置与可观测性**：`serde`、`toml`、`clap`、`tracing`
+
+</details>
+
+## 路线图
+
+- [x] 工程脚手架与安全内核（路径沙箱、敏感路径屏蔽、串行写入锁、输出截断）
+- [x] 只读探索工具集（`read`、`ls`、`find`、`grep`）与完整单元测试
+- [x] 写入与受控执行工具集（`write`、`edit` Unified Diff、`bash` / `powershell` 超时清理）
+- [x] Streamable HTTP / Stdio 传输层与内置 OAuth 2.1 + PKCE（RFC 9728 / 8414 / 7591）
+- [x] 多工作区隔离（`[[workspaces]]` / `[client_workspaces]`）、JSONL 审计日志与端到端集成测试
+- [x] 跨平台 CPUI 原生桌面控制台（中英文双语、深浅主题、命令面板、系统托盘与独立配对批准页）
+- [ ] 请求限流（Rate Limit）与高危操作交互式二次确认
+- [ ] 主流远端 AI 平台（Gemini / ChatGPT / Muse）分步接入指南与界面截图文档
+
+## 参与贡献
+
+欢迎通过 [GitHub Issues](https://github.com/izhimu/Waldo/issues) 提交建议、反馈适配问题或参与开发。提交 Issue 时请附上操作系统、运行模式（GUI / `serve` / `stdio`）与复现步骤；**分享配置文件或 `audit.jsonl` 审计日志前请务必先脱敏**。
+
+## License
+
+本项目采用 [MIT License](Cargo.toml) 开源。

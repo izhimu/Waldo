@@ -1,0 +1,42 @@
+[package]
+name = "waldo"
+version = "0.1.0"
+edition = "2024"
+description = "Compliant remote-to-local MCP server inspired by pi-agent tools"
+license = "MIT"
+
+[features]
+default = ["gui"]
+gui = ["dep:cpui", "dep:tray-icon", "dep:png"]
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+cpui = { git = "https://github.com/DEEIX-AI/cpui", tag = "v0.2.1", optional = true }
+globset = "0.4"
+grep-regex = "0.1"
+grep-searcher = "0.1"
+ignore = "0.4"
+png = { version = "0.18", optional = true }
+rand = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+similar = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+# Linux 走 ksni（StatusNotifierItem，纯 D-Bus，无 GTK 依赖）；Windows/macOS 用原生后端
+tray-icon = { version = "0.28", default-features = false, features = ["ksni"], optional = true }
+toml = "0.8"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
