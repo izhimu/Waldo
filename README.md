@@ -5,7 +5,7 @@
 # Waldo
 
 [![最新正式版](https://img.shields.io/github/v/release/izhimu/Waldo?label=Release)](https://github.com/izhimu/Waldo/releases/latest)
-[![构建与测试](https://img.shields.io/github/actions/workflow/status/izhimu/Waldo/ci-release.yml?label=CI)](https://github.com/izhimu/Waldo/actions/workflows/ci-release.yml)
+[![构建与测试](https://img.shields.io/github/actions/workflow/status/izhimu/Waldo/ci.yml?label=CI)](https://github.com/izhimu/Waldo/actions/workflows/ci.yml)
 [![支持 Linux、macOS 和 Windows](https://img.shields.io/badge/Platforms-Linux%20%7C%20macOS%20%7C%20Windows-455a64)](#安装与快速开始)
 [![MIT License](https://img.shields.io/badge/License-MIT-2563eb)](Cargo.toml)
 
@@ -90,9 +90,9 @@ Waldo 原生支持两种传输模式：
 
 | 平台与架构 | 发行包与启动方式 |
 | --- | --- |
-| **Linux**（`x86_64`） | 解压 `waldo-linux-x86_64.tar.gz` 后直接运行 `./waldo`；配套桌面入口文件 `io.waldo.mcp.desktop` 与图标 `icon.png`。 |
-| **macOS**（Apple Silicon / Intel） | 解压 `waldo-macos-aarch64.app.zip` 或 `waldo-macos-x86_64.app.zip`，将 `Waldo.app` 拖入「应用程序」；CLI 路径为 `/Applications/Waldo.app/Contents/MacOS/waldo`。 |
-| **Windows**（`x64`） | 解压 `waldo-windows-x86_64.zip` 后双击 `waldo.exe` 启动桌面端（Release 模式无黑框控制台，在终端带参数运行时自动挂载父控制台输出）。 |
+| **Linux**（`x86_64` / `ARM64`） | 解压 `waldo-<version>-linux-x86_64.tar.gz`（或 `aarch64.tar.gz`）后直接运行 `./waldo`；配套桌面入口文件 `io.waldo.mcp.desktop` 与图标 `icon.png`。 |
+| **macOS**（Apple Silicon / Intel） | 打开 `waldo-<version>-macos-aarch64.dmg` 或 `waldo-<version>-macos-x86_64.dmg`，将 `Waldo.app` 拖入「应用程序」；CLI 路径为 `/Applications/Waldo.app/Contents/MacOS/waldo`。 |
+| **Windows**（`x64`） | 解压 `waldo-<version>-windows-x86_64.zip` 后双击 `waldo.exe` 启动桌面端（Release 模式无黑框控制台，在终端带参数运行时自动挂载父控制台输出）。 |
 
 ### 2. 启动桌面控制台并暴露 HTTPS 隧道
 
@@ -195,7 +195,7 @@ cargo test
 
 ### 构建跨平台发行包
 
-仓库内置与 GitHub Actions 发布流水线一致的本地打包脚本（详见 [ci-release.yml](.github/workflows/ci-release.yml)）：
+仓库内置与 GitHub Actions 发布流水线一致的本地打包脚本（详见 [release.yml](.github/workflows/release.yml) 与 [ci.yml](.github/workflows/ci.yml)）：
 
 - **macOS**：运行 `./packaging/macos/bundle-macos.sh`（可选传入目标三元组如 `aarch64-apple-darwin`），生成带 Retina `AppIcon.icns` 的 `target/macos/Waldo.app`。
 - **Windows**：在 PowerShell 中运行 `.\packaging\windows\package-windows.ps1`，生成包含 `waldo.exe`、`waldo.ico`、`waldo.example.toml` 与 `README.md` 的压缩包 `target/windows-dist/Waldo-<target>.zip`。

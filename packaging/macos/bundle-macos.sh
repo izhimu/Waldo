@@ -33,4 +33,9 @@ if command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
   iconutil -c icns "$ICONSET_DIR" -o "$APP_DIR/Contents/Resources/AppIcon.icns"
 fi
 
+if command -v codesign >/dev/null 2>&1; then
+  codesign --force --sign - "$APP_DIR"
+  codesign --verify --strict "$APP_DIR"
+fi
+
 echo "Built macOS bundle: $APP_DIR"

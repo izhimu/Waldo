@@ -1,0 +1,218 @@
+name: Release Waldo packages
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['release/*']
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
+
+jobs:
+  version:
+    runs-on: ubuntu-22.04
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - id: version
+        run: |
+          tag=$(awk -F' *= *' '/^\[package\]/{in_pkg=1; next} /^\[/{in_pkg=0} in_pkg && $1=="version"{gsub(/"/, "", $2); print "v"$2; exit}' Cargo.toml)
+          [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then test "$GITHUB_REF_NAME" = "$tag"; fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  linux:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            arch: x86_64
+          - runner: ubuntu-22.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      RELEASE_TAG: ${{ needs.version.outputs.tag }}
+      RELEASE_ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libfontconfig1-dev \
+            libwayland-dev libxcb1-dev libx11-dev libxkbcommon-dev libxkbcommon-x11-dev
+          rustup update stable --no-self-update
+      - name: Run unit, integration, and headless checks
+        run: |
+          test "$(uname -m)" = "$RELEASE_ARCH"
+          cargo test
+          cargo check --no-default-features
+      - name: Build and verify Linux release archive
+        run: |
+          version="${RELEASE_TAG#v}"
+          cargo build --release
+          bundle="waldo-${version}-linux-${RELEASE_ARCH}"
+          stage="$RUNNER_TEMP/$bundle"
+          rm -rf "$stage"
+          mkdir -p "$stage" target/dist
+          install -m755 target/release/waldo "$stage/waldo"
+          strip --strip-unneeded "$stage/waldo"
+          test "$("$stage/waldo" --version)" = "waldo ${version}"
+          cp waldo.example.toml README.md assets/icon.png assets/logo.svg packaging/linux/io.waldo.mcp.desktop "$stage/"
+          tar -czf "target/dist/${bundle}.tar.gz" -C "$RUNNER_TEMP" "$bundle"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: waldo-linux-${{ matrix.arch }}
+          path: target/dist/waldo-*.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+
+  macos:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: aarch64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      RELEASE_TAG: ${{ needs.version.outputs.tag }}
+      RELEASE_ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Update Rust toolchain
+        run: rustup update stable --no-self-update
+      - name: Run unit, integration, and headless checks
+        run: |
+          cargo test
+          cargo check --no-default-features
+      - name: Build macOS app bundle and disk image
+        run: |
+          version="${RELEASE_TAG#v}"
+          chmod +x packaging/macos/bundle-macos.sh
+          ./packaging/macos/bundle-macos.sh
+          mkdir -p target/dist
+          stage="$RUNNER_TEMP/waldo-dmg"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          cp -R target/macos/Waldo.app "$stage/Waldo.app"
+          ln -s /Applications "$stage/Applications"
+          dmg="target/dist/waldo-${version}-macos-${RELEASE_ARCH}.dmg"
+          hdiutil create -quiet -format UDZO -volname Waldo -srcfolder "$stage" "$dmg"
+          hdiutil verify "$dmg"
+      - name: Test mounted application
+        run: |
+          set -E
+          trap 'echo "::error::DMG validation failed at line $LINENO ($BASH_COMMAND)"' ERR
+          version="${RELEASE_TAG#v}"
+          dmg="target/dist/waldo-${version}-macos-${RELEASE_ARCH}.dmg"
+          volume="$RUNNER_TEMP/waldo-volume"
+          hdiutil attach -readonly -nobrowse -mountpoint "$volume" "$dmg"
+          trap 'hdiutil detach "$volume"' EXIT
+          app="$volume/Waldo.app"
+          codesign --verify --strict "$app"
+          test "$("$app/Contents/MacOS/waldo" --version)" = "waldo ${version}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: waldo-macos-${{ matrix.arch }}
+          path: target/dist/waldo-*.dmg
+          compression-level: 0
+          if-no-files-found: error
+
+  windows:
+    needs: version
+    runs-on: windows-2025
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      RELEASE_TAG: ${{ needs.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Update Rust toolchain
+        run: rustup update stable --no-self-update
+      - name: Run unit, integration, and headless checks
+        run: |
+          cargo test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo check --no-default-features
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build and verify Windows portable archive
+        run: |
+          $version = $env:RELEASE_TAG.Substring(1)
+          ./packaging/windows/package-windows.ps1 -Target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path "target/dist" | Out-Null
+          $zip = "target/dist/waldo-$version-windows-x86_64.zip"
+          Copy-Item "target/windows-dist/Waldo-x86_64-pc-windows-msvc.zip" $zip -Force
+          $extract = "$env:RUNNER_TEMP/Waldo-Portable"
+          if (Test-Path $extract) { Remove-Item -Recurse -Force $extract }
+          Expand-Archive -LiteralPath $zip -DestinationPath $extract
+          foreach ($f in @("waldo.exe", "waldo.ico", "waldo.example.toml", "README.md")) {
+            if (!(Test-Path "$extract/$f")) { throw "Missing packaged file: $f" }
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: waldo-windows-x86_64
+          path: target/dist/waldo-*.zip
+          compression-level: 0
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [linux, macos, windows]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: waldo-*
+          path: dist
+          merge-multiple: true
+      - name: Publish to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          version=${RELEASE_TAG#v}
+          base="dist/waldo-$version"
+          packages=(
+            "$base-windows-x86_64.zip"
+            "$base-macos-aarch64.dmg"
+            "$base-macos-x86_64.dmg"
+            "$base-linux-x86_64.tar.gz"
+            "$base-linux-aarch64.tar.gz"
+          )
+          for file in "${packages[@]}"; do test -s "$file"; done
+          notes=(--generate-notes)
+          if [[ -f CHANGELOG.md ]]; then
+            notes_file="$RUNNER_TEMP/waldo-release-notes.md"
+            awk -v version="$version" '/^## / { if (active) exit; active = ($2 == version); next } active' CHANGELOG.md > "$notes_file"
+            if grep -q '[^[:space:]]' "$notes_file"; then notes=(--notes-file "$notes_file"); fi
+          fi
+          gh release create "$RELEASE_TAG" "${packages[@]}" \
+            --verify-tag "${notes[@]}" --title "Waldo $version"
