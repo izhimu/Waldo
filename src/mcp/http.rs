@@ -1,5 +1,5 @@
 use crate::config::SecurityMode;
-use crate::mcp::{JsonRpcRequest, JsonRpcResponse, McpDispatcher};
+use crate::mcp::{JsonRpcRequest, JsonRpcResponse, McpDispatcher, SUPPORTED_PROTOCOL_VERSIONS};
 use crate::oauth::{
     self, OAuthService, authorization_server_handler, authorize_get_handler,
     authorize_poll_handler, authorize_post_handler, constant_time_eq, protected_resource_handler,
@@ -7,8 +7,9 @@ use crate::oauth::{
 };
 use anyhow::{Context, Result};
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -17,17 +18,24 @@ use serde_json::error::Category;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
-use tower_http::cors::{Any, CorsLayer};
+use tokio::task::JoinSet;
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tower_http::trace::TraceLayer;
+use url::Url;
 use uuid::Uuid;
 
 const MCP_SESSION_HEADER: &str = "mcp-session-id";
+const MCP_PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
 const SESSION_IDLE_TTL_MS: u64 = 3_600_000; // 1 hour
 const SESSION_PRUNE_INTERVAL_MS: u64 = 60_000; // Amortize expired-session scans to once per minute
 const MAX_ACTIVE_SESSIONS: usize = 512;
 const MAX_MCP_BODY_BYTES: usize = 16 * 1024 * 1024; // 16 MB JSON-RPC payload cap
+const MAX_PARALLEL_BATCH_CONCURRENCY: usize = 8;
+const DEFAULT_MCP_RATE_LIMIT_PER_WINDOW: u32 = 600;
+const DEFAULT_OAUTH_RATE_LIMIT_PER_WINDOW: u32 = 60;
+const RATE_LIMIT_WINDOW_MS: u64 = 10_000;
 
 struct SessionStoreInner {
     epoch: Instant,
@@ -175,11 +183,71 @@ impl SessionStore {
     }
 }
 
+/// Fixed-window lightweight rate limiter protecting `/mcp` and `/oauth/*` from request floods.
+#[derive(Clone)]
+pub struct EndpointRateLimiter {
+    inner: Arc<RateLimiterInner>,
+}
+
+struct RateLimiterInner {
+    epoch: Instant,
+    window_ms: u64,
+    max_requests: u32,
+    bucket: Mutex<(u64, u32)>,
+}
+
+impl EndpointRateLimiter {
+    pub fn new(max_requests: u32, window_ms: u64) -> Self {
+        Self {
+            inner: Arc::new(RateLimiterInner {
+                epoch: Instant::now(),
+                window_ms: window_ms.max(100),
+                max_requests: max_requests.max(1),
+                bucket: Mutex::new((0, 0)),
+            }),
+        }
+    }
+
+    pub fn check(&self) -> bool {
+        let now_ms = self.inner.epoch.elapsed().as_millis() as u64;
+        let window_id = now_ms / self.inner.window_ms;
+        let mut slot = self.inner.bucket.lock().expect("rate limit lock poisoned");
+        if slot.0 != window_id {
+            *slot = (window_id, 1);
+            true
+        } else if slot.1 < self.inner.max_requests {
+            slot.1 += 1;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+async fn rate_limit_middleware(
+    State(limiter): State<EndpointRateLimiter>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if !limiter.check() {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [("retry-after", "10"), ("cache-control", "no-store")],
+            Json(json!({
+                "error": "rate_limit_exceeded",
+                "error_description": "Too many requests; please slow down and retry shortly."
+            })),
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum BatchItem {
     Valid(JsonRpcRequest),
-    Invalid(Value),
+    Invalid(#[allow(dead_code)] Value),
 }
 
 #[derive(Clone)]
@@ -192,8 +260,26 @@ pub struct HttpState {
 }
 
 pub fn build_router(state: HttpState) -> Router {
+    build_router_with_rate_limits(
+        state,
+        DEFAULT_MCP_RATE_LIMIT_PER_WINDOW,
+        DEFAULT_OAUTH_RATE_LIMIT_PER_WINDOW,
+    )
+}
+
+pub fn build_router_with_rate_limits(
+    state: HttpState,
+    mcp_max_per_10s: u32,
+    oauth_max_per_10s: u32,
+) -> Router {
+    let is_unauthenticated = state.auth_token.is_none() && state.oauth.is_none();
     let cors = CorsLayer::new()
-        .allow_origin(Any)
+        .allow_origin(AllowOrigin::predicate(move |origin: &HeaderValue, _| {
+            let Ok(raw) = origin.to_str() else {
+                return false;
+            };
+            is_allowed_browser_origin(raw, is_unauthenticated)
+        }))
         .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
         .allow_headers(Any)
         .expose_headers([
@@ -201,18 +287,28 @@ pub fn build_router(state: HttpState) -> Router {
             HeaderName::from_static("www-authenticate"),
         ]);
 
-    let mut router = Router::new()
-        .route("/health", get(health_handler))
+    let mcp_limiter = EndpointRateLimiter::new(mcp_max_per_10s, RATE_LIMIT_WINDOW_MS);
+    let mcp_routes = Router::new()
         .route(
             "/mcp",
             post(mcp_post_handler)
                 .get(mcp_get_handler)
                 .delete(mcp_delete_handler),
         )
+        .route_layer(middleware::from_fn_with_state(
+            mcp_limiter,
+            rate_limit_middleware,
+        ))
         .with_state(state.clone());
 
+    let mut router = Router::new()
+        .route("/health", get(health_handler))
+        .with_state(state.clone())
+        .merge(mcp_routes);
+
     if let Some(oauth_service) = state.oauth {
-        let oauth_routes = Router::new()
+        let oauth_limiter = EndpointRateLimiter::new(oauth_max_per_10s, RATE_LIMIT_WINDOW_MS);
+        let oauth_discovery = Router::new()
             .route(
                 "/.well-known/oauth-protected-resource",
                 get(protected_resource_handler),
@@ -225,17 +321,24 @@ pub fn build_router(state: HttpState) -> Router {
                 "/.well-known/oauth-authorization-server",
                 get(authorization_server_handler),
             )
+            .route("/oauth/authorize/poll", get(authorize_poll_handler))
+            .with_state(oauth_service.clone());
+
+        let oauth_protected = Router::new()
             .route(
                 "/oauth/authorize",
                 get(authorize_get_handler).post(authorize_post_handler),
             )
-            .route("/oauth/authorize/poll", get(authorize_poll_handler))
             .route("/oauth/token", post(token_handler))
             .route("/oauth/revoke", post(revoke_handler))
             .route("/oauth/register", post(register_handler))
+            .route_layer(middleware::from_fn_with_state(
+                oauth_limiter,
+                rate_limit_middleware,
+            ))
             .with_state(oauth_service);
 
-        router = router.merge(oauth_routes);
+        router = router.merge(oauth_discovery).merge(oauth_protected);
     }
 
     router
@@ -298,19 +401,34 @@ where
     Ok(())
 }
 
-async fn health_handler(State(state): State<HttpState>) -> Json<Value> {
+/// Public `/health` check omits sensitive tool/posture inventory unless valid credentials are supplied.
+async fn health_handler(State(state): State<HttpState>, headers: HeaderMap) -> Json<Value> {
     let _ = state.security_mode;
-    Json(json!({
-        "status": "ok",
-        "name": "waldo",
-        "version": env!("CARGO_PKG_VERSION"),
-        "securityMode": state.dispatcher.security_mode(),
-        "oauthEnabled": state.oauth.is_some(),
-        "tools": state.dispatcher.tool_names()
-    }))
+    let is_unauth_server = state.auth_token.is_none() && state.oauth.is_none();
+    let authorized = !is_unauth_server && authorize_request(&headers, &state).is_ok();
+    if authorized || is_unauth_server {
+        Json(json!({
+            "status": "ok",
+            "name": "waldo",
+            "version": env!("CARGO_PKG_VERSION"),
+            "securityMode": state.dispatcher.security_mode(),
+            "oauthEnabled": state.oauth.is_some(),
+            "tools": state.dispatcher.tool_names()
+        }))
+    } else {
+        Json(json!({
+            "status": "ok",
+            "name": "waldo",
+            "version": env!("CARGO_PKG_VERSION"),
+            "oauthEnabled": state.oauth.is_some()
+        }))
+    }
 }
 
 async fn mcp_get_handler(State(state): State<HttpState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = validate_mcp_origin_and_version(&headers, &state) {
+        return resp;
+    }
     if let Err(failure) = authorize_request(&headers, &state) {
         return unauthorized_response(&headers, &state, failure);
     }
@@ -325,6 +443,9 @@ async fn mcp_get_handler(State(state): State<HttpState>, headers: HeaderMap) -> 
 }
 
 async fn mcp_delete_handler(State(state): State<HttpState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = validate_mcp_origin_and_version(&headers, &state) {
+        return resp;
+    }
     if let Err(failure) = authorize_request(&headers, &state) {
         return unauthorized_response(&headers, &state, failure);
     }
@@ -344,6 +465,11 @@ async fn mcp_post_handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let protocol_version_hdr = match validate_mcp_origin_and_version(&headers, &state) {
+        Ok(ver) => ver,
+        Err(resp) => return resp,
+    };
+
     let auth_client = match authorize_request(&headers, &state) {
         Ok(client) => client,
         Err(failure) => return unauthorized_response(&headers, &state, failure),
@@ -362,6 +488,16 @@ async fn mcp_post_handler(
     let first_non_ws = body.iter().copied().find(|b| !b.is_ascii_whitespace());
 
     if first_non_ws == Some(b'[') {
+        // MCP 2025-06-18 explicitly removed JSON-RPC batching support.
+        if protocol_version_hdr.as_deref() == Some("2025-06-18") {
+            let resp = JsonRpcResponse::err(
+                Value::Null,
+                -32600,
+                "Invalid Request: JSON-RPC batching is not supported in MCP protocol version 2025-06-18",
+            );
+            return (StatusCode::BAD_REQUEST, Json(resp)).into_response();
+        }
+
         let batch: Vec<BatchItem> = match serde_json::from_slice(&body) {
             Ok(b) => b,
             Err(err) => {
@@ -374,37 +510,29 @@ async fn mcp_post_handler(
                 JsonRpcResponse::err(Value::Null, -32600, "Invalid Request: empty batch array");
             return (StatusCode::BAD_REQUEST, Json(resp)).into_response();
         }
-        let mut responses = Vec::with_capacity(batch.len());
-        for item in batch {
-            match item {
-                BatchItem::Valid(req) => {
-                    if let Some(resp) = state
-                        .dispatcher
-                        .handle_request_with_client(
-                            req,
-                            incoming_session.as_deref(),
-                            auth_client.as_deref(),
-                        )
-                        .await
-                    {
-                        responses.push(resp);
-                    }
-                }
-                BatchItem::Invalid(raw) => {
-                    let _ = raw;
-                    responses.push(JsonRpcResponse::err(
-                        Value::Null,
-                        -32600,
-                        "Invalid Request: malformed batch item",
-                    ));
-                }
-            }
-        }
+
+        let has_init = batch
+            .iter()
+            .any(|item| matches!(item, BatchItem::Valid(req) if req.method == "initialize"));
+        let session_id = if has_init && incoming_session.is_none() {
+            Some(state.sessions.create_session())
+        } else {
+            incoming_session
+        };
+
+        let responses = execute_jsonrpc_batch(
+            &state.dispatcher,
+            batch,
+            session_id.as_deref(),
+            auth_client.as_deref(),
+        )
+        .await;
+
         if responses.is_empty() {
             return StatusCode::ACCEPTED.into_response();
         }
         let mut http_resp = (StatusCode::OK, Json(responses)).into_response();
-        if let Some(ref sid) = incoming_session
+        if let Some(ref sid) = session_id
             && let Ok(val) = HeaderValue::from_str(sid)
         {
             http_resp
@@ -452,6 +580,181 @@ async fn mcp_post_handler(
         }
         None => StatusCode::ACCEPTED.into_response(),
     }
+}
+
+fn batch_item_mutates_session(item: &BatchItem) -> bool {
+    match item {
+        BatchItem::Valid(req) => {
+            if req.method == "initialize" {
+                return true;
+            }
+            if req.method == "tools/call"
+                && let Some(name) = req
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.get("name"))
+                    .and_then(Value::as_str)
+            {
+                return name == "select_workspace";
+            }
+            false
+        }
+        BatchItem::Invalid(_) => false,
+    }
+}
+
+async fn execute_jsonrpc_batch(
+    dispatcher: &Arc<McpDispatcher>,
+    batch: Vec<BatchItem>,
+    session_id: Option<&str>,
+    auth_client: Option<&str>,
+) -> Vec<JsonRpcResponse> {
+    let can_parallelize = batch.len() >= 2 && !batch.iter().any(batch_item_mutates_session);
+    if !can_parallelize {
+        let mut responses = Vec::with_capacity(batch.len());
+        for item in batch {
+            match item {
+                BatchItem::Valid(req) => {
+                    if let Some(resp) = dispatcher
+                        .handle_request_with_client(req, session_id, auth_client)
+                        .await
+                    {
+                        responses.push(resp);
+                    }
+                }
+                BatchItem::Invalid(_) => {
+                    responses.push(JsonRpcResponse::err(
+                        Value::Null,
+                        -32600,
+                        "Invalid Request: malformed batch item",
+                    ));
+                }
+            }
+        }
+        return responses;
+    }
+
+    let total = batch.len();
+    let mut ordered_slots: Vec<Option<JsonRpcResponse>> = (0..total).map(|_| None).collect();
+    let mut join_set = JoinSet::new();
+    let sid_owned = session_id.map(String::from);
+    let cid_owned = auth_client.map(String::from);
+
+    for (idx, item) in batch.into_iter().enumerate() {
+        match item {
+            BatchItem::Valid(req) => {
+                while join_set.len() >= MAX_PARALLEL_BATCH_CONCURRENCY {
+                    if let Some(Ok((done_idx, resp_opt))) = join_set.join_next().await {
+                        ordered_slots[done_idx] = resp_opt;
+                    }
+                }
+                let disp = dispatcher.clone();
+                let sid = sid_owned.clone();
+                let cid = cid_owned.clone();
+                join_set.spawn(async move {
+                    let resp = disp
+                        .handle_request_with_client(req, sid.as_deref(), cid.as_deref())
+                        .await;
+                    (idx, resp)
+                });
+            }
+            BatchItem::Invalid(_) => {
+                ordered_slots[idx] = Some(JsonRpcResponse::err(
+                    Value::Null,
+                    -32600,
+                    "Invalid Request: malformed batch item",
+                ));
+            }
+        }
+    }
+
+    while let Some(res) = join_set.join_next().await {
+        if let Ok((done_idx, resp_opt)) = res {
+            ordered_slots[done_idx] = resp_opt;
+        }
+    }
+
+    ordered_slots.into_iter().flatten().collect()
+}
+
+fn is_allowed_browser_origin(raw_origin: &str, unauthenticated_server: bool) -> bool {
+    let trimmed = raw_origin.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    if unauthenticated_server {
+        return matches!(
+            parsed.host_str(),
+            Some("localhost") | Some("127.0.0.1") | Some("[::1]")
+        );
+    }
+    parsed.host_str().is_some()
+}
+
+/// Validate MCP `Origin` header (DNS rebinding / local drive-by CSRF protection) and optional
+/// `MCP-Protocol-Version` header per MCP 2025-06-18 Streamable HTTP specification.
+fn validate_mcp_origin_and_version(
+    headers: &HeaderMap,
+    state: &HttpState,
+) -> Result<Option<String>, Response> {
+    if let Some(origin_hdr) = headers.get("origin") {
+        let Ok(raw_origin) = origin_hdr.to_str() else {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": "invalid_origin",
+                    "error_description": "Malformed Origin header"
+                })),
+            )
+                .into_response());
+        };
+        let is_unauth = state.auth_token.is_none() && state.oauth.is_none();
+        if !is_allowed_browser_origin(raw_origin, is_unauth) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": "forbidden_origin",
+                    "error_description": "Cross-origin browser request denied by MCP Origin policy"
+                })),
+            )
+                .into_response());
+        }
+    }
+
+    if let Some(ver_hdr) = headers.get(MCP_PROTOCOL_VERSION_HEADER) {
+        let Ok(ver_raw) = ver_hdr.to_str() else {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": "invalid_protocol_version",
+                    "error_description": "Malformed MCP-Protocol-Version header"
+                })),
+            )
+                .into_response());
+        };
+        let ver = ver_raw.trim();
+        if !ver.is_empty() {
+            if !SUPPORTED_PROTOCOL_VERSIONS.contains(&ver) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": "unsupported_protocol_version",
+                        "error_description": format!("Unsupported MCP-Protocol-Version '{ver}'")
+                    })),
+                )
+                    .into_response());
+            }
+            return Ok(Some(ver.to_string()));
+        }
+    }
+
+    Ok(None)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -504,10 +807,13 @@ fn authorize_request(headers: &HeaderMap, state: &HttpState) -> Result<Option<St
         return Ok(Some("bearer".to_string()));
     }
 
-    if let Some(ref oauth_svc) = state.oauth
-        && let Some(client_id) = oauth_svc.verify_access_token(provided)
-    {
-        return Ok(Some(client_id));
+    if let Some(ref oauth_svc) = state.oauth {
+        let expected_resource = format!("{}/mcp", oauth_svc.resolve_base_url(headers));
+        if let Some(client_id) =
+            oauth_svc.verify_access_token_for_resource(provided, Some(&expected_resource))
+        {
+            return Ok(Some(client_id));
+        }
     }
 
     Err(AuthFailure::InvalidToken)

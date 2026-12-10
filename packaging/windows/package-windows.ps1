@@ -18,6 +18,7 @@ Copy-Item "target\$Target\release\waldo.exe" (Join-Path $DistDir "waldo.exe")
 Copy-Item "assets\icon.ico" (Join-Path $DistDir "waldo.ico")
 Copy-Item "waldo.example.toml" (Join-Path $DistDir "waldo.example.toml")
 Copy-Item "README.md" (Join-Path $DistDir "README.md")
+Copy-Item "LICENSE" (Join-Path $DistDir "LICENSE")
 
 $ZipPath = Join-Path $RootDir "target\windows-dist\Waldo-$Target.zip"
 if (Test-Path $ZipPath) {

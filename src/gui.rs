@@ -340,6 +340,8 @@ pub struct WaldoGuiApp {
     ui_state_path: Option<PathBuf>,
     ui_state: PersistedUiState,
     ui_state_dirty_at: Option<Instant>,
+    secrets_dirty_at: Option<Instant>,
+    secrets_io_lock: Arc<Mutex<()>>,
 
     // UI navigation, appearance, localization & OAuth approval focus state
     active_tab: NavTab,
@@ -352,6 +354,8 @@ pub struct WaldoGuiApp {
     inspecting_consent_nonce: Option<String>,
     pending_window_wakeup: bool,
     logs: VecDeque<CachedLogItem>,
+    logs_revision: u64,
+    cached_filtered_logs: Option<(u64, LogFilter, String, Arc<[usize]>)>,
     blocked_log_count: usize,
     log_search: String,
     log_filter: LogFilter,
@@ -407,7 +411,7 @@ impl WaldoGuiApp {
             }
         }
         config.sync_legacy_security_from_workspaces();
-        let audit = Arc::new(AuditLogger::new(config.audit.log_file.clone()));
+        let audit = Arc::new(AuditLogger::from_config(&config.audit));
         let dispatcher = Arc::new(McpDispatcher::new(registry.clone(), audit.clone()));
         let sessions = SessionStore::new();
 
@@ -511,6 +515,8 @@ impl WaldoGuiApp {
             ui_state_path,
             ui_state,
             ui_state_dirty_at: None,
+            secrets_dirty_at: None,
+            secrets_io_lock: Arc::new(Mutex::new(())),
             active_tab: NavTab::Status,
             is_dark: initial_is_dark,
             language: initial_language,
@@ -521,6 +527,8 @@ impl WaldoGuiApp {
             inspecting_consent_nonce: None,
             pending_window_wakeup: false,
             logs: initial_logs,
+            logs_revision: 1,
+            cached_filtered_logs: None,
             blocked_log_count,
             log_search: String::new(),
             log_filter: LogFilter::All,
@@ -582,7 +590,7 @@ impl WaldoGuiApp {
         Ok(())
     }
 
-    fn persist_secrets(&mut self) -> Result<()> {
+    fn sync_secrets_from_oauth(&mut self) {
         if let Some(ref svc) = self.oauth {
             self.secrets.oauth_approve_password = svc.approve_password();
             self.secrets.oauth_clients = svc.export_persisted_clients();
@@ -592,10 +600,55 @@ impl WaldoGuiApp {
                 self.secrets.oauth_client_secret = svc.client_secret(cid);
             }
         }
+    }
+
+    fn persist_secrets(&mut self) -> Result<()> {
+        self.secrets_dirty_at = None;
+        self.sync_secrets_from_oauth();
         if let Some(ref path) = self.config_path {
+            let _io_guard = self.secrets_io_lock.lock().expect("secrets io lock poisoned");
             self.secrets.save_to_file(&secrets_path_for_config(path))?;
         }
         Ok(())
+    }
+
+    fn schedule_secrets_persist(&mut self) {
+        if self.config_path.is_some() && self.secrets_dirty_at.is_none() {
+            self.secrets_dirty_at = Some(Instant::now());
+        }
+    }
+
+    fn maybe_flush_debounced_secrets(&mut self, force_sync: bool) {
+        let Some(since) = self.secrets_dirty_at else {
+            return;
+        };
+        if force_sync {
+            let _ = self.persist_secrets();
+            return;
+        }
+        if since.elapsed() < Duration::from_millis(250) {
+            return;
+        }
+        self.secrets_dirty_at = None;
+        self.sync_secrets_from_oauth();
+        let Some(ref cfg_path) = self.config_path else {
+            return;
+        };
+        let target = secrets_path_for_config(cfg_path);
+        if let Some(ref rt) = self.runtime {
+            let snapshot = self.secrets.clone();
+            let io_lock = self.secrets_io_lock.clone();
+            rt.spawn_blocking(move || {
+                let _guard = io_lock.lock().expect("secrets io lock poisoned");
+                let _ = snapshot.save_to_file(&target);
+            });
+        } else {
+            let _guard = self
+                .secrets_io_lock
+                .lock()
+                .expect("secrets io lock poisoned");
+            let _ = self.secrets.save_to_file(&target);
+        }
     }
 
     fn flush_ui_state(&mut self) {
@@ -1033,6 +1086,7 @@ impl WaldoGuiApp {
                 self.blocked_log_count = self.blocked_log_count.saturating_sub(1);
             }
         }
+        self.logs_revision = self.logs_revision.wrapping_add(1);
     }
 
     fn replace_logs(&mut self, entries: Vec<AuditEntry>) {
@@ -1045,6 +1099,7 @@ impl WaldoGuiApp {
             }
             self.logs.push_back(item);
         }
+        self.logs_revision = self.logs_revision.wrapping_add(1);
     }
 
     fn inspect_log_entry(&mut self, entry: AuditEntry) {
@@ -1062,7 +1117,7 @@ impl WaldoGuiApp {
                 }
                 RuntimeEvent::OAuthChanged => {
                     self.refresh_oauth_snapshot();
-                    let _ = self.persist_secrets();
+                    self.schedule_secrets_persist();
                 }
                 RuntimeEvent::ServerStatusChanged { generation, status } => {
                     if generation == self.server_generation {
@@ -1945,6 +2000,7 @@ impl WaldoGuiApp {
         let Some(path) = self.audit.log_file() else {
             self.logs.clear();
             self.blocked_log_count = 0;
+            self.logs_revision = self.logs_revision.wrapping_add(1);
             return Some(0);
         };
         if let Some(ref rt) = self.runtime {
@@ -1964,9 +2020,17 @@ impl WaldoGuiApp {
         }
     }
 
-    /// Return matching row indices without cloning `AuditEntry` payloads or re-allocating lowercase strings.
-    fn filtered_log_indices(&self) -> Vec<usize> {
+    /// Return matching row indices cached by `(logs_revision, log_filter, query)` so 60fps
+    /// page transitions and ambient animations never re-scan 1,000 log entries per frame.
+    fn filtered_log_indices(&mut self) -> Arc<[usize]> {
         let q = self.log_search.trim().to_lowercase();
+        if let Some((rev, flt, ref cached_q, ref cached_indices)) = self.cached_filtered_logs
+            && rev == self.logs_revision
+            && flt == self.log_filter
+            && cached_q == &q
+        {
+            return cached_indices.clone();
+        }
         let mut indices = Vec::with_capacity(MAX_VISIBLE_LOG_ROWS.min(self.logs.len()));
         for (idx, item) in self.logs.iter().enumerate() {
             if !self.log_filter.matches(item) {
@@ -1980,7 +2044,9 @@ impl WaldoGuiApp {
                 break;
             }
         }
-        indices
+        let arc_indices: Arc<[usize]> = Arc::from(indices);
+        self.cached_filtered_logs = Some((self.logs_revision, self.log_filter, q, arc_indices.clone()));
+        arc_indices
     }
 
     fn base_service_url(&self) -> String {
@@ -6073,6 +6139,13 @@ impl App for WaldoGuiApp {
         self.attach_waker_and_listeners(ui.waker());
         self.ensure_tray_initialized();
         self.drain_events();
+        if let Some(since) = self.secrets_dirty_at {
+            if since.elapsed() >= Duration::from_millis(250) {
+                self.maybe_flush_debounced_secrets(false);
+            } else {
+                ui.request_repaint_after(Duration::from_millis(260).saturating_sub(since.elapsed()));
+            }
+        }
         self.observe_window_geometry(ui);
         ui.set_toast_insets(Edges {
             top: 52.0,
@@ -6187,6 +6260,7 @@ impl App for WaldoGuiApp {
     fn update(&mut self, app: &mut AppControl<'_>) {
         self.ensure_tray_initialized();
         self.drain_events();
+        self.maybe_flush_debounced_secrets(app.windows().is_empty() && self.tray_rx.is_none());
         if let Some(since) = self.ui_state_dirty_at
             && (since.elapsed() >= Duration::from_millis(400) || app.windows().is_empty())
         {
@@ -6203,6 +6277,7 @@ impl App for WaldoGuiApp {
             }
         }
         if quit {
+            self.maybe_flush_debounced_secrets(true);
             if self.ui_state_dirty_at.is_some() {
                 self.flush_ui_state();
             }
@@ -6213,6 +6288,7 @@ impl App for WaldoGuiApp {
             Self::show_main_window(app, &self.main_options);
         }
         if self.tray_rx.is_none() && app.windows().is_empty() {
+            self.maybe_flush_debounced_secrets(true);
             if self.ui_state_dirty_at.is_some() {
                 self.flush_ui_state();
             }
@@ -6223,6 +6299,7 @@ impl App for WaldoGuiApp {
 
 impl Drop for WaldoGuiApp {
     fn drop(&mut self) {
+        self.maybe_flush_debounced_secrets(true);
         if self.ui_state_dirty_at.is_some() {
             self.flush_ui_state();
         }
@@ -9417,6 +9494,351 @@ mod tests {
         assert_eq!(
             reloaded.client_workspaces.get("waldo-chatgpt"),
             Some(&vec!["quaker".to_string()])
+        );
+    }
+
+    fn write_snapshot_png(snap: &cpui::Snapshot, out_path: &std::path::Path, is_premultiplied: bool) {
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent).expect("create screenshot dir");
+        }
+        let mut rgba = Vec::with_capacity((snap.width as usize) * (snap.height as usize) * 4);
+        for &px in &snap.pixels {
+            let a = ((px >> 24) & 0xff) as u8;
+            let r = ((px >> 16) & 0xff) as u8;
+            let g = ((px >> 8) & 0xff) as u8;
+            let b = (px & 0xff) as u8;
+            if a == 0 {
+                rgba.extend_from_slice(&[0, 0, 0, 0]);
+            } else if a == 255 || !is_premultiplied {
+                rgba.extend_from_slice(&[r, g, b, a]);
+            } else {
+                let au = a as u32;
+                let ur = ((r as u32 * 255 + au / 2) / au).min(255) as u8;
+                let ug = ((g as u32 * 255 + au / 2) / au).min(255) as u8;
+                let ub = ((b as u32 * 255 + au / 2) / au).min(255) as u8;
+                rgba.extend_from_slice(&[ur, ug, ub, a]);
+            }
+        }
+        let file = std::fs::File::create(out_path).expect("create png");
+        let w = std::io::BufWriter::new(file);
+        let mut encoder = png::Encoder::new(w, snap.width, snap.height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::High);
+        let mut writer = encoder.write_header().expect("png header");
+        writer.write_image_data(&rgba).expect("write png pixels");
+    }
+
+    #[test]
+    #[ignore]
+    fn generate_readme_screenshots() {
+        use crate::oauth::{OAuthClientInfo, OAuthTokenInfo};
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let ws1 = tmp.path().join("Waldo");
+        let ws2 = tmp.path().join("Quaker");
+        let ws3 = tmp.path().join("Notes");
+        for d in [&ws1, &ws2, &ws3] {
+            std::fs::create_dir_all(d.join(".git")).unwrap();
+        }
+
+        let mut used = HashSet::new();
+        let mut cfg = Config::default();
+        cfg.audit.log_file = None;
+        cfg.server.bind = "127.0.0.1:8787".to_string();
+        cfg.oauth.enabled = true;
+        cfg.oauth.public_url = Some("https://waldo.example.com".to_string());
+        cfg.oauth.client_id = Some("waldo-gemini".to_string());
+        cfg.workspaces = vec![
+            WorkspaceProfile::new(ws1, Some("Waldo".into()), SecurityMode::WorkspaceWrite, true, &mut used),
+            WorkspaceProfile::new(ws2, Some("Quaker".into()), SecurityMode::ReadOnly, true, &mut used),
+            WorkspaceProfile::new(ws3, Some("Notes".into()), SecurityMode::ReadOnly, false, &mut used),
+        ];
+        cfg.client_workspaces
+            .insert("waldo-chatgpt".to_string(), vec!["quaker".to_string(), "notes".to_string()]);
+        cfg.client_workspaces
+            .insert("waldo-claude".to_string(), vec!["notes".to_string()]);
+        cfg.sync_legacy_security_from_workspaces();
+
+        let mut app = WaldoGuiApp::new(cfg, None, false).expect("init app");
+        let now = Utc::now();
+        app.server_status = ServerStatus::Running {
+            started_at: now - chrono::Duration::seconds(2 * 3600 + 18 * 60 + 15),
+        };
+
+        // Sanitize displayed paths to `~/Projects/...` so zero local username or temp paths appear.
+        let home = user_home_dir();
+        let sanitized = [
+            home.join("Projects").join("Waldo"),
+            home.join("Projects").join("Quaker"),
+            home.join("Projects").join("Notes"),
+        ];
+        app.allowed_roots = sanitized.to_vec();
+        for (ws, clean_p) in app.config.workspaces.iter_mut().zip(sanitized.iter()) {
+            ws.path = clean_p.clone();
+        }
+
+        let base_snap = OAuthSnapshot {
+            public_url: Some("https://waldo.example.com".to_string()),
+            allow_dynamic_registration: false,
+            allowed_redirect_uris: vec![
+                "https://gemini.google.com/".to_string(),
+                "https://chatgpt.com/".to_string(),
+            ],
+            access_token_ttl_secs: 3600,
+            refresh_token_ttl_secs: 604_800,
+            clients: vec![
+                OAuthClientInfo {
+                    client_id: "waldo-gemini".to_string(),
+                    has_secret: false,
+                    is_dynamic: false,
+                    redirect_uris: Some(vec!["https://gemini.google.com/oauth/callback".to_string()]),
+                    created_at: now - chrono::Duration::days(5),
+                },
+                OAuthClientInfo {
+                    client_id: "waldo-chatgpt".to_string(),
+                    has_secret: true,
+                    is_dynamic: false,
+                    redirect_uris: Some(vec!["https://chatgpt.com/connector_platform_oauth_redirect".to_string()]),
+                    created_at: now - chrono::Duration::days(3),
+                },
+                OAuthClientInfo {
+                    client_id: "waldo-claude".to_string(),
+                    has_secret: false,
+                    is_dynamic: false,
+                    redirect_uris: None,
+                    created_at: now - chrono::Duration::days(1),
+                },
+            ],
+            pending_consents: Vec::new(),
+            access_tokens: vec![
+                OAuthTokenInfo {
+                    token: "sha256:9fK3v2Lm8Qx7Rp4Wn1Yz6Bc5Jd0Ht3Gs8Va2Me4Ui7Ko".to_string(),
+                    token_preview: "wld_at_9…7Ko2".to_string(),
+                    client_id: "waldo-gemini".to_string(),
+                    scope: "mcp:tools".to_string(),
+                    resource: Some("https://waldo.example.com/mcp".to_string()),
+                    remaining_secs: 3140,
+                    created_at: now - chrono::Duration::minutes(8),
+                },
+                OAuthTokenInfo {
+                    token: "sha256:4bN8m1Pq5Tx9Vw2Zr7Lc3Kf6Jh0Gd4Sa8Ye1Ui5Mo9Lp".to_string(),
+                    token_preview: "wld_at_4…9Lp8".to_string(),
+                    client_id: "waldo-chatgpt".to_string(),
+                    scope: "mcp:tools".to_string(),
+                    resource: Some("https://waldo.example.com/mcp".to_string()),
+                    remaining_secs: 2410,
+                    created_at: now - chrono::Duration::minutes(20),
+                },
+            ],
+            refresh_tokens: vec![OAuthTokenInfo {
+                token: "sha256:7cR2t9Yu4Io1Pa6Sd3Fg8Hj5Kl0Zx7Cv2Bn9Mq4We1Rt".to_string(),
+                token_preview: "wld_rt_7…1Rt4".to_string(),
+                client_id: "waldo-gemini".to_string(),
+                scope: "mcp:tools".to_string(),
+                resource: Some("https://waldo.example.com/mcp".to_string()),
+                remaining_secs: 598_200,
+                created_at: now - chrono::Duration::hours(2),
+            }],
+        };
+        app.oauth_snapshot = Some(Arc::new(base_snap.clone()));
+        app.last_oauth_snap_at = Some(Instant::now());
+
+        let featured_edit = AuditEntry {
+            timestamp: (now - chrono::Duration::seconds(18)).to_rfc3339(),
+            session_id: Some("29cc75d0-3839-4f62".to_string()),
+            client_id: Some("waldo-gemini".to_string()),
+            tool: "edit".to_string(),
+            arguments: json!({
+                "workspace": "Waldo",
+                "path": "src/oauth.rs",
+                "edits": [{
+                    "oldText": "const AUTH_CODE_TTL_SECS: u64 = 120;\nconst MAX_APPROVE_ATTEMPTS: u8 = 10;",
+                    "newText": "const AUTH_CODE_TTL_SECS: u64 = 60;\nconst MAX_APPROVE_ATTEMPTS: u8 = 5;"
+                }]
+            }),
+            status: "ok".to_string(),
+            duration_ms: 4,
+            error: None,
+        };
+        let sample_logs = vec![
+            AuditEntry {
+                timestamp: (now - chrono::Duration::minutes(9)).to_rfc3339(),
+                session_id: Some("a18f20c4-91b2-44d1".to_string()),
+                client_id: Some("waldo-claude".to_string()),
+                tool: "ls".to_string(),
+                arguments: json!({ "workspace": "Notes", "path": "architecture" }),
+                status: "ok".to_string(),
+                duration_ms: 1,
+                error: None,
+            },
+            AuditEntry {
+                timestamp: (now - chrono::Duration::minutes(6)).to_rfc3339(),
+                session_id: Some("77e019ab-5c11-4e8a".to_string()),
+                client_id: Some("waldo-chatgpt".to_string()),
+                tool: "read".to_string(),
+                arguments: json!({ "workspace": "Quaker", "path": "desktop/src/app.rs", "offset": 1, "limit": 120 }),
+                status: "ok".to_string(),
+                duration_ms: 3,
+                error: None,
+            },
+            AuditEntry {
+                timestamp: (now - chrono::Duration::minutes(3)).to_rfc3339(),
+                session_id: Some("77e019ab-5c11-4e8a".to_string()),
+                client_id: Some("waldo-chatgpt".to_string()),
+                tool: "read".to_string(),
+                arguments: json!({ "workspace": "Waldo", "path": ".env.production" }),
+                status: "denied".to_string(),
+                duration_ms: 0,
+                error: Some("Access to sensitive path '.env.production' is denied by security policy".to_string()),
+            },
+            AuditEntry {
+                timestamp: (now - chrono::Duration::seconds(52)).to_rfc3339(),
+                session_id: Some("29cc75d0-3839-4f62".to_string()),
+                client_id: Some("waldo-gemini".to_string()),
+                tool: "grep".to_string(),
+                arguments: json!({ "workspace": "Waldo", "pattern": "verify_pkce_s256", "path": "src/" }),
+                status: "ok".to_string(),
+                duration_ms: 6,
+                error: None,
+            },
+            featured_edit.clone(),
+        ];
+        for entry in sample_logs {
+            app.push_log_entry(entry);
+        }
+
+        let out_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("docs")
+            .join("screenshots");
+
+        // Probe premultiplied vs straight alpha on light theme corner arc
+        let is_premultiplied = {
+            app.is_dark = false;
+            let mut probe_t =
+                Offscreen::new_transparent(480.0, 600.0, 2.0).expect("probe offscreen");
+            let mut probe_ctx = Context::new(waldo_light_theme());
+            probe_ctx.frame(&mut probe_t, &mut app);
+            let s = probe_t.snapshot();
+            !s.pixels.iter().any(|&px| {
+                let a = ((px >> 24) & 0xff) as u8;
+                let r = ((px >> 16) & 0xff) as u8;
+                let g = ((px >> 8) & 0xff) as u8;
+                let b = (px & 0xff) as u8;
+                a > 0 && a < 255 && (r > a || g > a || b > a)
+            })
+        };
+
+        // 1. Hero Overview (Dark Wide 1080x700 @ 2x = 2160x1400)
+        app.is_dark = true;
+        app.active_tab = NavTab::Status;
+        let mut wide_target =
+            Offscreen::new_transparent(1080.0, 700.0, 2.0).expect("overview offscreen");
+        let mut dark_ctx = Context::new(waldo_dark_theme());
+        dark_ctx.set_themes(waldo_light_theme(), waldo_dark_theme());
+        dark_ctx.set_appearance(Appearance::Dark);
+        for _ in 0..16 {
+            std::thread::sleep(Duration::from_millis(16));
+            dark_ctx.frame(&mut wide_target, &mut app);
+        }
+        write_snapshot_png(
+            wide_target.snapshot(),
+            &out_dir.join("overview.png"),
+            is_premultiplied,
+        );
+
+        // 2. Multi-Workspace & Per-Client Isolation (Dark Wide 1080x700 @ 2x = 2160x1400)
+        app.active_tab = NavTab::Workspaces;
+        let mut ws_target =
+            Offscreen::new_transparent(1080.0, 700.0, 2.0).expect("workspaces offscreen");
+        for _ in 0..18 {
+            std::thread::sleep(Duration::from_millis(16));
+            dark_ctx.frame(&mut ws_target, &mut app);
+        }
+        write_snapshot_png(
+            ws_target.snapshot(),
+            &out_dir.join("workspaces.png"),
+            is_premultiplied,
+        );
+
+        // 3. Structured Audit Logs + Unified Diff Drawer (Dark Wide 1080x700 @ 2x = 2160x1400)
+        struct OpenLogDetailWrapper {
+            inner: WaldoGuiApp,
+            trigger_open: bool,
+        }
+        impl App for OpenLogDetailWrapper {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                if self.trigger_open {
+                    self.trigger_open = false;
+                    ui.open_dialog("log_detail");
+                }
+                self.inner.ui(ui);
+            }
+        }
+        app.active_tab = NavTab::Logs;
+        app.inspect_log_entry(featured_edit);
+        let mut log_target =
+            Offscreen::new_transparent(1080.0, 700.0, 2.0).expect("logs offscreen");
+        let mut wrapper = OpenLogDetailWrapper {
+            inner: app,
+            trigger_open: true,
+        };
+        for _ in 0..18 {
+            std::thread::sleep(Duration::from_millis(16));
+            dark_ctx.frame(&mut log_target, &mut wrapper);
+        }
+        write_snapshot_png(
+            log_target.snapshot(),
+            &out_dir.join("audit-logs.png"),
+            is_premultiplied,
+        );
+        let mut app = wrapper.inner;
+        app.inspected_log = None;
+
+        // 4. Light Theme OAuth 2.1 & Token Management (Light Wide 1080x700 @ 2x = 2160x1400)
+        app.is_dark = false;
+        app.active_tab = NavTab::OAuth;
+        let mut light_target =
+            Offscreen::new_transparent(1080.0, 700.0, 2.0).expect("oauth light offscreen");
+        let mut light_ctx = Context::new(waldo_light_theme());
+        light_ctx.set_themes(waldo_light_theme(), waldo_dark_theme());
+        light_ctx.set_appearance(Appearance::Light);
+        for _ in 0..18 {
+            std::thread::sleep(Duration::from_millis(16));
+            light_ctx.frame(&mut light_target, &mut app);
+        }
+        write_snapshot_png(
+            light_target.snapshot(),
+            &out_dir.join("oauth-light.png"),
+            is_premultiplied,
+        );
+
+        // 5. Focused OAuth 2.1 Local Pairing Airlock (540x720 @ 2x = 1080x1440)
+        app.is_dark = true;
+        let mut airlock_snap = base_snap;
+        airlock_snap.pending_consents = vec![OAuthPendingInfo {
+            nonce: "airlock-readme-showcase".to_string(),
+            pairing_code: "K7M-9P2".to_string(),
+            client_id: "waldo-gemini".to_string(),
+            redirect_uri: "https://gemini.google.com/oauth/callback".to_string(),
+            scope: "mcp:tools".to_string(),
+            remaining_secs: 282,
+            pre_approved: false,
+        }];
+        app.oauth_snapshot = Some(Arc::new(airlock_snap));
+        app.last_oauth_snap_at = Some(Instant::now());
+        app.inspecting_consent_nonce = Some("airlock-readme-showcase".to_string());
+        let mut airlock_target =
+            Offscreen::new_transparent(540.0, 720.0, 2.0).expect("airlock offscreen");
+        let mut airlock_ctx = Context::new(waldo_dark_theme());
+        for _ in 0..22 {
+            std::thread::sleep(Duration::from_millis(16));
+            airlock_ctx.frame(&mut airlock_target, &mut app);
+        }
+        write_snapshot_png(
+            airlock_target.snapshot(),
+            &out_dir.join("pairing-airlock.png"),
+            is_premultiplied,
         );
     }
 }

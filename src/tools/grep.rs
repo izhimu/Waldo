@@ -10,10 +10,12 @@ use ignore::{WalkBuilder, WalkState};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc;
 
 const DEFAULT_LIMIT: usize = 100;
+const MAX_PARALLEL_GREP_THREADS: usize = 8;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -83,6 +85,12 @@ struct RenderedLine {
 struct FileMatches {
     rel_display: String,
     lines: Vec<RenderedLine>,
+}
+
+fn parallel_walk_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, MAX_PARALLEL_GREP_THREADS))
+        .unwrap_or(4)
 }
 
 pub async fn execute(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
@@ -172,9 +180,10 @@ pub async fn execute(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
                 return Ok((out, limit_reached, lines_truncated));
             }
 
-            // Multi-threaded parallel walk with early sensitive-subtree pruning and instant early quit.
+            // Bounded multi-threaded parallel walk with lock-free MPSC aggregation and early quit.
             let security_filter = security.clone();
             let walker = WalkBuilder::new(&search_path)
+                .threads(parallel_walk_threads())
                 .hidden(false)
                 .git_ignore(true)
                 .git_global(true)
@@ -196,7 +205,7 @@ pub async fn execute(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
             let global_matches = Arc::new(AtomicUsize::new(0));
             let limit_reached = Arc::new(AtomicBool::new(false));
             let lines_truncated = Arc::new(AtomicBool::new(false));
-            let collected_files: Arc<Mutex<Vec<FileMatches>>> = Arc::new(Mutex::new(Vec::new()));
+            let (tx, rx) = mpsc::channel::<FileMatches>();
 
             walker.run(|| {
                 let mut searcher = build_searcher();
@@ -207,7 +216,7 @@ pub async fn execute(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
                 let global_matches = global_matches.clone();
                 let limit_reached = limit_reached.clone();
                 let lines_truncated = lines_truncated.clone();
-                let collected_files = collected_files.clone();
+                let tx = tx.clone();
 
                 Box::new(move |entry_res| {
                     if global_matches.load(Ordering::Relaxed) >= effective_limit {
@@ -258,13 +267,10 @@ pub async fn execute(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
                         limit_reached.store(true, Ordering::Relaxed);
                     }
                     if !file_lines.is_empty() {
-                        collected_files
-                            .lock()
-                            .expect("grep matches lock poisoned")
-                            .push(FileMatches {
-                                rel_display,
-                                lines: file_lines,
-                            });
+                        let _ = tx.send(FileMatches {
+                            rel_display,
+                            lines: file_lines,
+                        });
                     }
 
                     if global_matches.load(Ordering::Relaxed) >= effective_limit {
@@ -275,9 +281,9 @@ pub async fn execute(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
                     }
                 })
             });
+            drop(tx);
 
-            let mut groups =
-                std::mem::take(&mut *collected_files.lock().expect("grep matches lock poisoned"));
+            let mut groups: Vec<FileMatches> = rx.into_iter().collect();
             groups.sort_by(|a, b| a.rel_display.cmp(&b.rel_display));
 
             let mut results = Vec::new();
@@ -381,6 +387,9 @@ impl Sink for GrepSink<'_> {
         _searcher: &Searcher,
         ctx: &SinkContext<'_>,
     ) -> Result<bool, Self::Error> {
+        if *self.limit_reached {
+            return Ok(false);
+        }
         let line_num = ctx.line_number().unwrap_or(0);
         let raw = String::from_utf8_lossy(ctx.bytes());
         let clean = raw.trim_end_matches(&['\r', '\n'][..]);

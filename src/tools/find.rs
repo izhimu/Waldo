@@ -2,12 +2,18 @@ use crate::tools::{ToolContext, ToolOutput};
 use crate::truncate::{DEFAULT_MAX_BYTES, format_size, truncate_head};
 use anyhow::{Context, Result, bail};
 use globset::Glob;
-use ignore::WalkBuilder;
+use ignore::{WalkBuilder, WalkState};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
 
 const DEFAULT_LIMIT: usize = 1000;
+const MAX_PARALLEL_FIND_THREADS: usize = 8;
+/// Safety ceiling on collected matches before sorting to bound RAM on million-file monorepos.
+const MAX_SORT_BUFFER_MATCHES: usize = 100_000;
 
 #[derive(Debug, Deserialize)]
 pub struct FindInput {
@@ -46,6 +52,12 @@ pub fn description() -> String {
     )
 }
 
+fn parallel_walk_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, MAX_PARALLEL_FIND_THREADS))
+        .unwrap_or(4)
+}
+
 pub async fn execute(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
     let input: FindInput = serde_json::from_value(args)?;
     let raw_path = input.path.as_deref().unwrap_or(".");
@@ -59,6 +71,7 @@ pub async fn execute(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
     }
 
     let effective_limit = input.limit.unwrap_or(DEFAULT_LIMIT).max(1);
+    let scan_ceiling = effective_limit.max(MAX_SORT_BUFFER_MATCHES);
     let normalized_pattern = normalize_find_pattern(&input.pattern);
     let matcher = Glob::new(&normalized_pattern)
         .with_context(|| format!("Invalid glob pattern: {}", input.pattern))?
@@ -68,13 +81,11 @@ pub async fn execute(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
     let search_root = search_dir.clone();
     let has_slash = input.pattern.contains('/') || input.pattern.contains('\\');
 
-    let (mut matches, limit_reached) =
+    let (matches, limit_reached) =
         tokio::task::spawn_blocking(move || -> Result<(Vec<String>, bool)> {
-            let mut results = Vec::new();
-            let mut reached = false;
             let security_filter = security.clone();
-
             let walker = WalkBuilder::new(&search_root)
+                .threads(parallel_walk_threads())
                 .hidden(false)
                 .git_ignore(true)
                 .git_global(true)
@@ -91,40 +102,62 @@ pub async fn execute(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
                     }
                     true
                 })
-                .build();
+                .build_parallel();
 
-            for entry_res in walker {
-                let Ok(entry) = entry_res else {
-                    continue;
-                };
-                if entry.depth() == 0 {
-                    continue;
-                }
-                let path = entry.path();
-                if security.is_sensitive_path(path) {
-                    continue;
-                }
-                let rel = to_posix_relative(path, &search_root);
-                let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
+            let collected_count = Arc::new(AtomicUsize::new(0));
+            let (tx, rx) = mpsc::channel::<String>();
 
-                let matched = matcher.is_match(&rel)
-                    || (!has_slash
-                        && path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| matcher.is_match(n)));
+            walker.run(|| {
+                let matcher = matcher.clone();
+                let security = security.clone();
+                let search_root = search_root.clone();
+                let collected_count = collected_count.clone();
+                let tx = tx.clone();
 
-                if matched {
-                    if results.len() >= effective_limit {
-                        reached = true;
-                        break;
+                Box::new(move |entry_res| {
+                    if collected_count.load(Ordering::Relaxed) >= scan_ceiling {
+                        return WalkState::Quit;
                     }
-                    if is_dir {
-                        results.push(format!("{rel}/"));
-                    } else {
-                        results.push(rel);
+                    let Ok(entry) = entry_res else {
+                        return WalkState::Continue;
+                    };
+                    if entry.depth() == 0 {
+                        return WalkState::Continue;
                     }
-                }
+                    let path = entry.path();
+                    if security.is_sensitive_path(path) {
+                        return WalkState::Continue;
+                    }
+                    let rel = to_posix_relative(path, &search_root);
+                    let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
+
+                    let matched = matcher.is_match(&rel)
+                        || (!has_slash
+                            && path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| matcher.is_match(n)));
+
+                    if matched {
+                        let prev = collected_count.fetch_add(1, Ordering::Relaxed);
+                        if prev >= scan_ceiling {
+                            return WalkState::Quit;
+                        }
+                        let formatted = if is_dir { format!("{rel}/") } else { rel };
+                        let _ = tx.send(formatted);
+                    }
+                    WalkState::Continue
+                })
+            });
+            drop(tx);
+
+            let mut results: Vec<String> = rx.into_iter().collect();
+            // Sort all collected candidates BEFORE applying `effective_limit` so results are
+            // deterministically the lexicographically first `limit` paths across all OS filesystems.
+            results.sort();
+            let reached = results.len() > effective_limit;
+            if reached {
+                results.truncate(effective_limit);
             }
             Ok((results, reached))
         })
@@ -134,7 +167,6 @@ pub async fn execute(ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
         return Ok(ToolOutput::text("No files found matching pattern"));
     }
 
-    matches.sort();
     let raw_output = matches.join("\n");
     let truncation = truncate_head(&raw_output, usize::MAX, DEFAULT_MAX_BYTES);
 

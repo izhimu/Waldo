@@ -243,6 +243,7 @@ pub fn default_denied_globs() -> Vec<String> {
         "**/*.key".into(),
         "**/*.p12".into(),
         "**/*.pfx".into(),
+        "**/.git/**".into(),
         "**/.git/config".into(),
         "**/id_rsa".into(),
         "**/id_ed25519".into(),
@@ -313,16 +314,34 @@ impl Default for ToolsConfig {
     }
 }
 
+pub const DEFAULT_MAX_AUDIT_LOG_SIZE_MB: u64 = 16;
+
+const fn default_max_audit_log_size_mb() -> u64 {
+    DEFAULT_MAX_AUDIT_LOG_SIZE_MB
+}
+
+const fn default_audit_redact_secrets() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AuditConfig {
     pub log_file: Option<PathBuf>,
+    /// Maximum size of `audit.jsonl` in MiB before rotating to `audit.jsonl.1` (`0` disables rotation).
+    #[serde(default = "default_max_audit_log_size_mb")]
+    pub max_log_size_mb: u64,
+    /// Automatically redact credential tokens, API keys, and passwords from recorded tool arguments.
+    #[serde(default = "default_audit_redact_secrets")]
+    pub redact_secrets: bool,
 }
 
 impl Default for AuditConfig {
     fn default() -> Self {
         Self {
             log_file: Some(default_user_audit_log_path()),
+            max_log_size_mb: DEFAULT_MAX_AUDIT_LOG_SIZE_MB,
+            redact_secrets: true,
         }
     }
 }
@@ -622,7 +641,7 @@ pub fn generate_random_secret(num_bytes: usize) -> String {
     URL_SAFE_NO_PAD.encode(&bytes)
 }
 
-fn write_private_file(path: &Path, content: &str) -> Result<()> {
+pub fn write_private_file(path: &Path, content: &str) -> Result<()> {
     use std::io::Write;
 
     let parent = path
@@ -731,6 +750,14 @@ pub fn load_or_bootstrap_user_config() -> Result<(Config, PathBuf, PersistedSecr
                     let _ = std::fs::create_dir_all(parent);
                 }
                 let _ = std::fs::copy(&legacy_audit, &user_audit_path);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        &user_audit_path,
+                        std::fs::Permissions::from_mode(0o600),
+                    );
+                }
             }
             seeded.audit.log_file = Some(user_audit_path);
         }

@@ -71,6 +71,7 @@ denied_globs = [
   "**/*.key",
   "**/*.p12",
   "**/*.pfx",
+  "**/.git/**",
   "**/.git/config",
   "**/id_rsa",
   "**/id_ed25519",
@@ -97,5 +98,9 @@ default_command_timeout_secs = 60
 max_command_timeout_secs = 300
 
 [audit]
-# 审计日志输出路径（JSONL 格式，留空则仅输出到 tracing 日志）
+# 审计日志输出路径（JSONL 格式，0600 私有权限，留空则仅输出到 tracing 日志）
 log_file = "./waldo-audit.jsonl"
+# 单个审计日志文件最大体积（MB，超过后自动轮转为 .1，设为 0 关闭轮转）
+max_log_size_mb = 16
+# 是否自动脱敏审计参数中的高危凭据字面量（如 Bearer Token、API Key、口令）
+redact_secrets = true

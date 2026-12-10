@@ -21,6 +21,7 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/waldo"
 chmod +x "$APP_DIR/Contents/MacOS/waldo"
 cp "packaging/macos/Info.plist" "$APP_DIR/Contents/Info.plist"
+cp "LICENSE" "$APP_DIR/Contents/Resources/LICENSE"
 
 if command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
   ICONSET_DIR="$(mktemp -d)/AppIcon.iconset"

@@ -9,14 +9,14 @@ pub mod write;
 
 use crate::config::{Config, SecurityMode, default_workspace_alias};
 use crate::file_queue::FileMutationQueue;
-use crate::security::{SecurityError, SecurityGuard};
+use crate::security::{OverflowFilePool, SecurityError, SecurityGuard};
 use crate::tools::workspaces::WorkspaceRuntime;
 use anyhow::{Result, bail};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 const MAX_SESSION_BINDINGS: usize = 512;
@@ -113,6 +113,9 @@ struct RegistryState {
 pub struct ToolRegistry {
     state: RwLock<RegistryState>,
     session_workspaces: RwLock<HashMap<String, (String, Instant)>>,
+    /// Fallback workspace binding keyed by authenticated `client_id`, consulted ONLY when
+    /// a stateless cloud MCP proxy omits the `Mcp-Session-Id` header on subsequent calls.
+    client_workspaces_fallback: RwLock<HashMap<String, (String, Instant)>>,
 }
 
 impl ToolRegistry {
@@ -144,6 +147,7 @@ impl ToolRegistry {
                 max_command_timeout_secs: ctx.max_command_timeout_secs,
             }),
             session_workspaces: RwLock::new(HashMap::new()),
+            client_workspaces_fallback: RwLock::new(HashMap::new()),
         }
     }
 
@@ -153,6 +157,7 @@ impl ToolRegistry {
         Ok(Self {
             state: RwLock::new(state),
             session_workspaces: RwLock::new(HashMap::new()),
+            client_workspaces_fallback: RwLock::new(HashMap::new()),
         })
     }
 
@@ -178,15 +183,24 @@ impl ToolRegistry {
         sessions.retain(|_, (ws_id, ts)| {
             valid_ids.contains(ws_id) && ts.elapsed() < SESSION_BINDING_TTL
         });
+        drop(sessions);
+
+        let mut fallbacks = self
+            .client_workspaces_fallback
+            .write()
+            .expect("client fallback workspace lock poisoned");
+        fallbacks.retain(|_, (ws_id, ts)| {
+            valid_ids.contains(ws_id) && ts.elapsed() < SESSION_BINDING_TTL
+        });
         Ok(())
     }
 
     fn build_state_from_config(
         cfg: &Config,
         file_queue: Arc<FileMutationQueue>,
-        overflow_pool: Option<Arc<Mutex<VecDeque< std::path::PathBuf>>>>,
+        overflow_pool: Option<Arc<OverflowFilePool>>,
     ) -> Result<RegistryState> {
-        let pool = overflow_pool.unwrap_or_else(|| Arc::new(Mutex::new(VecDeque::new())));
+        let pool = overflow_pool.unwrap_or_else(|| Arc::new(OverflowFilePool::new()));
         let profiles = cfg.effective_workspaces();
         if profiles.is_empty() {
             bail!("At least one workspace must be configured");
@@ -355,6 +369,38 @@ impl ToolRegistry {
         );
     }
 
+    pub fn client_fallback_workspace(&self, client_id: &str) -> Option<String> {
+        let map = self
+            .client_workspaces_fallback
+            .read()
+            .expect("client fallback workspace lock poisoned");
+        map.get(client_id)
+            .filter(|(_, ts)| ts.elapsed() < SESSION_BINDING_TTL)
+            .map(|(ws_id, _)| ws_id.clone())
+    }
+
+    pub fn bind_client_fallback_workspace(&self, client_id: &str, workspace_id: &str) {
+        let cid = client_id.trim();
+        if cid.is_empty() {
+            return;
+        }
+        let mut map = self
+            .client_workspaces_fallback
+            .write()
+            .expect("client fallback workspace lock poisoned");
+        map.retain(|_, (_, ts)| ts.elapsed() < SESSION_BINDING_TTL);
+        if map.len() >= MAX_SESSION_BINDINGS
+            && !map.contains_key(cid)
+            && let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest_key);
+        }
+        map.insert(cid.to_string(), (workspace_id.to_string(), Instant::now()));
+    }
+
     /// Zero-clone `Arc<[ToolDescriptor]>` snapshot of all globally enabled tool descriptors.
     pub fn list(&self) -> Arc<[ToolDescriptor]> {
         self.state
@@ -496,9 +542,11 @@ impl ToolRegistry {
         }
 
         if name == "list_workspaces" {
-            let active_id = session_id
-                .and_then(|sid| self.session_workspace(sid))
-                .filter(|id| authorized.iter().any(|w| &w.id == id));
+            let active_id = match session_id {
+                Some(sid) => self.session_workspace(sid),
+                None => client_id.and_then(|cid| self.client_fallback_workspace(cid)),
+            }
+            .filter(|id| authorized.iter().any(|w| &w.id == id));
             return Ok(ToolCallOutcome {
                 output: workspaces::format_list_workspaces_output(
                     &authorized,
@@ -531,11 +579,14 @@ impl ToolRegistry {
                 });
             }
             if let Some(ws) = authorized.iter().find(|w| w.matches_identifier(requested)) {
+                if let Some(cid) = client_id {
+                    self.bind_client_fallback_workspace(cid, &ws.id);
+                }
                 let bound = if let Some(sid) = session_id {
                     self.bind_session_workspace(sid, &ws.id);
                     true
                 } else {
-                    false
+                    client_id.is_some_and(|c| !c.trim().is_empty())
                 };
                 return Ok(ToolCallOutcome {
                     output: workspaces::format_select_workspace_output(ws, bound),
@@ -634,9 +685,11 @@ impl ToolRegistry {
                 }
             } else if authorized.len() == 1 {
                 authorized[0].clone()
-            } else if let Some(bound_ws) = session_id
-                .and_then(|sid| self.session_workspace(sid))
-                .and_then(|id| authorized.iter().find(|w| w.id == id).cloned())
+            } else if let Some(bound_ws) = match session_id {
+                Some(sid) => self.session_workspace(sid),
+                None => client_id.and_then(|cid| self.client_fallback_workspace(cid)),
+            }
+            .and_then(|id| authorized.iter().find(|w| w.id == id).cloned())
             {
                 bound_ws
             } else {

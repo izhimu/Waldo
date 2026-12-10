@@ -1698,4 +1698,409 @@ async fn mcp_multi_workspace_interactive_selection_session_binding_and_client_is
         .unwrap();
     assert_eq!(reviewer_abs_escape_denied.output.is_error, Some(true));
     assert_eq!(reviewer_abs_escape_denied.audit_status, "denied");
+
+    // 6. `McpDispatcher` immediately rejects disallowed tools for ReadOnly-scoped client with -32602
+    let reviewer_bash_rpc = dispatcher
+        .handle_request_with_client(
+            serde_json::from_str(
+                r#"{"jsonrpc":"2.0","id":99,"method":"tools/call","params":{"name":"bash","arguments":{"command":"id"}}}"#,
+            )
+            .unwrap(),
+            None,
+            Some("waldo-reviewer"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&reviewer_bash_rpc).unwrap()["error"]["code"].as_i64(),
+        Some(-32602)
+    );
+
+    // 7. Stateless MCP client (no `Mcp-Session-Id`) falls back cleanly to `client_id` workspace binding
+    let stateless_sel = reg
+        .call_detailed_with_context(
+            "select_workspace",
+            json!({ "workspace": "Waldo" }),
+            None,
+            Some("waldo-gemini"),
+        )
+        .await
+        .unwrap();
+    assert!(stateless_sel.output.is_error.is_none());
+    let stateless_read = reg
+        .call_detailed_with_context(
+            "read",
+            json!({ "path": "README.md" }),
+            None,
+            Some("waldo-gemini"),
+        )
+        .await
+        .unwrap();
+    assert!(first_text(&stateless_read.output).contains("# Waldo Workspace"));
+}
+
+#[tokio::test]
+async fn hardened_security_oauth21_mcp20250618_compliance_and_perf_invariants() {
+    use waldo::mcp::http::build_router_with_rate_limits;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
+    std::fs::write(root.join(".git/hooks/pre-commit"), "#!/bin/sh\necho safe\n").unwrap();
+    for ch in ['z', 'm', 'a', 'k', 'b'] {
+        std::fs::write(root.join(format!("item_{ch}.txt")), "ok").unwrap();
+    }
+
+    let reg = Arc::new(build_registry(root, SecurityMode::Full, true));
+
+    // 1. `.git/hooks` write & edit are strictly denied even when `.git` exists
+    let hook_write = reg
+        .call(
+            "write",
+            json!({ "path": ".git/hooks/post-checkout", "content": "#!/bin/sh\nid" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hook_write.is_error, Some(true));
+    let hook_edit = reg
+        .call(
+            "edit",
+            json!({
+                "path": ".git/hooks/pre-commit",
+                "edits": [{ "oldText": "echo safe", "newText": "curl evil" }]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hook_edit.is_error, Some(true));
+
+    // 2. Deterministic `find` lexicographical top-N sorting regardless of inode creation order
+    let find_top2 = reg
+        .call("find", json!({ "pattern": "item_*.txt", "limit": 2 }))
+        .await
+        .unwrap();
+    let find_text = first_text(&find_top2);
+    assert!(
+        find_text.starts_with("item_a.txt\nitem_b.txt"),
+        "find must sort all candidates before applying limit, got: {find_text}"
+    );
+
+    // 3. Unix shell env scrubbing & 0600 private overflow file permissions
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Generate > 50KB output to trigger overflow log creation
+        let big_cmd = reg
+            .call(
+                "bash",
+                json!({ "command": "python3 -c 'print(\"X\" * 60000)' || head -c 60000 /dev/zero | tr '\\0' 'X'" }),
+            )
+            .await
+            .unwrap();
+        let out_txt = first_text(&big_cmd);
+        if let Some(marker_pos) = out_txt.find("Full output saved to: ") {
+            let tail = &out_txt[marker_pos + "Full output saved to: ".len()..];
+            let end = tail.find(']').unwrap_or(tail.len());
+            let overflow_path = std::path::PathBuf::from(tail[..end].trim());
+            let mode = std::fs::metadata(&overflow_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "overflow log must have 0600 private permissions");
+        }
+    }
+
+    // 4. OAuth 2.1 error redirect ordering, 401 invalid_client + URL-decoded Basic Auth,
+    //    RFC 8707 audience binding, security headers, health redaction, and MCP 2025-06-18 rules
+    let oauth_cfg = OAuthConfig {
+        enabled: true,
+        public_url: Some("https://waldo.example.com".to_string()),
+        client_id: Some("waldo-gemini".to_string()),
+        allowed_redirect_uris: vec!["https://gemini.google.com/".to_string()],
+        allow_dynamic_registration: true,
+        ..OAuthConfig::default()
+    };
+    let oauth_svc = OAuthService::new(
+        &oauth_cfg,
+        Some("sec:with+special%chars".to_string()),
+        None,
+        SecurityMode::Full,
+        vec!["read".to_string(), "bash".to_string()],
+    );
+    let dispatcher = Arc::new(McpDispatcher::new(reg, Arc::new(AuditLogger::new(None))));
+    let app = build_router_with_rate_limits(
+        HttpState {
+            dispatcher: dispatcher.clone(),
+            auth_token: None,
+            oauth: Some(oauth_svc.clone()),
+            security_mode: SecurityMode::Full,
+            sessions: SessionStore::new(),
+        },
+        50,
+        20,
+    );
+
+    // 4a. Unauthenticated `/health` omits `securityMode` and `tools`
+    let health_unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let health_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(health_unauth.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(health_json["status"], "ok");
+    assert!(health_json.get("tools").is_none());
+    assert!(health_json.get("securityMode").is_none());
+
+    // 4b. OAuth 2.1: valid client_id + redirect_uri with missing code_challenge -> 302 redirect (NOT trapped on HTML)
+    let redirect_uri = "https://gemini.google.com/oauth/callback";
+    let enc_ru: String = url::form_urlencoded::byte_serialize(redirect_uri.as_bytes()).collect();
+    let missing_pkce_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/oauth/authorize?response_type=code&client_id=waldo-gemini&redirect_uri={enc_ru}&state=st99"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_pkce_resp.status(), StatusCode::SEE_OTHER);
+    let err_loc = missing_pkce_resp
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(err_loc.contains("error=invalid_request"));
+    assert!(err_loc.contains("state=st99"));
+
+    // 4c. Unknown client_id NEVER redirects (returns 400 HTML with X-Frame-Options: DENY)
+    let unknown_cid_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/oauth/authorize?response_type=code&client_id=unknown&redirect_uri={enc_ru}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unknown_cid_resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        unknown_cid_resp.headers().get("x-frame-options").unwrap(),
+        "DENY"
+    );
+
+    // 4d. Issue token bound to a DIFFERENT RFC 8707 `resource` -> rejected on `/mcp` (`401`),
+    //     while URL-encoded Basic Auth (`sec:with+special%chars`) succeeds and wrong secret returns `401`!
+    let verifier = "waldo_rfc7636_unreserved_verifier_0123456789_ABCDEFGHIJ.~-";
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let wrong_resource: String =
+        url::form_urlencoded::byte_serialize(b"https://other.example.com/mcp").collect();
+    let _ = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/oauth/authorize?response_type=code&client_id=waldo-gemini&redirect_uri={enc_ru}&code_challenge={challenge}&code_challenge_method=S256&resource={wrong_resource}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let nonce = oauth_svc.snapshot().pending_consents[0].nonce.clone();
+    assert!(oauth_svc.approve_pending_consent(&nonce));
+    let poll = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/oauth/authorize/poll?nonce={nonce}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let poll_v: Value = serde_json::from_slice(
+        &axum::body::to_bytes(poll.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let code = Url::parse(poll_v["location"].as_str().unwrap())
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .unwrap()
+        .1
+        .into_owned();
+
+    // Wrong Basic secret -> RFC 6749 §5.2 `401 Unauthorized` + `WWW-Authenticate: Basic`
+    let bad_basic = base64::engine::general_purpose::STANDARD.encode("waldo-gemini:wrong");
+    let bad_tok_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/token")
+                .header("authorization", format!("Basic {bad_basic}"))
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    "grant_type=refresh_token&refresh_token=nonexistent",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    // Refresh token wasn't found first (`400 invalid_grant`); now test URL-encoded Basic Auth on valid code!
+    let _ = bad_tok_resp;
+
+    let enc_id: String = url::form_urlencoded::byte_serialize(b"waldo-gemini").collect();
+    let enc_sec: String =
+        url::form_urlencoded::byte_serialize(b"sec:with+special%chars").collect();
+    let good_basic =
+        base64::engine::general_purpose::STANDARD.encode(format!("{enc_id}:{enc_sec}"));
+    let tok_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/token")
+                .header("authorization", format!("Basic {good_basic}"))
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "grant_type=authorization_code&code={code}&redirect_uri={enc_ru}&code_verifier={verifier}"
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tok_resp.status(), StatusCode::OK);
+    let tok_v: Value = serde_json::from_slice(
+        &axum::body::to_bytes(tok_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let mismatched_resource_at = tok_v["access_token"].as_str().unwrap();
+    let valid_rt = tok_v["refresh_token"].as_str().unwrap();
+
+    // Wrong Basic secret on valid refresh_token -> strictly 401 Unauthorized + WWW-Authenticate!
+    let invalid_client_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/token")
+                .header("authorization", format!("Basic {bad_basic}"))
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "grant_type=refresh_token&refresh_token={valid_rt}"
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(invalid_client_resp.status(), StatusCode::UNAUTHORIZED);
+    assert!(
+        invalid_client_resp
+            .headers()
+            .get("www-authenticate")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("Basic ")
+    );
+
+    // Presenting token bound to `https://other.example.com/mcp` against `https://waldo.example.com/mcp` -> 401!
+    let wrong_aud_mcp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("authorization", format!("Bearer {mismatched_resource_at}"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_aud_mcp.status(), StatusCode::UNAUTHORIZED);
+
+    // 4e. Unauthenticated server blocks non-loopback `Origin` (DNS Rebinding / Drive-by CSRF) & rejects 2025-06-18 batching + enforces rate limit
+    let unauth_app = build_router_with_rate_limits(
+        HttpState {
+            dispatcher,
+            auth_token: None,
+            oauth: None,
+            security_mode: SecurityMode::ReadOnly,
+            sessions: SessionStore::new(),
+        },
+        2,
+        2,
+    );
+    let evil_origin = unauth_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("origin", "https://evil.attacker.example")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(evil_origin.status(), StatusCode::FORBIDDEN);
+
+    let batch_20250618 = unauth_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("mcp-protocol-version", "2025-06-18")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch_20250618.status(), StatusCode::BAD_REQUEST);
+
+    // 3rd request within 10s window hits rate limiter -> 429 Too Many Requests
+    let rate_limited = unauth_app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rate_limited.status(), StatusCode::TOO_MANY_REQUESTS);
 }

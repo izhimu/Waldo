@@ -5,11 +5,11 @@ use anyhow::{Result, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::Duration;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use uuid::Uuid;
 
@@ -136,7 +136,7 @@ async fn execute_shell(ctx: &ToolContext, args: Value, use_powershell: bool) -> 
             "waldo-bash"
         };
         let temp_path = std::env::temp_dir().join(format!("{prefix}-{}.log", Uuid::new_v4()));
-        match tokio::fs::write(&temp_path, combined.as_bytes()).await {
+        match write_private_overflow_file(&temp_path, combined.as_bytes()).await {
             Ok(()) => {
                 ctx.security.register_overflow_file(temp_path.clone());
                 let start_line = truncation
@@ -173,6 +173,18 @@ async fn execute_shell(ctx: &ToolContext, args: Value, use_powershell: bool) -> 
     }
 
     Ok(ToolOutput::text(text))
+}
+
+async fn write_private_overflow_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path).await?;
+    file.write_all(bytes).await?;
+    file.flush().await
 }
 
 #[inline]
@@ -252,8 +264,10 @@ fn build_shell_command(raw_command: &str, use_powershell: bool) -> Command {
             .arg(wrapped);
         c
     } else {
+        // Use non-login `bash -c` so `~/.bash_profile` / `~/.profile` side-effects do not leak into
+        // automated MCP execution; developer binary directories are injected deterministically via PATH.
         let mut c = Command::new("bash");
-        c.arg("-lc").arg(raw_command);
+        c.arg("-c").arg(raw_command);
         c
     }
 }
@@ -283,12 +297,45 @@ fn find_in_path(exe_name: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn prepare_command_env(cmd: &mut Command, cwd: &std::path::Path) {
+fn is_sensitive_env_var_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    if upper.starts_with("WALDO_") {
+        return upper != "WALDO_REDUCE_MOTION";
+    }
+    upper.ends_with("_SECRET")
+        || upper.ends_with("_TOKEN")
+        || upper.ends_with("_PASSWORD")
+        || upper.ends_with("_PASSWD")
+        || upper.ends_with("_API_KEY")
+        || upper.ends_with("_PRIVATE_KEY")
+        || matches!(
+            upper.as_str(),
+            "AWS_SECRET_ACCESS_KEY"
+                | "AWS_SESSION_TOKEN"
+                | "GITHUB_TOKEN"
+                | "GH_TOKEN"
+                | "OPENAI_API_KEY"
+                | "ANTHROPIC_API_KEY"
+                | "GEMINI_API_KEY"
+                | "GOOGLE_API_KEY"
+        )
+}
+
+fn prepare_command_env(cmd: &mut Command, cwd: &Path) {
     cmd.current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+
+    // Strip Waldo internal secrets & host cloud API credentials from spawned shell environments.
+    for (key, _) in std::env::vars_os() {
+        if let Some(name) = key.to_str()
+            && is_sensitive_env_var_name(name)
+        {
+            cmd.env_remove(&key);
+        }
+    }
 
     // Put Unix child shell in its own process group (`pgid == pid`) so timeouts kill all descendants.
     #[cfg(unix)]

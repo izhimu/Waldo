@@ -1,7 +1,7 @@
 pub mod http;
 pub mod stdio;
 
-use crate::audit::{AuditLogger, compact_audit_arguments};
+use crate::audit::AuditLogger;
 use crate::config::SecurityMode;
 use crate::tools::{ToolDescriptor, ToolOutput, ToolRegistry};
 use serde::{Deserialize, Serialize, Serializer};
@@ -218,10 +218,10 @@ impl McpDispatcher {
             .remove("arguments")
             .unwrap_or_else(|| Value::Object(Default::default()));
 
-        if !self.tools.is_enabled_for_client(&tool_name, client_id)
-            && !self.tools.is_enabled(&tool_name)
+        if !self.tools.is_enabled(&tool_name)
+            || !self.tools.is_enabled_for_client(&tool_name, client_id)
         {
-            let audit_args = compact_audit_arguments(&arguments);
+            let audit_args = self.audit.prepare_arguments(&arguments);
             self.audit
                 .record_compacted_with_client(
                     session_id,
@@ -240,7 +240,7 @@ impl McpDispatcher {
             );
         }
 
-        let mut audit_args = compact_audit_arguments(&arguments);
+        let mut audit_args = self.audit.prepare_arguments(&arguments);
         let multi_ws = self.tools.workspace_count() > 1;
         let started = Instant::now();
         match self

@@ -7,11 +7,12 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 use waldo::audit::AuditLogger;
 use waldo::config::{
     Config, PersistedSecrets, SecurityMode, TransportMode, default_user_config_path,
-    load_or_bootstrap_user_config, secrets_path_for_config, user_data_dir,
+    load_or_bootstrap_user_config, secrets_path_for_config, user_data_dir, write_private_file,
 };
 use waldo::file_queue::FileMutationQueue;
 use waldo::mcp::McpDispatcher;
@@ -153,7 +154,7 @@ fn main() -> Result<()> {
             {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::write(&target, EXAMPLE_CONFIG)
+            write_private_file(&target, EXAMPLE_CONFIG)
                 .with_context(|| format!("Failed to write {}", target.display()))?;
             println!("Created config file: {}", target.display());
             Ok(())
@@ -307,7 +308,7 @@ async fn run_serve(cfg: Config, config_path: PathBuf, secrets: PersistedSecrets)
         &cfg,
         Arc::new(FileMutationQueue::new()),
     )?);
-    let audit = Arc::new(AuditLogger::new(cfg.audit.log_file.clone()));
+    let audit = Arc::new(AuditLogger::from_config(&cfg.audit));
     let dispatcher = Arc::new(McpDispatcher::new(registry, audit));
 
     tracing::info!(
@@ -341,6 +342,14 @@ async fn run_serve(cfg: Config, config_path: PathBuf, secrets: PersistedSecrets)
                         loop {
                             match rx.recv().await {
                                 Ok(()) => {
+                                    // Coalesce burst token/client mutations into a single non-blocking disk fsync.
+                                    tokio::time::sleep(Duration::from_millis(250)).await;
+                                    while matches!(
+                                        rx.try_recv(),
+                                        Ok(())
+                                            | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
+                                    ) {}
+
                                     persisted.oauth_approve_password = svc_bg.approve_password();
                                     persisted.oauth_clients = svc_bg.export_persisted_clients();
                                     persisted.oauth_access_tokens =
@@ -352,7 +361,12 @@ async fn run_serve(cfg: Config, config_path: PathBuf, secrets: PersistedSecrets)
                                     {
                                         persisted.oauth_client_secret = Some(sec);
                                     }
-                                    let _ = persisted.save_to_file(&secrets_file);
+                                    let snapshot = persisted.clone();
+                                    let path = secrets_file.clone();
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        let _ = snapshot.save_to_file(&path);
+                                    })
+                                    .await;
                                 }
                                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                                     continue;

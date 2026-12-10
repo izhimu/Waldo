@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
@@ -28,6 +29,12 @@ const DEFAULT_SCOPE: &str = "mcp:tools";
 const OAUTH_NOTIFY_CAPACITY: usize = 128;
 const MAX_APPROVE_ATTEMPTS: u8 = 5;
 const MIN_APPROVE_PASSWORD_LEN: usize = 8;
+const OAUTH_CLEANUP_INTERVAL_MS: u64 = 30_000;
+const MAX_PENDING_CONSENTS: usize = 32;
+const MAX_PENDING_PER_CLIENT: usize = 6;
+const MAX_AUTH_CODES: usize = 64;
+const MAX_ACTIVE_OAUTH_TOKENS: usize = 256;
+const MAX_DYNAMIC_CLIENTS: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct OAuthClientInfo {
@@ -105,6 +112,8 @@ impl OAuthPolicy {
 }
 
 struct OAuthInner {
+    epoch: Instant,
+    last_cleanup_ms: AtomicU64,
     policy: std::sync::RwLock<OAuthPolicy>,
     posture: Mutex<(SecurityMode, Vec<String>)>,
     notify_tx: broadcast::Sender<()>,
@@ -220,6 +229,8 @@ impl OAuthService {
 
         Self {
             inner: Arc::new(OAuthInner {
+                epoch: Instant::now(),
+                last_cleanup_ms: AtomicU64::new(0),
                 policy: std::sync::RwLock::new(OAuthPolicy::from_config(config)),
                 posture: Mutex::new((security_mode, enabled_tools)),
                 notify_tx,
@@ -575,11 +586,29 @@ impl OAuthService {
         let _ = self.inner.notify_tx.send(());
     }
 
+    fn maybe_cleanup_expired(&self, now: Instant) {
+        let now_ms = self.inner.epoch.elapsed().as_millis() as u64;
+        let last = self.inner.last_cleanup_ms.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(last) < OAUTH_CLEANUP_INTERVAL_MS {
+            return;
+        }
+        if self
+            .inner
+            .last_cleanup_ms
+            .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            let mut guard = self.inner.state.write().expect("oauth state poisoned");
+            Self::cleanup_expired(&mut guard, now);
+        }
+    }
+
     /// Return a point-in-time snapshot of clients, active tokens, and pending consents for management UIs.
+    /// Uses a shared read lock on the hot path with amortized background expiration pruning.
     pub fn snapshot(&self) -> OAuthSnapshot {
         let now = Instant::now();
-        let mut guard = self.inner.state.write().expect("oauth state poisoned");
-        Self::cleanup_expired(&mut guard, now);
+        self.maybe_cleanup_expired(now);
+        let guard = self.inner.state.read().expect("oauth state poisoned");
 
         let mut clients: Vec<OAuthClientInfo> = guard
             .clients
@@ -597,7 +626,7 @@ impl OAuthService {
         let mut pending_consents: Vec<OAuthPendingInfo> = guard
             .pending_nonces
             .iter()
-            .filter(|(_, p)| matches!(p.resolution, ConsentResolution::Waiting))
+            .filter(|(_, p)| p.expires_at > now && matches!(p.resolution, ConsentResolution::Waiting))
             .map(|(nonce, p)| OAuthPendingInfo {
                 nonce: nonce.clone(),
                 pairing_code: p.pairing_code.clone(),
@@ -613,6 +642,7 @@ impl OAuthService {
         let mut access_tokens: Vec<OAuthTokenInfo> = guard
             .access_tokens
             .iter()
+            .filter(|(_, rec)| rec.expires_at > now)
             .map(|(digest, rec)| OAuthTokenInfo {
                 token: format!("sha256:{}", BASE64_URL.encode(digest)),
                 token_preview: rec.token_preview.clone(),
@@ -628,6 +658,7 @@ impl OAuthService {
         let mut refresh_tokens: Vec<OAuthTokenInfo> = guard
             .refresh_tokens
             .iter()
+            .filter(|(_, rec)| rec.expires_at > now)
             .map(|(digest, rec)| OAuthTokenInfo {
                 token: format!("sha256:{}", BASE64_URL.encode(digest)),
                 token_preview: rec.token_preview.clone(),
@@ -784,7 +815,9 @@ impl OAuthService {
         Ok(())
     }
 
-    /// Resolve the external HTTPS base URL from config or sanitized reverse-proxy headers.
+    /// Resolve the external HTTPS base URL from config or strictly validated reverse-proxy headers.
+    /// Only trusts `X-Forwarded-Host` / `X-Forwarded-Proto` when `Host` is absent, loopback
+    /// (local reverse proxy / tunnel daemon), or matches the forwarded host.
     pub fn resolve_base_url(&self, headers: &HeaderMap) -> String {
         if let Some(ref configured) = self
             .inner
@@ -795,46 +828,79 @@ impl OAuthService {
         {
             return configured.clone();
         }
-        let raw_proto = headers
-            .get("x-forwarded-proto")
+
+        let direct_host = headers
+            .get("host")
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
             .map(str::trim)
-            .unwrap_or("https");
+            .filter(|s| !s.is_empty());
+        let trust_forwarded = direct_host.is_none_or(is_loopback_host_authority);
+
+        let raw_proto = if trust_forwarded {
+            headers
+                .get("x-forwarded-proto")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.split(',').next())
+                .map(str::trim)
+        } else {
+            None
+        }
+        .unwrap_or_else(|| {
+            if direct_host.is_some_and(is_loopback_host_authority) {
+                "http"
+            } else {
+                "https"
+            }
+        });
         let proto = if raw_proto.eq_ignore_ascii_case("http") {
             "http"
         } else {
             "https"
         };
-        let raw_host = headers
-            .get("x-forwarded-host")
-            .or_else(|| headers.get("host"))
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
-            .map(str::trim)
-            .unwrap_or("localhost");
-        let host = if !raw_host.is_empty()
-            && raw_host.len() <= 253
-            && raw_host
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
-        {
-            raw_host
+
+        let candidate_host = if trust_forwarded {
+            headers
+                .get("x-forwarded-host")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.split(',').next())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(direct_host)
         } else {
-            "localhost"
-        };
-        format!("{proto}://{host}")
+            direct_host
+        }
+        .unwrap_or("localhost");
+
+        if is_valid_host_authority(candidate_host) {
+            format!("{proto}://{candidate_host}")
+        } else {
+            format!("{proto}://localhost")
+        }
     }
 
     /// Verify a Bearer access token presented to `/mcp` using a zero-allocation SHA-256 digest
     /// lookup under a shared read lock fast path.
     pub fn verify_access_token(&self, token: &str) -> Option<String> {
+        self.verify_access_token_for_resource(token, None)
+    }
+
+    /// Verify a Bearer access token and enforce RFC 8707 `resource` audience binding when the token
+    /// was minted for a specific target resource URI.
+    pub fn verify_access_token_for_resource(
+        &self,
+        token: &str,
+        expected_resource: Option<&str>,
+    ) -> Option<String> {
         let digest = sha256_digest(token);
         let now = Instant::now();
+        self.maybe_cleanup_expired(now);
         {
             let state = self.inner.state.read().expect("oauth state poisoned");
             let record = state.access_tokens.get(&digest)?;
             if record.expires_at > now {
+                if !resource_audience_matches(record.resource.as_deref(), expected_resource) {
+                    return None;
+                }
                 return Some(record.client_id.clone());
             }
         }
@@ -842,6 +908,9 @@ impl OAuthService {
         if let Some(record) = state.access_tokens.get(&digest) {
             if record.expires_at <= now {
                 state.access_tokens.remove(&digest);
+                return None;
+            }
+            if !resource_audience_matches(record.resource.as_deref(), expected_resource) {
                 return None;
             }
             return Some(record.client_id.clone());
@@ -953,7 +1022,7 @@ pub async fn authorization_server_handler(
 
 #[derive(Debug, Deserialize)]
 pub struct AuthorizeQuery {
-    pub response_type: String,
+    pub response_type: Option<String>,
     pub client_id: String,
     pub redirect_uri: String,
     pub scope: Option<String>,
@@ -967,31 +1036,12 @@ pub async fn authorize_get_handler(
     State(oauth): State<OAuthService>,
     Query(q): Query<AuthorizeQuery>,
 ) -> Response {
-    if q.response_type != "code" {
-        return oauth_error_html(
-            StatusCode::BAD_REQUEST,
-            "Unsupported response_type; expected 'code'",
-        );
-    }
-
-    let Some(code_challenge) = q.code_challenge.filter(|s| !s.trim().is_empty()) else {
-        return oauth_error_html(
-            StatusCode::BAD_REQUEST,
-            "Missing required PKCE code_challenge",
-        );
-    };
-    let method = q.code_challenge_method.as_deref().unwrap_or("S256");
-    if method != "S256" {
-        return oauth_error_html(
-            StatusCode::BAD_REQUEST,
-            "Unsupported code_challenge_method; OAuth 2.1 requires 'S256'",
-        );
-    }
-
     let now = Instant::now();
     let mut guard = oauth.inner.state.write().expect("oauth state poisoned");
     OAuthService::cleanup_expired(&mut guard, now);
 
+    // RFC 6749 §4.1.2.1 / OAuth 2.1: Validate `client_id` and `redirect_uri` FIRST.
+    // Never redirect if either is unknown/invalid; once verified, redirect protocol errors to `redirect_uri`.
     let Some(client) = guard.clients.get(&q.client_id).cloned() else {
         return oauth_error_html(StatusCode::BAD_REQUEST, "Unknown OAuth client_id");
     };
@@ -999,6 +1049,63 @@ pub async fn authorize_get_handler(
         Ok(u) => u,
         Err(msg) => return oauth_error_html(StatusCode::BAD_REQUEST, msg),
     };
+
+    if q.response_type.as_deref() != Some("code") {
+        let url = append_query_params(
+            &q.redirect_uri,
+            &[
+                ("error", "unsupported_response_type"),
+                ("error_description", "Expected response_type=code"),
+            ],
+            q.state.as_deref(),
+        );
+        return Redirect::to(&url).into_response();
+    }
+
+    let Some(code_challenge) = q.code_challenge.filter(|s| !s.trim().is_empty()) else {
+        let url = append_query_params(
+            &q.redirect_uri,
+            &[
+                ("error", "invalid_request"),
+                ("error_description", "Missing required PKCE code_challenge"),
+            ],
+            q.state.as_deref(),
+        );
+        return Redirect::to(&url).into_response();
+    };
+    let method = q.code_challenge_method.as_deref().unwrap_or("S256");
+    if method != "S256" {
+        let url = append_query_params(
+            &q.redirect_uri,
+            &[
+                ("error", "invalid_request"),
+                (
+                    "error_description",
+                    "Unsupported code_challenge_method; OAuth 2.1 requires S256",
+                ),
+            ],
+            q.state.as_deref(),
+        );
+        return Redirect::to(&url).into_response();
+    }
+
+    let waiting_for_client = guard
+        .pending_nonces
+        .values()
+        .filter(|p| {
+            p.client_id == q.client_id
+                && p.expires_at > now
+                && matches!(p.resolution, ConsentResolution::Waiting)
+        })
+        .count();
+    if waiting_for_client >= MAX_PENDING_PER_CLIENT
+        || guard.pending_nonces.len() >= MAX_PENDING_CONSENTS
+    {
+        return oauth_error_html(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many pending authorization requests. Please approve or reject existing prompts in Waldo first.",
+        );
+    }
 
     let nonce = random_token();
     let pairing_code = generate_pairing_code();
@@ -1033,17 +1140,19 @@ pub async fn authorize_get_handler(
         .lock()
         .expect("posture lock poisoned")
         .clone();
-    Html(render_approval_page(
-        &nonce,
-        &pairing_code,
-        &q.client_id,
-        host_display,
-        &scope,
-        sec_mode,
-        &tools,
-        None,
-    ))
-    .into_response()
+    html_response_with_security_headers(
+        StatusCode::OK,
+        render_approval_page(
+            &nonce,
+            &pairing_code,
+            &q.client_id,
+            host_display,
+            &scope,
+            sec_mode,
+            &tools,
+            None,
+        ),
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -1128,8 +1237,15 @@ pub struct AuthorizeDecisionForm {
 
 pub async fn authorize_post_handler(
     State(oauth): State<OAuthService>,
+    headers: HeaderMap,
     Form(form): Form<AuthorizeDecisionForm>,
 ) -> Response {
+    if !is_same_origin_post(&oauth, &headers) {
+        return oauth_error_html(
+            StatusCode::FORBIDDEN,
+            "Cross-origin OAuth approval form submission blocked.",
+        );
+    }
     let now = Instant::now();
     let mut guard = oauth.inner.state.write().expect("oauth state poisoned");
     OAuthService::cleanup_expired(&mut guard, now);
@@ -1216,9 +1332,9 @@ pub async fn authorize_post_handler(
         let err_msg = format!(
             "配对码校验未通过（剩余 {remaining} 次尝试机会）。推荐直接在本地 Waldo 桌面窗口点击「本机批准接入」。"
         );
-        return (
+        return html_response_with_security_headers(
             StatusCode::UNAUTHORIZED,
-            Html(render_approval_page(
+            render_approval_page(
                 &new_nonce,
                 &pairing_code,
                 &client_id,
@@ -1227,12 +1343,12 @@ pub async fn authorize_post_handler(
                 sec_mode,
                 &tools,
                 Some(&err_msg),
-            )),
-        )
-            .into_response();
+            ),
+        );
     }
 
     let code = random_token();
+    enforce_map_cap(&mut guard.auth_codes, MAX_AUTH_CODES, |v| v.expires_at);
     guard.auth_codes.insert(
         code.clone(),
         AuthCodeRecord {
@@ -1271,7 +1387,7 @@ pub async fn token_handler(
     headers: HeaderMap,
     Form(form): Form<TokenForm>,
 ) -> Response {
-    let (client_id, client_secret) = extract_client_credentials(
+    let (client_id, client_secret, used_basic) = extract_client_credentials(
         &headers,
         form.client_id.as_deref(),
         form.client_secret.as_deref(),
@@ -1298,7 +1414,7 @@ pub async fn token_handler(
                 .unwrap_or(&record.client_id)
                 .to_string();
             if cid != record.client_id {
-                return token_error("invalid_client", "client_id mismatch");
+                return invalid_client_error(used_basic, "client_id mismatch");
             }
             if let Some(ref ru) = form.redirect_uri
                 && ru != &record.redirect_uri
@@ -1306,7 +1422,7 @@ pub async fn token_handler(
                 return token_error("invalid_grant", "redirect_uri mismatch");
             }
             if !verify_client_secret(&guard, &cid, client_secret.as_deref()) {
-                return token_error("invalid_client", "Invalid client_secret");
+                return invalid_client_error(used_basic, "Invalid client_secret");
             }
             if !verify_pkce_s256(verifier, &record.code_challenge) {
                 return token_error("invalid_grant", "PKCE code_verifier verification failed");
@@ -1323,6 +1439,9 @@ pub async fn token_handler(
                 (p.access_token_ttl, p.refresh_token_ttl)
             };
             let created_at = Utc::now();
+            enforce_map_cap(&mut guard.access_tokens, MAX_ACTIVE_OAUTH_TOKENS, |v| {
+                v.expires_at
+            });
             guard.access_tokens.insert(
                 sha256_digest(&access_token),
                 TokenRecord {
@@ -1334,6 +1453,9 @@ pub async fn token_handler(
                     created_at,
                 },
             );
+            enforce_map_cap(&mut guard.refresh_tokens, MAX_ACTIVE_OAUTH_TOKENS, |v| {
+                v.expires_at
+            });
             guard.refresh_tokens.insert(
                 sha256_digest(&refresh_token),
                 TokenRecord {
@@ -1397,7 +1519,7 @@ pub async fn token_handler(
             if cid != rec_client_id
                 || !verify_client_secret(&guard, &cid, client_secret.as_deref())
             {
-                return token_error("invalid_client", "Invalid client credentials");
+                return invalid_client_error(used_basic, "Invalid client credentials");
             }
 
             if !from_grace {
@@ -1424,6 +1546,9 @@ pub async fn token_handler(
             let new_access = random_token();
             let new_refresh = random_token();
             let created_at = Utc::now();
+            enforce_map_cap(&mut guard.access_tokens, MAX_ACTIVE_OAUTH_TOKENS, |v| {
+                v.expires_at
+            });
             guard.access_tokens.insert(
                 sha256_digest(&new_access),
                 TokenRecord {
@@ -1435,6 +1560,9 @@ pub async fn token_handler(
                     created_at,
                 },
             );
+            enforce_map_cap(&mut guard.refresh_tokens, MAX_ACTIVE_OAUTH_TOKENS, |v| {
+                v.expires_at
+            });
             guard.refresh_tokens.insert(
                 sha256_digest(&new_refresh),
                 TokenRecord {
@@ -1484,7 +1612,7 @@ pub async fn revoke_handler(
     headers: HeaderMap,
     Form(form): Form<RevokeForm>,
 ) -> Response {
-    let (client_id, client_secret) = extract_client_credentials(
+    let (client_id, client_secret, used_basic) = extract_client_credentials(
         &headers,
         form.client_id.as_deref(),
         form.client_secret.as_deref(),
@@ -1494,7 +1622,7 @@ pub async fn revoke_handler(
     if let Some(cid) = client_id.as_deref()
         && !verify_client_secret(&guard, cid, client_secret.as_deref())
     {
-        return token_error("invalid_client", "Invalid client credentials");
+        return invalid_client_error(used_basic, "Invalid client credentials");
     }
 
     let digest = sha256_digest(&form.token);
@@ -1564,6 +1692,15 @@ pub async fn register_handler(
     let auth_method = req
         .token_endpoint_auth_method
         .unwrap_or_else(|| "client_secret_post".to_string());
+    if !matches!(
+        auth_method.as_str(),
+        "none" | "client_secret_post" | "client_secret_basic"
+    ) {
+        return token_error(
+            "invalid_client_metadata",
+            "Unsupported token_endpoint_auth_method; expected none, client_secret_post, or client_secret_basic",
+        );
+    }
     let client_id = format!("waldo_{}", random_token());
     let client_secret = if auth_method == "none" {
         None
@@ -1572,6 +1709,17 @@ pub async fn register_handler(
     };
 
     let mut guard = oauth.inner.state.write().expect("oauth state poisoned");
+    let dynamic_count = guard.clients.values().filter(|c| c.is_dynamic).count();
+    if dynamic_count >= MAX_DYNAMIC_CLIENTS {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "error": "temporarily_unavailable",
+                "error_description": "Maximum number of dynamically registered clients reached"
+            })),
+        )
+            .into_response();
+    }
     guard.clients.insert(
         client_id.clone(),
         RegisteredClient {
@@ -1626,28 +1774,153 @@ fn extract_client_credentials(
     headers: &HeaderMap,
     form_client_id: Option<&str>,
     form_client_secret: Option<&str>,
-) -> (Option<String>, Option<String>) {
-    if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok())
-        && let Some(encoded) = auth.strip_prefix("Basic ")
-        && let Ok(decoded_bytes) = BASE64_STD.decode(encoded.trim())
-        && let Ok(decoded) = String::from_utf8(decoded_bytes)
-        && let Some((id, secret)) = decoded.split_once(':')
-    {
-        return (Some(id.to_string()), Some(secret.to_string()));
+) -> (Option<String>, Option<String>, bool) {
+    if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
+        let trimmed = auth.trim();
+        if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("basic ") {
+            let encoded = trimmed[6..].trim();
+            if let Ok(decoded_bytes) = BASE64_STD.decode(encoded)
+                && let Ok(decoded) = String::from_utf8(decoded_bytes)
+                && let Some((raw_id, raw_secret)) = decoded.split_once(':')
+            {
+                // RFC 6749 §2.3.1: client_id and client_secret in HTTP Basic are form-url-encoded.
+                return (
+                    Some(decode_form_component(raw_id)),
+                    Some(decode_form_component(raw_secret)),
+                    true,
+                );
+            }
+        }
     }
     (
         form_client_id.map(String::from),
         form_client_secret.map(String::from),
+        false,
     )
+}
+
+fn decode_form_component(s: &str) -> String {
+    if !s.contains('%') && !s.contains('+') {
+        return s.to_string();
+    }
+    url::form_urlencoded::parse(format!("v={s}").as_bytes())
+        .next()
+        .map(|(_, v)| v.into_owned())
+        .unwrap_or_else(|| s.to_string())
 }
 
 fn verify_pkce_s256(verifier: &str, expected_challenge: &str) -> bool {
     if verifier.len() < 43 || verifier.len() > 128 {
         return false;
     }
+    // RFC 7636 §4.1: `code-verifier = 43*128unreserved` (`ALPHA / DIGIT / "-" / "." / "_" / "~"`)
+    if !verifier
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+    {
+        return false;
+    }
     let digest = Sha256::digest(verifier.as_bytes());
     let computed = BASE64_URL.encode(digest);
     constant_time_eq(computed.as_bytes(), expected_challenge.as_bytes())
+}
+
+fn enforce_map_cap<K, V, F>(map: &mut HashMap<K, V>, cap: usize, mut key_fn: F)
+where
+    K: Clone + Eq + std::hash::Hash,
+    F: FnMut(&V) -> Instant,
+{
+    while map.len() >= cap {
+        let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, v)| key_fn(v))
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        map.remove(&oldest);
+    }
+}
+
+fn is_loopback_host_authority(authority: &str) -> bool {
+    let Ok(parsed) = Url::parse(&format!("http://{authority}")) else {
+        return false;
+    };
+    matches!(
+        parsed.host_str(),
+        Some("localhost") | Some("127.0.0.1") | Some("[::1]")
+    )
+}
+
+fn is_valid_host_authority(authority: &str) -> bool {
+    if authority.is_empty()
+        || authority.len() > 253
+        || !authority
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
+    {
+        return false;
+    }
+    let Ok(parsed) = Url::parse(&format!("https://{authority}")) else {
+        return false;
+    };
+    parsed.host_str().is_some()
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.path() == "/"
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+}
+
+fn resource_audience_matches(token_resource: Option<&str>, expected_resource: Option<&str>) -> bool {
+    let (Some(bound), Some(expected)) = (
+        token_resource.map(str::trim).filter(|s| !s.is_empty()),
+        expected_resource.map(str::trim).filter(|s| !s.is_empty()),
+    ) else {
+        return true;
+    };
+    let norm_bound = bound.trim_end_matches('/');
+    let norm_expected = expected.trim_end_matches('/');
+    if norm_bound.eq_ignore_ascii_case(norm_expected) {
+        return true;
+    }
+    if let (Ok(ub), Ok(ue)) = (Url::parse(norm_bound), Url::parse(norm_expected)) {
+        return ub.scheme().eq_ignore_ascii_case(ue.scheme())
+            && ub.host_str().map(str::to_ascii_lowercase)
+                == ue.host_str().map(str::to_ascii_lowercase)
+            && ub.port_or_known_default() == ue.port_or_known_default()
+            && ub.path().trim_end_matches('/') == ue.path().trim_end_matches('/');
+    }
+    false
+}
+
+fn is_same_origin_post(oauth: &OAuthService, headers: &HeaderMap) -> bool {
+    let Some(origin_raw) = headers.get("origin").and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    let trimmed = origin_raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let Ok(origin_url) = Url::parse(trimmed) else {
+        return false;
+    };
+    let expected_base = oauth.resolve_base_url(headers);
+    if let Ok(base_url) = Url::parse(&expected_base)
+        && origin_url.host_str().map(str::to_ascii_lowercase)
+            == base_url.host_str().map(str::to_ascii_lowercase)
+        && origin_url.port_or_known_default() == base_url.port_or_known_default()
+    {
+        return true;
+    }
+    if let Some(host_hdr) = headers.get("host").and_then(|v| v.to_str().ok())
+        && let Ok(host_url) = Url::parse(&format!("http://{}", host_hdr.trim()))
+        && origin_url.host_str().map(str::to_ascii_lowercase)
+            == host_url.host_str().map(str::to_ascii_lowercase)
+    {
+        return true;
+    }
+    false
 }
 
 fn sha256_digest(raw: &str) -> [u8; 32] {
@@ -1717,10 +1990,49 @@ fn append_query_params(base: &str, params: &[(&str, &str)], state: Option<&str>)
 fn token_error(error: &'static str, description: &'static str) -> Response {
     (
         StatusCode::BAD_REQUEST,
+        [("cache-control", "no-store"), ("pragma", "no-cache")],
         Json(json!({
             "error": error,
             "error_description": description
         })),
+    )
+        .into_response()
+}
+
+/// RFC 6749 §5.2: `invalid_client` MUST return HTTP 401 Unauthorized (with `WWW-Authenticate` when Basic auth was used).
+fn invalid_client_error(used_basic_auth: bool, description: &'static str) -> Response {
+    let mut resp = (
+        StatusCode::UNAUTHORIZED,
+        [("cache-control", "no-store"), ("pragma", "no-cache")],
+        Json(json!({
+            "error": "invalid_client",
+            "error_description": description
+        })),
+    )
+        .into_response();
+    if used_basic_auth {
+        resp.headers_mut().insert(
+            axum::http::header::WWW_AUTHENTICATE,
+            axum::http::HeaderValue::from_static("Basic realm=\"waldo-oauth\""),
+        );
+    }
+    resp
+}
+
+fn html_response_with_security_headers(status: StatusCode, body: String) -> Response {
+    (
+        status,
+        [
+            ("cache-control", "no-store"),
+            ("x-frame-options", "DENY"),
+            ("x-content-type-options", "nosniff"),
+            ("referrer-policy", "no-referrer"),
+            (
+                "content-security-policy",
+                "default-src 'self' 'unsafe-inline' data:; frame-ancestors 'none'; form-action 'self'",
+            ),
+        ],
+        Html(body),
     )
         .into_response()
 }
@@ -1731,13 +2043,12 @@ const WALDO_FAVICON_DATA_URI: &str = "data:image/svg+xml,%3Csvg xmlns='http://ww
 
 fn oauth_error_html(status: StatusCode, message: &str) -> Response {
     let safe = html_escape(message);
-    (
+    html_response_with_security_headers(
         status,
-        Html(format!(
+        format!(
             "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><link rel=\"icon\" type=\"image/svg+xml\" href=\"{WALDO_FAVICON_DATA_URI}\"><title>Waldo OAuth Error</title></head><body style=\"font-family:system-ui,-apple-system,sans-serif;background:#09090b;color:#fafafa;margin:0;padding:24px;display:flex;justify-content:center;align-items:center;min-height:100vh;\"><div style=\"background:#141419;border:1px solid rgba(255,255,255,0.12);border-radius:16px;max-width:440px;width:100%;padding:26px;\"><div style=\"display:flex;align-items:center;gap:12px;margin-bottom:14px;\">{WALDO_INLINE_LOGO_SVG}<h2 style=\"margin:0;font-size:18px;\">授权请求无效</h2></div><p style=\"margin:0;color:#ef4444;font-size:14px;line-height:1.6;\">{safe}</p></div></body></html>"
-        )),
+        ),
     )
-        .into_response()
 }
 
 fn html_escape(input: &str) -> String {

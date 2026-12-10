@@ -71,7 +71,7 @@ jobs:
           install -m755 target/release/waldo "$stage/waldo"
           strip --strip-unneeded "$stage/waldo"
           test "$("$stage/waldo" --version)" = "waldo ${version}"
-          cp waldo.example.toml README.md assets/icon.png assets/logo.svg packaging/linux/io.waldo.mcp.desktop "$stage/"
+          cp waldo.example.toml README.md LICENSE assets/icon.png assets/logo.svg packaging/linux/io.waldo.mcp.desktop "$stage/"
           tar -czf "target/dist/${bundle}.tar.gz" -C "$RUNNER_TEMP" "$bundle"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -167,7 +167,7 @@ jobs:
           $extract = "$env:RUNNER_TEMP/Waldo-Portable"
           if (Test-Path $extract) { Remove-Item -Recurse -Force $extract }
           Expand-Archive -LiteralPath $zip -DestinationPath $extract
-          foreach ($f in @("waldo.exe", "waldo.ico", "waldo.example.toml", "README.md")) {
+          foreach ($f in @("waldo.exe", "waldo.ico", "waldo.example.toml", "README.md", "LICENSE")) {
             if (!(Test-Path "$extract/$f")) { throw "Missing packaged file: $f" }
           }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
