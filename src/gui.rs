@@ -2192,19 +2192,18 @@ pub fn run_gui(config: Config, config_path: Option<PathBuf>) -> Result<()> {
         let quit_for_run = explicit_quit.clone();
         let app_for_reopen = app.clone();
         let quit_for_reopen = explicit_quit.clone();
-        Application::new()
-            .with_assets(WaldoAssets)
-            .on_reopen(move |cx| {
-                if cx.windows().is_empty() && !quit_for_reopen.load(Ordering::SeqCst) {
-                    open_waldo_main_window(
-                        cx,
-                        app_for_reopen.clone(),
-                        quit_for_reopen.clone(),
-                        tray_available,
-                    );
-                }
-            })
-            .run(move |cx: &mut App| {
+        let gpui_app = Application::new().with_assets(WaldoAssets);
+        gpui_app.on_reopen(move |cx| {
+            if cx.windows().is_empty() && !quit_for_reopen.load(Ordering::SeqCst) {
+                open_waldo_main_window(
+                    cx,
+                    app_for_reopen.clone(),
+                    quit_for_reopen.clone(),
+                    tray_available,
+                );
+            }
+        });
+        gpui_app.run(move |cx: &mut App| {
                 bind_waldo_global_keys(cx);
                 open_waldo_main_window(
                     cx,
