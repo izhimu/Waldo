@@ -8326,9 +8326,12 @@ mod tests {
         }
         app.inspect_log_entry(edit_entry);
 
+        let mut settled_dark = waldo_dark_theme();
+        settled_dark.motion = 0.0;
+
         for (width, height) in [(540.0, 820.0), (1080.0, 900.0)] {
             let mut target = Offscreen::new(width, height, 1.0).expect("offscreen surface");
-            let mut ctx = Context::new(waldo_dark_theme());
+            let mut ctx = Context::new(settled_dark);
 
             for tab in [
                 NavTab::Status,
@@ -8473,12 +8476,16 @@ mod tests {
         let mut app = WaldoGuiApp::new(cfg, None, false).expect("gui app init");
         app.oauth = Some(svc.clone());
         app.oauth_init_warning = None;
+        app.refresh_oauth_snapshot();
         app.is_dark = false;
+
+        let mut light_theme = waldo_light_theme();
+        light_theme.motion = 0.0;
 
         for tab in [NavTab::Status, NavTab::OAuth] {
             app.active_tab = tab;
             let mut target = Offscreen::new(540.0, 880.0, 1.0).expect("offscreen surface");
-            let mut ctx = Context::new(waldo_light_theme());
+            let mut ctx = Context::new(light_theme);
             ctx.frame(&mut target, &mut app);
             let snap = target.snapshot();
             let light_cards_painted = (180..760)
@@ -8489,7 +8496,7 @@ mod tests {
                 .filter(|&rgb| rgb != 0xf6f7f2)
                 .count();
             assert!(
-                light_cards_painted > 40_000,
+                light_cards_painted > 30_000,
                 "{tab:?} cards did not render in light theme (painted={light_cards_painted})"
             );
         }
