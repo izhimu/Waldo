@@ -14,10 +14,10 @@
 
 Waldo 基于 **Rust** 与 **CPUI** 构建，通过 **单一可执行文件（原生桌面控制台 + 托盘常驻 + 无头服务端 + Stdio CLI）**，配合 **OAuth 2.1 + PKCE 本机实时批准**、**多工作区隔离**与 **脱敏 JSONL 审计日志**，实现零长效静态密钥的本地远程 MCP（Model Context Protocol）接入。
 
-[0.1.1 更新日志](CHANGELOG.md) · [主要功能](#主要功能) · [系统架构](#系统架构) · [工具集设计](#工具集设计) · [安装与快速开始](#安装与快速开始) · [安全与合规边界](#安全与合规边界) · [从源码开发](#从源码开发) · [路线图](#路线图) · [赞助支持](#赞助支持)
+[0.1.2 更新日志](CHANGELOG.md) · [主要功能](#主要功能) · [系统架构](#系统架构) · [工具集设计](#工具集设计) · [安装与快速开始](#安装与快速开始) · [发行与软件升级](docs/release-updates.md) · [安全与合规边界](#安全与合规边界) · [从源码开发](#从源码开发) · [路线图](#路线图) · [赞助支持](#赞助支持)
 
 > [!NOTE]
-> Waldo 源自科幻经典中用于远程精密操控的机械手 *Waldo*。当前 `v0.1.1` 已完整实现 Streamable HTTP / Stdio 双传输、内置 OAuth 2.1 + PKCE 授权网关、请求速率限制、多工作区按客户端隔离、参考 `pi-agent` 的 10 项核心工具、审计凭据脱敏与自动轮转、全量集成测试及跨平台原生桌面控制台；高危操作交互式二次确认见[路线图](#路线图)。
+> Waldo 源自科幻经典中用于远程精密操控的机械手 *Waldo*。当前 `v0.1.2` 已完整实现 Streamable HTTP / Stdio 双传输、内置 OAuth 2.1 + PKCE 授权网关、请求速率限制、多工作区按客户端隔离、参考 `pi-agent` 的 10 项核心工具、审计凭据脱敏与自动轮转、跨平台原生桌面控制台，以及经 SHA-256 校验的桌面端与 CLI 在线软件升级（支持 Linux `DEB` / `RPM` / `AppImage` / `tar.gz` 四种发行包）；高危操作交互式二次确认见[路线图](#路线图)。
 
 ![Waldo 桌面控制台总览](docs/screenshots/overview.png)
 
@@ -38,6 +38,7 @@ Waldo 基于 **Rust** 与 **CPUI** 构建，通过 **单一可执行文件（原
   - 每次远端会话、工具调用、修改 Diff 与沙箱拦截均以 `0600` 私有权限记录为结构化 **JSONL 审计日志**（内置常见凭据自动脱敏与默认 16MB 自动轮转），可在桌面端「活动记录」按全部 / 写入变更 / 拦截异常实时搜索与抽屉详情追溯。
   - 桌面端基于纯 CPU 渲染的 **CPUI** 构建，零 GPU 依赖、静默驻留零开销，关闭主窗口后自动收起至系统托盘（Linux 采用纯 D-Bus `StatusNotifierItem`，无 GTK 依赖）。
   - 内置浅色 / 深色双主题（`Mod+D`）、简体中文 / English 双语实时切换（`Mod+L`）、全局命令面板（`Mod+K`）与 `Mod+1..5` / `Mod+,` 键盘导航，并支持 `WALDO_REDUCE_MOTION=1` 减弱动效。
+  - 支持 **SHA-256 校验的在线软件升级**（桌面端「设置 → 软件更新」+ 命令行 `waldo update`）：后台静默检测 GitHub Releases 正式版本，Linux 四种发行包（`DEB` / `RPM` / `AppImage` / `tar.gz`）支持应用内一键下载校验、`.previous` 备份原子替换或 `pkexec` 系统包升级及无端口冲突的握手重启，详见[发行与软件升级](docs/release-updates.md)。
 
 ### 界面预览
 
@@ -131,7 +132,7 @@ Waldo 原生支持两种传输模式：
 | --- | --- |
 | **Windows x64** | 解压 `waldo-*-windows-x86_64.zip` 后双击 `waldo.exe` 启动桌面端（Release 模式无黑框控制台，在终端带参数运行时自动挂载父控制台输出）。 |
 | **macOS**（Apple Silicon / Intel） | 分别下载 `waldo-*-macos-aarch64.dmg` 或 `waldo-*-macos-x86_64.dmg`，将 `Waldo.app` 拖入「应用程序」；CLI 路径为 `/Applications/Waldo.app/Contents/MacOS/waldo`。 |
-| **Linux**（`x86_64` / `ARM64`） | 解压 `waldo-*-linux-x86_64.tar.gz` 或 `waldo-*-linux-aarch64.tar.gz` 后直接运行 `./waldo`；首次启动自动注册用户级桌面入口 `io.waldo.mcp.desktop` 与应用图标。 |
+| **Linux**（`x86_64` / `ARM64`） | 提供 **DEB**（`waldo_*_amd64.deb` / `arm64.deb`）、**RPM**（`waldo-*-linux-*.rpm`）、**AppImage**（`waldo-*-linux-*.AppImage`，可执行 `--install-desktop` 注册菜单快捷方式）与便携 **`tar.gz`** 四种包，均支持应用内及 `waldo update` 在线升级。 |
 
 ### 2. 启动桌面控制台并暴露 HTTPS 隧道
 
@@ -172,6 +173,7 @@ cloudflared tunnel --url http://127.0.0.1:8787
 ```sh
 waldo init                     # 在用户配置目录生成 0600 私有权限的示例 waldo.toml（支持 -o/--output 与 --force）
 waldo check                    # 校验配置文件、工作区沙箱边界、启用工具与 OAuth/鉴权就绪状态
+waldo update                   # 查询 GitHub Releases 并经 SHA-256 校验在线升级（支持 --check 与 -y/--yes）
 waldo gui                      # 显式启动原生桌面控制台（支持 --bind / --mode / --root 覆盖）
 waldo serve                    # 启动无头 MCP 服务端（支持 --transport http|stdio）
 waldo serve --transport stdio  # 以 Stdio 模式供本地 MCP 客户端直接拉起
@@ -239,7 +241,7 @@ cargo test --lib generate_readme_screenshots -- --ignored
 
 - **macOS**：运行 `./packaging/macos/bundle-macos.sh`（可选传入目标三元组如 `aarch64-apple-darwin`），生成带 Retina `AppIcon.icns` 与本地 ad-hoc 签名的 `target/macos/Waldo.app`。
 - **Windows**：在 PowerShell 中运行 `.\packaging\windows\package-windows.ps1`，生成包含 `waldo.exe`、`waldo.ico`、`waldo.example.toml`、`README.md` 与 `LICENSE` 的便携包 `target/windows-dist/Waldo-<target>.zip`。
-- **Linux**：运行 `cargo build --release`，主二进制位于 `target/release/waldo`，配套桌面入口位于 [io.waldo.mcp.desktop](packaging/linux/io.waldo.mcp.desktop)。推送 `vMAJOR.MINOR.PATCH` 标签会触发 GitHub Actions 自动构建并发布五大平台发行附件。
+- **Linux**：运行 `./packaging/linux/package-linux.sh`（支持默认 `tar.gz` 以及 `--deb`、`--rpm`、`--appimage` 参数），在 `target/dist/` 生成对应发行包；推送 `vMAJOR.MINOR.PATCH` 标签会触发 GitHub Actions 自动构建、验证并发布全部 11 个跨平台发行附件（详见[发行与软件升级](docs/release-updates.md)）。
 
 <details>
 <summary>核心技术栈</summary>

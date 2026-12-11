@@ -607,6 +607,138 @@ impl Language {
             Self::EnUs => format!("Defaults to folder name: {auto_alias}"),
         }
     }
+
+    pub fn fmt_update_asset_unavailable(self, version: &str) -> String {
+        match self {
+            Self::ZhCn => format!("已发布 v{version}，请前往 GitHub Releases 下载适用的发行包。"),
+            Self::EnUs => format!(
+                "Waldo v{version} is available; please download the package for your platform from GitHub Releases."
+            ),
+        }
+    }
+
+    pub fn fmt_update_received_unknown_total(self, bytes_str: &str) -> String {
+        match self {
+            Self::ZhCn => format!("已接收 {bytes_str}（总大小未知）"),
+            Self::EnUs => format!("Received {bytes_str} (total size unknown)"),
+        }
+    }
+
+    pub fn fmt_update_available_in_app(self, version: &str) -> String {
+        match self {
+            Self::ZhCn => {
+                format!("发现新版本 v{version}，确认后将在应用内直接下载、校验 SHA-256 并完成安装。")
+            }
+            Self::EnUs => format!(
+                "Waldo v{version} is available and can be downloaded, SHA-256 verified, and installed directly in-app."
+            ),
+        }
+    }
+
+    pub fn fmt_update_ready_to_restart(self, version: &str) -> String {
+        match self {
+            Self::ZhCn => format!(
+                "已完成 Waldo v{version} 的安装与版本验证。点击「立即重启」即可无感切换至新版网关。"
+            ),
+            Self::EnUs => format!(
+                "Waldo v{version} has been installed and verified. Click \"Restart Now\" to switch to the updated gateway."
+            ),
+        }
+    }
+
+    pub fn fmt_update_skipped_version_label(self, version: &str) -> String {
+        match self {
+            Self::ZhCn => format!("已忽略版本 v{version}"),
+            Self::EnUs => format!("Skipped version v{version}"),
+        }
+    }
+
+    pub fn fmt_update_top_badge_available(self, version: &str) -> String {
+        match self {
+            Self::ZhCn => format!("新版本 v{version}"),
+            Self::EnUs => format!("Update v{version}"),
+        }
+    }
+
+    pub fn fmt_update_top_badge_ready(self, version: &str) -> String {
+        match self {
+            Self::ZhCn => format!("重启至 v{version}"),
+            Self::EnUs => format!("Restart v{version}"),
+        }
+    }
+
+    pub fn fmt_update_top_badge_progress(self, percent: Option<u8>, installing: bool) -> String {
+        match (self, installing, percent) {
+            (Self::ZhCn, true, _) => "正在安装…".to_string(),
+            (Self::ZhCn, false, Some(pct)) => format!("更新 {pct}%"),
+            (Self::ZhCn, false, None) => "正在下载…".to_string(),
+            (Self::EnUs, true, _) => "Installing…".to_string(),
+            (Self::EnUs, false, Some(pct)) => format!("Updating {pct}%"),
+            (Self::EnUs, false, None) => "Downloading…".to_string(),
+        }
+    }
+
+    pub fn fmt_update_banner_title(self, version: &str, ready_to_restart: bool) -> String {
+        match (self, ready_to_restart) {
+            (Self::ZhCn, true) => format!("Waldo v{version} 已安装就绪"),
+            (Self::ZhCn, false) => format!("发现新版本 Waldo v{version}"),
+            (Self::EnUs, true) => format!("Waldo v{version} is ready"),
+            (Self::EnUs, false) => format!("New version Waldo v{version} available"),
+        }
+    }
+
+    pub fn fmt_update_banner_detail(
+        self,
+        current_version: &str,
+        target_version: &str,
+        ready_to_restart: bool,
+        can_install_in_app: bool,
+    ) -> String {
+        match (self, ready_to_restart, can_install_in_app) {
+            (Self::ZhCn, true, _) => format!(
+                "新版本已通过 SHA-256 与运行校验，立即重启即可切换至 v{target_version}。"
+            ),
+            (Self::ZhCn, false, true) => format!(
+                "当前运行 v{current_version}，支持在应用内一键下载、校验并完成升级。"
+            ),
+            (Self::ZhCn, false, false) => format!(
+                "当前运行 v{current_version}，请前往 GitHub Releases 下载对应平台的安装包。"
+            ),
+            (Self::EnUs, true, _) => format!(
+                "SHA-256 and executable checks passed. Restart now to switch to v{target_version}."
+            ),
+            (Self::EnUs, false, true) => format!(
+                "Currently running v{current_version}. Download, verify, and install directly in-app."
+            ),
+            (Self::EnUs, false, false) => format!(
+                "Currently running v{current_version}. Download the latest package from GitHub Releases."
+            ),
+        }
+    }
+
+    pub fn fmt_toast_update_found(self, version: &str, can_install_in_app: bool) -> String {
+        match (self, can_install_in_app) {
+            (Self::ZhCn, true) => {
+                format!("发现新版本 Waldo v{version}，可在「设置 → 软件更新」中下载安装")
+            }
+            (Self::ZhCn, false) => {
+                format!("发现新版本 Waldo v{version}，请前往 GitHub Releases 下载更新")
+            }
+            (Self::EnUs, true) => {
+                format!("Waldo v{version} is available under Settings → Software Updates")
+            }
+            (Self::EnUs, false) => {
+                format!("Waldo v{version} is available on GitHub Releases")
+            }
+        }
+    }
+
+    pub fn fmt_toast_update_ready(self, version: &str) -> String {
+        match self {
+            Self::ZhCn => format!("Waldo v{version} 已安装就绪，重启桌面即可生效"),
+            Self::EnUs => format!("Waldo v{version} installed; restart to apply"),
+        }
+    }
 }
 
 /// Static compile-time-verified translation catalog for Waldo Desktop.
@@ -867,6 +999,54 @@ pub struct I18n {
     pub cmd_mode_workspace_write: &'static str,
     pub cmd_toggle_theme: &'static str,
     pub cmd_toggle_language: &'static str,
+    pub cmd_check_updates: &'static str,
+
+    // Software Updates (Settings, Top Chrome, Banner & Notes)
+    pub settings_updates_card: &'static str,
+    pub settings_updates_sub: &'static str,
+    pub update_current_version_label: &'static str,
+    pub update_target_version_label: &'static str,
+    pub update_channel_label: &'static str,
+    pub update_channel_source_build: &'static str,
+    pub update_channel_macos_dmg: &'static str,
+    pub update_channel_windows_zip: &'static str,
+    pub update_detecting_install: &'static str,
+    pub update_badge_available: &'static str,
+    pub update_badge_ready: &'static str,
+    pub update_badge_failed: &'static str,
+    pub update_checking_status: &'static str,
+    pub update_stage_downloading: &'static str,
+    pub update_stage_cancelling: &'static str,
+    pub update_stage_verifying: &'static str,
+    pub update_stage_installing: &'static str,
+    pub update_progress_waiting: &'static str,
+    pub update_btn_check: &'static str,
+    pub update_btn_checking: &'static str,
+    pub update_btn_retry: &'static str,
+    pub update_btn_install: &'static str,
+    pub update_btn_cancel_download: &'static str,
+    pub update_btn_cancelling: &'static str,
+    pub update_btn_restart_now: &'static str,
+    pub update_btn_restarting: &'static str,
+    pub update_btn_retry_restart: &'static str,
+    pub update_btn_open_releases: &'static str,
+    pub update_btn_skip_version: &'static str,
+    pub update_btn_later: &'static str,
+    pub update_btn_restore_reminder: &'static str,
+    pub update_auto_check_title: &'static str,
+    pub update_auto_check_badge: &'static str,
+    pub update_auto_check_desc: &'static str,
+    pub update_skipped_version_desc: &'static str,
+    pub update_note_up_to_date: &'static str,
+    pub update_note_no_release: &'static str,
+    pub update_note_manual_required: &'static str,
+    pub update_note_download_cancelled: &'static str,
+    pub update_note_cancelling: &'static str,
+    pub update_note_windows_hint: &'static str,
+    pub update_note_macos_hint: &'static str,
+    pub update_note_source_build_hint: &'static str,
+    pub update_restart_failed_fallback: &'static str,
+    pub update_failed_fallback: &'static str,
 }
 
 pub const ZH_CN: I18n = I18n {
@@ -1113,6 +1293,53 @@ pub const ZH_CN: I18n = I18n {
     cmd_mode_workspace_write: "权限：切换为 工作区读写",
     cmd_toggle_theme: "外观：切换深色 / 浅色主题",
     cmd_toggle_language: "语言：切换为 English",
+    cmd_check_updates: "更新：检查 GitHub Releases 最新版本",
+
+    settings_updates_card: "软件更新",
+    settings_updates_sub: "从 GitHub Releases 获取经 SHA-256 校验的正式发行版本。",
+    update_current_version_label: "当前运行版本",
+    update_target_version_label: "最新目标版本",
+    update_channel_label: "当前安装形态",
+    update_channel_source_build: "源码本地构建",
+    update_channel_macos_dmg: "macOS 应用包 (DMG)",
+    update_channel_windows_zip: "Windows 便携版 (ZIP)",
+    update_detecting_install: "正在检测当前安装方式…",
+    update_badge_available: "发现新版本",
+    update_badge_ready: "待重启生效",
+    update_badge_failed: "更新失败",
+    update_checking_status: "正在从 GitHub Releases 检查最新正式版本…",
+    update_stage_downloading: "正在下载官方发行包…",
+    update_stage_cancelling: "正在取消下载…",
+    update_stage_verifying: "正在校验文件大小与 SHA-256 摘要…",
+    update_stage_installing: "正在原子安装并验证新版 Waldo，请保持窗口打开…",
+    update_progress_waiting: "等待响应数据…",
+    update_btn_check: "检查更新",
+    update_btn_checking: "正在检查…",
+    update_btn_retry: "重试",
+    update_btn_install: "下载并安装",
+    update_btn_cancel_download: "取消下载",
+    update_btn_cancelling: "正在取消…",
+    update_btn_restart_now: "立即重启",
+    update_btn_restarting: "正在重启…",
+    update_btn_retry_restart: "重试重启",
+    update_btn_open_releases: "查看 GitHub 发行版",
+    update_btn_skip_version: "忽略此版本",
+    update_btn_later: "稍后",
+    update_btn_restore_reminder: "恢复提醒",
+    update_auto_check_title: "自动检查软件更新",
+    update_auto_check_badge: "推荐",
+    update_auto_check_desc: "启动桌面控制台及长时间运行时，后台静默检查 GitHub Releases 并在发现新版本时提示。",
+    update_skipped_version_desc: "后台自动检查将跳过该版本的横幅与顶栏提醒，直至发布更高版本。",
+    update_note_up_to_date: "当前已是最新正式版本。",
+    update_note_no_release: "暂无正式发行版。",
+    update_note_manual_required: "当前安装需前往 GitHub Releases 手动下载升级。",
+    update_note_download_cancelled: "下载已取消，可随时重新下载并安装。",
+    update_note_cancelling: "正在取消下载…",
+    update_note_windows_hint: "发现新版本后，可在 GitHub Releases 下载便携 ZIP，退出 Waldo 后解压覆盖。",
+    update_note_macos_hint: "发现新版本后，可下载对应架构的 DMG，退出 Waldo 后替换应用。",
+    update_note_source_build_hint: "当前为源码构建；正式发行版支持 Linux 四种包（tar.gz / DEB / RPM / AppImage）应用内升级。",
+    update_restart_failed_fallback: "启动新版 Waldo 失败，请点击重试或手动重启应用。",
+    update_failed_fallback: "检查或安装更新失败，请稍后重试。",
 };
 
 pub const EN_US: I18n = I18n {
@@ -1359,6 +1586,53 @@ pub const EN_US: I18n = I18n {
     cmd_mode_workspace_write: "Security: Switch to Workspace Write",
     cmd_toggle_theme: "Appearance: Toggle Dark / Light Theme",
     cmd_toggle_language: "Language: 切换为 简体中文",
+    cmd_check_updates: "Updates: Check GitHub Releases for New Version",
+
+    settings_updates_card: "Software Updates",
+    settings_updates_sub: "Fetch SHA-256 verified stable releases from GitHub Releases.",
+    update_current_version_label: "Current Version",
+    update_target_version_label: "Target Version",
+    update_channel_label: "Install Format",
+    update_channel_source_build: "Local Source Build",
+    update_channel_macos_dmg: "macOS Disk Image (DMG)",
+    update_channel_windows_zip: "Windows Portable (ZIP)",
+    update_detecting_install: "Detecting installation format…",
+    update_badge_available: "Update Available",
+    update_badge_ready: "Ready to Restart",
+    update_badge_failed: "Update Failed",
+    update_checking_status: "Checking GitHub Releases for the latest stable version…",
+    update_stage_downloading: "Downloading official release package…",
+    update_stage_cancelling: "Cancelling download…",
+    update_stage_verifying: "Verifying file size and SHA-256 digest…",
+    update_stage_installing: "Atomically installing and verifying new Waldo binary; keep Waldo open…",
+    update_progress_waiting: "Waiting for response stream…",
+    update_btn_check: "Check for Updates",
+    update_btn_checking: "Checking…",
+    update_btn_retry: "Retry",
+    update_btn_install: "Download & Install",
+    update_btn_cancel_download: "Cancel Download",
+    update_btn_cancelling: "Cancelling…",
+    update_btn_restart_now: "Restart Now",
+    update_btn_restarting: "Restarting…",
+    update_btn_retry_restart: "Retry Restart",
+    update_btn_open_releases: "View GitHub Releases",
+    update_btn_skip_version: "Skip Version",
+    update_btn_later: "Later",
+    update_btn_restore_reminder: "Restore Alert",
+    update_auto_check_title: "Automatically Check for Updates",
+    update_auto_check_badge: "Recommended",
+    update_auto_check_desc: "Silently check GitHub Releases on launch and every 12 hours, notifying you when a new version is published.",
+    update_skipped_version_desc: "Background checks will suppress topbar and banner alerts for this version until a newer release arrives.",
+    update_note_up_to_date: "You are running the latest stable version.",
+    update_note_no_release: "No stable release published yet.",
+    update_note_manual_required: "This installation requires a manual upgrade via GitHub Releases.",
+    update_note_download_cancelled: "Download cancelled. You can install again anytime.",
+    update_note_cancelling: "Cancelling download…",
+    update_note_windows_hint: "When an update is available, download the portable ZIP from GitHub Releases and replace waldo.exe after quitting.",
+    update_note_macos_hint: "When an update is available, download the matching DMG from GitHub Releases and replace Waldo.app after quitting.",
+    update_note_source_build_hint: "Running a local source build; official Linux packages (tar.gz / DEB / RPM / AppImage) support in-app upgrades.",
+    update_restart_failed_fallback: "Failed to launch the updated Waldo process; click retry or restart manually.",
+    update_failed_fallback: "Failed to check or install updates; please try again.",
 };
 
 #[cfg(test)]
@@ -1617,6 +1891,52 @@ mod tests {
             t.cmd_mode_readonly,
             t.cmd_mode_workspace_write,
             t.cmd_toggle_theme,
+            t.cmd_check_updates,
+            t.settings_updates_card,
+            t.settings_updates_sub,
+            t.update_current_version_label,
+            t.update_target_version_label,
+            t.update_channel_label,
+            t.update_channel_source_build,
+            t.update_channel_macos_dmg,
+            t.update_channel_windows_zip,
+            t.update_detecting_install,
+            t.update_badge_available,
+            t.update_badge_ready,
+            t.update_badge_failed,
+            t.update_checking_status,
+            t.update_stage_downloading,
+            t.update_stage_cancelling,
+            t.update_stage_verifying,
+            t.update_stage_installing,
+            t.update_progress_waiting,
+            t.update_btn_check,
+            t.update_btn_checking,
+            t.update_btn_retry,
+            t.update_btn_install,
+            t.update_btn_cancel_download,
+            t.update_btn_cancelling,
+            t.update_btn_restart_now,
+            t.update_btn_restarting,
+            t.update_btn_retry_restart,
+            t.update_btn_open_releases,
+            t.update_btn_skip_version,
+            t.update_btn_later,
+            t.update_btn_restore_reminder,
+            t.update_auto_check_title,
+            t.update_auto_check_badge,
+            t.update_auto_check_desc,
+            t.update_skipped_version_desc,
+            t.update_note_up_to_date,
+            t.update_note_no_release,
+            t.update_note_manual_required,
+            t.update_note_download_cancelled,
+            t.update_note_cancelling,
+            t.update_note_windows_hint,
+            t.update_note_macos_hint,
+            t.update_note_source_build_hint,
+            t.update_restart_failed_fallback,
+            t.update_failed_fallback,
         ];
         for s in fields {
             assert!(!s.is_empty());
@@ -1635,5 +1955,10 @@ mod tests {
             true
         )));
         assert!(!contains_cjk(en.mode_guardrail_line(SecurityMode::Full)));
+        assert!(!contains_cjk(&en.fmt_update_asset_unavailable("0.2.0")));
+        assert!(!contains_cjk(&en.fmt_update_available_in_app("0.2.0")));
+        assert!(!contains_cjk(&en.fmt_update_ready_to_restart("0.2.0")));
+        assert!(!contains_cjk(&en.fmt_update_banner_title("0.2.0", false)));
+        assert!(!contains_cjk(&en.fmt_update_banner_detail("0.1.1", "0.2.0", false, true)));
     }
 }

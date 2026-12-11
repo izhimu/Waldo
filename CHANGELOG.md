@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.1.2 - 2026-12-10
+
+### Online Software Updates
+- Added SHA-256-verified online release discovery and self-update (`src/update.rs`, `src/update/`) backed by `izhimu/Waldo` GitHub Releases with strict HTTPS host whitelisting, SemVer precedence checks, and asset size/digest verification.
+- Implemented in-place Linux upgrades across all four distribution formats (`tar.gz`, `AppImage`, `DEB`, and `RPM`):
+  - Portable `tar.gz` and `AppImage` builds acquire an exclusive file lock, stream-verify size and SHA-256 checksums, stage and `--version`-check the new executable on the same filesystem, preserve the prior binary as `<filename>.previous` via hard link, and atomically replace the active binary.
+  - System `DEB` and `RPM` packages verify `/usr/bin/waldo` package ownership and downloaded package metadata (`dpkg-query`/`dpkg-deb`, `rpm`) before invoking polkit (`pkexec`) with `apt-get --only-upgrade` or `dnf upgrade`.
+- Added zero-downtime `UnixStream` socketpair restart handoff (`--after-update`), ensuring the updated binary confirms startup before the running CPUI desktop flushes state, releases the HTTP MCP listen port and system tray, and exits cleanly.
+- Added headless-compatible `waldo update` (`--check`, `-y`/`--yes`) CLI subcommand available in both default GUI and `--no-default-features` server builds.
+
+### Desktop Console & Localization
+- Added the **Software Updates** card under Settings in the CPUI desktop console with live byte/percentage download progress bar, download cancellation, detected installation channel, automatic background update checks (2s after launch and every 12h, persisted in `ui.json`), and skipped-version management.
+- Added clickable topbar update status pills, Settings navigation badges, a non-intrusive global update prompt banner (Wide & Compact layouts), and a `Mod+K` Command Palette update check action, all with live `zh-CN` / `en-US` bilingual switching.
+- Added `waldo --install-desktop` on Linux and updated automatic `.desktop` registration to resolve outer `.AppImage` paths instead of ephemeral FUSE mount points.
+
+### Packaging & Release Pipeline
+- Added unified Linux packaging and verification scripts (`packaging/linux/package-linux.sh`, `waldo.spec`, `build-appimage.sh`, `verify-packages.sh`) producing `tar.gz`, `DEB`, `RPM`, and `AppImage` artifacts for both `x86_64` and `aarch64`.
+- Updated `.github/workflows/release.yml` to build, install-test (Ubuntu DEB + Fedora RPM container + AppImage desktop integration), and publish all 11 cross-platform release packages, and documented the workflow in `docs/release-updates.md`.
+
 ## 0.1.1 - 2026-12-10
 
 ### Security

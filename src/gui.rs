@@ -17,6 +17,10 @@ use crate::motion::{
 use crate::oauth::{OAuthPendingInfo, OAuthService, OAuthSnapshot};
 use crate::security::SecurityGuard;
 use crate::tools::ToolRegistry;
+use crate::update::{
+    UpdateBadgeState, UpdatePhase, UpdateSnapshot, UpdateStatusNote, Updater,
+    describe_download_progress, open_releases_page, update_badge_state, update_prompt_content,
+};
 use anyhow::{Context as AnyhowContext, Result};
 use chrono::{DateTime, Local, Utc};
 use cpui::{
@@ -213,6 +217,45 @@ enum RuntimeEvent {
         generation: u64,
         status: ServerStatus,
     },
+    UpdaterInitialized(Updater),
+    AutoUpdateTick {
+        generation: u64,
+    },
+    UpdateProgress,
+    UpdateCheckFinished {
+        auto: bool,
+        ok: bool,
+    },
+    UpdateInstallFinished,
+    UpdateRestartFinished {
+        ok: bool,
+    },
+}
+
+const AUTO_UPDATE_INITIAL_DELAY: Duration = Duration::from_secs(2);
+const AUTO_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UpdateInFlight {
+    Check,
+    Install,
+}
+
+#[derive(Default)]
+struct UpdateUiState {
+    updater: Option<Updater>,
+    snapshot: Option<UpdateSnapshot>,
+    in_flight: Option<UpdateInFlight>,
+    restarting: bool,
+    quit_for_restart: bool,
+    auto_loop_generation: u64,
+    auto_loop_running: bool,
+    auto_checked_once: bool,
+    prompt_open: bool,
+    prompted_version: Option<String>,
+    notified_version: Option<String>,
+    notified_ready_version: Option<String>,
+    pending_toast: Option<String>,
 }
 
 struct NewClientForm {
@@ -369,12 +412,14 @@ pub struct WaldoGuiApp {
     workspace_form: WorkspaceEditorForm,
     pending_remove_workspace: Option<String>,
     settings_draft: SettingsDraft,
+    update_ui: UpdateUiState,
 
     // Unified motion & transition choreographers
     tab_motion: PageTransition,
     mode_motion: PageTransition,
     airlock_entrance: KeyedEntrance,
     banner_entrance: KeyedEntrance,
+    update_banner_entrance: KeyedEntrance,
     endpoint_copied_at: Option<Instant>,
 }
 
@@ -545,10 +590,12 @@ impl WaldoGuiApp {
             workspace_form: WorkspaceEditorForm::default(),
             pending_remove_workspace: None,
             settings_draft,
+            update_ui: UpdateUiState::default(),
             tab_motion: PageTransition::new(0, DURATION_STANDARD, 10.0),
             mode_motion: PageTransition::new(0, DURATION_FAST, 6.0),
             airlock_entrance: KeyedEntrance::default(),
             banner_entrance: KeyedEntrance::default(),
+            update_banner_entrance: KeyedEntrance::default(),
             endpoint_copied_at: None,
         })
     }
@@ -729,10 +776,284 @@ impl WaldoGuiApp {
 
         self.spawn_audit_listener();
         self.spawn_oauth_listener();
+        self.spawn_updater_init();
 
         if self.auto_start_server && matches!(self.server_status, ServerStatus::Stopped) {
             self.start_server();
         }
+    }
+
+    fn spawn_updater_init(&mut self) {
+        if !self.auto_start_server || self.update_ui.updater.is_some() {
+            return;
+        }
+        let tx = self.event_tx.clone();
+        let waker_slot = self.shared_waker.clone();
+        let _ = std::thread::Builder::new()
+            .name("waldo-updater-init".to_string())
+            .spawn(move || {
+                let updater = Updater::default();
+                let _ = tx.send(RuntimeEvent::UpdaterInitialized(updater));
+                wake_ui(&waker_slot);
+            });
+    }
+
+    fn sync_update_snapshot(&mut self) {
+        if let Some(ref updater) = self.update_ui.updater {
+            self.update_ui.snapshot = Some(updater.snapshot());
+        }
+    }
+
+    fn stop_auto_update_loop(&mut self) {
+        self.update_ui.auto_loop_generation = self.update_ui.auto_loop_generation.wrapping_add(1);
+        self.update_ui.auto_loop_running = false;
+    }
+
+    fn schedule_auto_update_loop(&mut self) {
+        if !self.auto_start_server
+            || !self.ui_state.auto_check_updates
+            || self.update_ui.updater.is_none()
+            || self.update_ui.auto_loop_running
+        {
+            return;
+        }
+        let Some(ref rt) = self.runtime else {
+            return;
+        };
+        self.update_ui.auto_loop_generation = self.update_ui.auto_loop_generation.wrapping_add(1);
+        let generation = self.update_ui.auto_loop_generation;
+        self.update_ui.auto_loop_running = true;
+        let first_already_checked = self.update_ui.auto_checked_once;
+        let tx = self.event_tx.clone();
+        let waker_slot = self.shared_waker.clone();
+        rt.spawn(async move {
+            let mut first = !first_already_checked;
+            loop {
+                let delay = if first {
+                    first = false;
+                    AUTO_UPDATE_INITIAL_DELAY
+                } else {
+                    AUTO_UPDATE_CHECK_INTERVAL
+                };
+                tokio::time::sleep(delay).await;
+                if tx
+                    .send(RuntimeEvent::AutoUpdateTick { generation })
+                    .is_err()
+                {
+                    break;
+                }
+                wake_ui(&waker_slot);
+            }
+        });
+    }
+
+    fn start_update_check(&mut self, auto: bool) {
+        self.update_ui.auto_checked_once = true;
+        let Some(updater) = self.update_ui.updater.clone() else {
+            return;
+        };
+        if self.update_ui.in_flight.is_some() || self.update_ui.restarting {
+            return;
+        }
+        let snapshot = updater.snapshot();
+        self.update_ui.snapshot = Some(snapshot.clone());
+        if !matches!(
+            snapshot.phase,
+            UpdatePhase::Idle | UpdatePhase::Available | UpdatePhase::Failed
+        ) {
+            return;
+        }
+        if !auto {
+            self.update_ui.prompt_open = false;
+        }
+        self.update_ui.in_flight = Some(UpdateInFlight::Check);
+        let tx = self.event_tx.clone();
+        let waker_slot = self.shared_waker.clone();
+        // Spawn a dedicated non-Tokio OS thread because `reqwest::blocking::Client` owns an internal runtime.
+        let spawned = std::thread::Builder::new()
+            .name("waldo-update-check".to_string())
+            .spawn(move || {
+                let res = if auto {
+                    updater.check_auto()
+                } else {
+                    updater.check()
+                };
+                let _ = tx.send(RuntimeEvent::UpdateCheckFinished {
+                    auto,
+                    ok: res.is_ok(),
+                });
+                wake_ui(&waker_slot);
+            });
+        if spawned.is_err() {
+            self.update_ui.in_flight = None;
+        }
+    }
+
+    fn start_update_install(&mut self) {
+        let Some(updater) = self.update_ui.updater.clone() else {
+            return;
+        };
+        if self.update_ui.in_flight.is_some() || self.update_ui.restarting {
+            return;
+        }
+        let snapshot = updater.snapshot();
+        self.update_ui.snapshot = Some(snapshot.clone());
+        if !snapshot.supported || snapshot.phase != UpdatePhase::Available {
+            return;
+        }
+        if let Some(target) = snapshot.target_version.as_deref()
+            && self.ui_state.skipped_update_version.as_deref() == Some(target)
+        {
+            self.ui_state.skipped_update_version = None;
+            self.flush_ui_state();
+        }
+        self.update_ui.prompt_open = false;
+        self.update_ui.in_flight = Some(UpdateInFlight::Install);
+        let tx = self.event_tx.clone();
+        let waker_slot = self.shared_waker.clone();
+        let spawned = std::thread::Builder::new()
+            .name("waldo-update-install".to_string())
+            .spawn(move || {
+                let mut last_wake = Instant::now();
+                let mut last_phase = UpdatePhase::Available;
+                let _ = updater.install_with_progress(|phase, done, total| {
+                    if phase != last_phase
+                        || done == total
+                        || last_wake.elapsed() >= Duration::from_millis(55)
+                    {
+                        last_phase = phase;
+                        last_wake = Instant::now();
+                        let _ = tx.send(RuntimeEvent::UpdateProgress);
+                        wake_ui(&waker_slot);
+                    }
+                });
+                let _ = tx.send(RuntimeEvent::UpdateInstallFinished);
+                wake_ui(&waker_slot);
+            });
+        if spawned.is_err() {
+            self.update_ui.in_flight = None;
+        }
+    }
+
+    fn cancel_update_install(&mut self) {
+        if let Some(ref updater) = self.update_ui.updater
+            && updater.cancel()
+        {
+            self.sync_update_snapshot();
+        }
+    }
+
+    fn start_update_restart(&mut self) {
+        let Some(updater) = self.update_ui.updater.clone() else {
+            return;
+        };
+        if self.update_ui.in_flight.is_some() || self.update_ui.restarting {
+            return;
+        }
+        let snapshot = updater.snapshot();
+        self.update_ui.snapshot = Some(snapshot.clone());
+        if snapshot.phase != UpdatePhase::ReadyToRestart {
+            return;
+        }
+        self.update_ui.prompt_open = false;
+        self.update_ui.restarting = true;
+        let tx = self.event_tx.clone();
+        let waker_slot = self.shared_waker.clone();
+        let spawned = std::thread::Builder::new()
+            .name("waldo-update-restart".to_string())
+            .spawn(move || {
+                let res = updater.restart();
+                let _ = tx.send(RuntimeEvent::UpdateRestartFinished { ok: res.is_ok() });
+                wake_ui(&waker_slot);
+            });
+        if spawned.is_err() {
+            self.update_ui.restarting = false;
+        }
+    }
+
+    fn handle_auto_update_result(&mut self) {
+        let Some(ref snap) = self.update_ui.snapshot else {
+            return;
+        };
+        let Some(prompt) =
+            update_prompt_content(Some(snap), self.ui_state.skipped_update_version.as_deref())
+        else {
+            return;
+        };
+        let version = prompt.version.clone();
+        if prompt.ready_to_restart {
+            if self.update_ui.notified_ready_version.as_deref() != Some(version.as_str()) {
+                self.update_ui.notified_ready_version = Some(version.clone());
+                self.update_ui.pending_toast =
+                    Some(self.language.fmt_toast_update_ready(&version));
+            }
+        } else if self.update_ui.notified_version.as_deref() != Some(version.as_str()) {
+            self.update_ui.notified_version = Some(version.clone());
+            self.update_ui.pending_toast = Some(
+                self.language
+                    .fmt_toast_update_found(&version, prompt.can_install_in_app),
+            );
+        }
+        if self.update_ui.prompted_version.as_deref() != Some(version.as_str()) {
+            self.update_ui.prompted_version = Some(version);
+            if self.active_tab != NavTab::Settings {
+                self.update_ui.prompt_open = true;
+            }
+        }
+    }
+
+    fn handle_post_install_update(&mut self) {
+        let Some(ref snap) = self.update_ui.snapshot else {
+            return;
+        };
+        match snap.phase {
+            UpdatePhase::ReadyToRestart => {
+                if let Some(version) = snap.target_version.as_deref()
+                    && self.update_ui.notified_ready_version.as_deref() != Some(version)
+                {
+                    self.update_ui.notified_ready_version = Some(version.to_owned());
+                    self.update_ui.pending_toast =
+                        Some(self.language.fmt_toast_update_ready(version));
+                }
+                if self.active_tab != NavTab::Settings {
+                    self.update_ui.prompt_open = true;
+                }
+            }
+            UpdatePhase::Failed if self.active_tab != NavTab::Settings => {
+                let msg = snap
+                    .localized_message(self.language)
+                    .unwrap_or_else(|| self.language.tr().update_failed_fallback.to_string());
+                self.update_ui.pending_toast = Some(msg);
+            }
+            _ => {}
+        }
+    }
+
+    fn effective_update_phase(&self) -> Option<UpdatePhase> {
+        let snap = self.update_ui.snapshot.as_ref()?;
+        Some(match (self.update_ui.in_flight, snap.phase) {
+            (
+                Some(UpdateInFlight::Check),
+                UpdatePhase::Idle | UpdatePhase::Available | UpdatePhase::Failed,
+            ) => UpdatePhase::Checking,
+            (Some(UpdateInFlight::Install), UpdatePhase::Available) => UpdatePhase::Downloading,
+            _ => snap.phase,
+        })
+    }
+
+    fn header_update_badge(&self) -> Option<UpdateBadgeState> {
+        update_badge_state(
+            self.update_ui.snapshot.as_ref(),
+            self.ui_state.skipped_update_version.as_deref(),
+        )
+    }
+
+    fn settings_update_nav_badge(&self) -> Option<usize> {
+        matches!(
+            self.header_update_badge(),
+            Some(UpdateBadgeState::Available { .. } | UpdateBadgeState::ReadyToRestart { .. })
+        )
+        .then_some(1)
     }
 
     fn spawn_audit_listener(&self) {
@@ -1123,6 +1444,51 @@ impl WaldoGuiApp {
                     if generation == self.server_generation {
                         self.server_error_is_auth_unready = false;
                         self.server_status = status;
+                    }
+                }
+                RuntimeEvent::UpdaterInitialized(updater) => {
+                    self.update_ui.updater = Some(updater);
+                    self.sync_update_snapshot();
+                    self.schedule_auto_update_loop();
+                }
+                RuntimeEvent::AutoUpdateTick { generation } => {
+                    if generation == self.update_ui.auto_loop_generation
+                        && self.ui_state.auto_check_updates
+                    {
+                        self.start_update_check(true);
+                    }
+                }
+                RuntimeEvent::UpdateProgress => {
+                    self.sync_update_snapshot();
+                }
+                RuntimeEvent::UpdateCheckFinished { auto, ok } => {
+                    self.update_ui.in_flight = None;
+                    self.sync_update_snapshot();
+                    if auto {
+                        if ok {
+                            self.handle_auto_update_result();
+                        }
+                    } else if let Some(target) = self
+                        .update_ui
+                        .snapshot
+                        .as_ref()
+                        .and_then(|snap| snap.target_version.as_deref())
+                        && self.ui_state.skipped_update_version.as_deref() == Some(target)
+                    {
+                        self.ui_state.skipped_update_version = None;
+                        self.flush_ui_state();
+                    }
+                }
+                RuntimeEvent::UpdateInstallFinished => {
+                    self.update_ui.in_flight = None;
+                    self.sync_update_snapshot();
+                    self.handle_post_install_update();
+                }
+                RuntimeEvent::UpdateRestartFinished { ok } => {
+                    self.update_ui.restarting = false;
+                    self.sync_update_snapshot();
+                    if ok {
+                        self.update_ui.quit_for_restart = true;
                     }
                 }
             }
@@ -1994,6 +2360,405 @@ impl WaldoGuiApp {
         }
     }
 
+    fn render_update_prompt_banner(&mut self, ui: &mut Ui<'_>, wide: bool) {
+        if self.active_tab == NavTab::Settings || !self.update_ui.prompt_open {
+            self.update_banner_entrance
+                .step(None, DURATION_STANDARD, false, false);
+            return;
+        }
+        let Some(prompt) = update_prompt_content(
+            self.update_ui.snapshot.as_ref(),
+            self.ui_state.skipped_update_version.as_deref(),
+        ) else {
+            self.update_banner_entrance
+                .step(None, DURATION_STANDARD, false, false);
+            return;
+        };
+
+        let key = format!(
+            "{}:{}",
+            prompt.version,
+            if prompt.ready_to_restart { "ready" } else { "avail" }
+        );
+        let (banner_t, banner_anim) = self.update_banner_entrance.step(
+            Some(key.as_str()),
+            DURATION_STANDARD,
+            motion_enabled(ui) && ui.window_focused(),
+            true,
+        );
+        if banner_anim {
+            ui.request_repaint();
+        }
+
+        let t = ui.theme();
+        let lang = self.language;
+        let tr = lang.tr();
+        let banner_bg = theme_color(&t, Color::hex(0xeaf3e9), Color::hex(0x182b25));
+        let banner_border = theme_color(&t, Color::hex(0xa8c8a9), Color::hex(0x2f584b));
+        let icon_box_bg = theme_color(&t, Color::hex(0xd6e8d4), Color::hex(0x203b32));
+        let icon_box_border = theme_color(&t, Color::hex(0x9bc09d), Color::hex(0x366556));
+        let accent_fg = theme_color(&t, Color::hex(0x235431), Color::hex(0x7be0b9));
+        let sub_fg = theme_color(&t, Color::hex(0x4c6150), Color::hex(0x9cb5ae));
+        let sec_bg = theme_color(&t, Color::hex(0xdfece0), Color::hex(0x152520));
+        let sec_border = theme_color(&t, Color::hex(0xa6c5a7), Color::hex(0x2d5347));
+        let sec_fg = theme_color(&t, Color::hex(0x233b29), Color::hex(0xdbeee7));
+
+        let title = lang.fmt_update_banner_title(&prompt.version, prompt.ready_to_restart);
+        let detail = lang.fmt_update_banner_detail(
+            &prompt.current_version,
+            &prompt.version,
+            prompt.ready_to_restart,
+            prompt.can_install_in_app,
+        );
+
+        let mut do_dismiss = false;
+        let mut do_skip = false;
+        let mut do_install = false;
+        let mut do_restart = false;
+        let mut do_open_releases = false;
+
+        ui.column()
+            .w_fill()
+            .opacity(lerp(0.35, 1.0, banner_t))
+            .offset(0.0, -(1.0 - banner_t) * 8.0)
+            .children(|ui| {
+                ui.container(
+                    Style::column()
+                        .w_fill()
+                        .px(18)
+                        .py(14)
+                        .gap(12)
+                        .rounded(14)
+                        .bg(banner_bg)
+                        .border(1, banner_border),
+                )
+                .children(|ui| {
+                    if wide {
+                        ui.row()
+                            .w_fill()
+                            .justify_between()
+                            .items_center()
+                            .gap(16)
+                            .children(|ui| {
+                                ui.row().gap(14).items_center().w_fill().children(|ui| {
+                                    ui.container(
+                                        Style::row()
+                                            .w(38)
+                                            .h(38)
+                                            .rounded(10)
+                                            .bg(icon_box_bg)
+                                            .border(1, icon_box_border)
+                                            .center(),
+                                    )
+                                    .children(|ui| {
+                                        ui.icon(IconName::Refresh).size(17).text_color(accent_fg);
+                                    });
+
+                                    ui.column().gap(3).w_fill().children(|ui| {
+                                        ui.text(&title).text_size(13.5).font_bold();
+                                        ui.text(&detail).text_size(12).text_color(sub_fg);
+                                    });
+                                });
+
+                                ui.row().gap(8).items_center().children(|ui| {
+                                    if render_custom_button(
+                                        ui,
+                                        tr.update_btn_later,
+                                        None,
+                                        None,
+                                        32,
+                                        12,
+                                        8.5,
+                                        sec_bg,
+                                        sec_bg.mix(Color::hex(0xffffff), 0.06),
+                                        Some(sec_border),
+                                        sec_fg,
+                                        12.0,
+                                        false,
+                                    ) {
+                                        do_dismiss = true;
+                                    }
+                                    if !prompt.ready_to_restart
+                                        && render_custom_button(
+                                            ui,
+                                            tr.update_btn_skip_version,
+                                            None,
+                                            None,
+                                            32,
+                                            12,
+                                            8.5,
+                                            sec_bg,
+                                            sec_bg.mix(Color::hex(0xffffff), 0.06),
+                                            Some(sec_border),
+                                            sec_fg,
+                                            12.0,
+                                            false,
+                                        )
+                                    {
+                                        do_skip = true;
+                                    }
+                                    if prompt.ready_to_restart {
+                                        if render_custom_button(
+                                            ui,
+                                            if self.update_ui.restarting {
+                                                tr.update_btn_restarting
+                                            } else {
+                                                tr.update_btn_restart_now
+                                            },
+                                            Some(IconName::Refresh),
+                                            None,
+                                            32,
+                                            14,
+                                            8.5,
+                                            t.accent,
+                                            t.accent_hover,
+                                            None,
+                                            t.accent_foreground,
+                                            12.0,
+                                            true,
+                                        ) && !self.update_ui.restarting
+                                        {
+                                            do_restart = true;
+                                        }
+                                    } else if prompt.can_install_in_app {
+                                        if render_custom_button(
+                                            ui,
+                                            tr.update_btn_install,
+                                            None,
+                                            Some(IconName::ArrowRight),
+                                            32,
+                                            14,
+                                            8.5,
+                                            t.accent,
+                                            t.accent_hover,
+                                            None,
+                                            t.accent_foreground,
+                                            12.0,
+                                            true,
+                                        ) {
+                                            do_install = true;
+                                        }
+                                    } else if render_custom_button(
+                                        ui,
+                                        tr.update_btn_open_releases,
+                                        None,
+                                        Some(IconName::ArrowRight),
+                                        32,
+                                        14,
+                                        8.5,
+                                        t.accent,
+                                        t.accent_hover,
+                                        None,
+                                        t.accent_foreground,
+                                        12.0,
+                                        true,
+                                    ) {
+                                        do_open_releases = true;
+                                    }
+                                });
+                            });
+                    } else {
+                        ui.column().w_fill().gap(10).children(|ui| {
+                            ui.row().w_fill().gap(11).items_center().children(|ui| {
+                                ui.container(
+                                    Style::row()
+                                        .w(34)
+                                        .h(34)
+                                        .rounded(9)
+                                        .bg(icon_box_bg)
+                                        .border(1, icon_box_border)
+                                        .center(),
+                                )
+                                .children(|ui| {
+                                    ui.icon(IconName::Refresh).size(15).text_color(accent_fg);
+                                });
+                                ui.column().gap(2).w_fill().children(|ui| {
+                                    ui.text(&title).text_size(13).font_bold();
+                                    ui.text(&detail).text_size(11.5).text_color(sub_fg);
+                                });
+                            });
+                            ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                                if render_custom_button(
+                                    ui,
+                                    tr.update_btn_later,
+                                    None,
+                                    None,
+                                    30,
+                                    11,
+                                    8.0,
+                                    sec_bg,
+                                    sec_bg.mix(Color::hex(0xffffff), 0.06),
+                                    Some(sec_border),
+                                    sec_fg,
+                                    11.5,
+                                    false,
+                                ) {
+                                    do_dismiss = true;
+                                }
+                                if !prompt.ready_to_restart
+                                    && render_custom_button(
+                                        ui,
+                                        tr.update_btn_skip_version,
+                                        None,
+                                        None,
+                                        30,
+                                        11,
+                                        8.0,
+                                        sec_bg,
+                                        sec_bg.mix(Color::hex(0xffffff), 0.06),
+                                        Some(sec_border),
+                                        sec_fg,
+                                        11.5,
+                                        false,
+                                    )
+                                {
+                                    do_skip = true;
+                                }
+                                if prompt.ready_to_restart {
+                                    if render_custom_button(
+                                        ui,
+                                        if self.update_ui.restarting {
+                                            tr.update_btn_restarting
+                                        } else {
+                                            tr.update_btn_restart_now
+                                        },
+                                        Some(IconName::Refresh),
+                                        None,
+                                        30,
+                                        13,
+                                        8.0,
+                                        t.accent,
+                                        t.accent_hover,
+                                        None,
+                                        t.accent_foreground,
+                                        11.5,
+                                        true,
+                                    ) && !self.update_ui.restarting
+                                    {
+                                        do_restart = true;
+                                    }
+                                } else if prompt.can_install_in_app {
+                                    if render_custom_button(
+                                        ui,
+                                        tr.update_btn_install,
+                                        None,
+                                        None,
+                                        30,
+                                        13,
+                                        8.0,
+                                        t.accent,
+                                        t.accent_hover,
+                                        None,
+                                        t.accent_foreground,
+                                        11.5,
+                                        true,
+                                    ) {
+                                        do_install = true;
+                                    }
+                                } else if render_custom_button(
+                                    ui,
+                                    tr.update_btn_open_releases,
+                                    None,
+                                    None,
+                                    30,
+                                    13,
+                                    8.0,
+                                    t.accent,
+                                    t.accent_hover,
+                                    None,
+                                    t.accent_foreground,
+                                    11.5,
+                                    true,
+                                ) {
+                                    do_open_releases = true;
+                                }
+                            });
+                        });
+                    }
+                });
+            });
+
+        if do_dismiss {
+            self.update_ui.prompt_open = false;
+        }
+        if do_skip {
+            self.ui_state.skipped_update_version = Some(prompt.version);
+            self.update_ui.prompt_open = false;
+            self.flush_ui_state();
+        }
+        if do_install {
+            self.sync_settings_draft();
+            self.active_tab = NavTab::Settings;
+            self.start_update_install();
+        }
+        if do_restart {
+            self.start_update_restart();
+        }
+        if do_open_releases {
+            self.update_ui.prompt_open = false;
+            let _ = open_releases_page();
+        }
+    }
+
+    fn render_top_update_pill(&self, ui: &mut Ui<'_>, compact: bool) -> bool {
+        let Some(badge) = self.header_update_badge() else {
+            return false;
+        };
+        let t = ui.theme();
+        let lang = self.language;
+        let (label, bg, hover_bg, border_c, fg) = match badge {
+            UpdateBadgeState::ReadyToRestart { version } => (
+                lang.fmt_update_top_badge_ready(&version),
+                theme_color(&t, Color::hex(0xd8ecd7), Color::hex(0x1b3b30)),
+                theme_color(&t, Color::hex(0xcbe4ca), Color::hex(0x22493b)),
+                theme_color(&t, Color::hex(0x95be96), Color::hex(0x366c58)),
+                theme_color(&t, Color::hex(0x1e502b), Color::hex(0x88e8c3)),
+            ),
+            UpdateBadgeState::InProgress { phase, percent } => (
+                lang.fmt_update_top_badge_progress(
+                    percent,
+                    phase == UpdatePhase::Installing || phase == UpdatePhase::Verifying,
+                ),
+                theme_color(&t, Color::hex(0xe4efe3), Color::hex(0x182f29)),
+                theme_color(&t, Color::hex(0xd9e8d8), Color::hex(0x1f3b34)),
+                theme_color(&t, Color::hex(0xaac7aa), Color::hex(0x315b4f)),
+                theme_color(&t, Color::hex(0x285634), Color::hex(0x7adbb5)),
+            ),
+            UpdateBadgeState::Available { version } => (
+                lang.fmt_update_top_badge_available(&version),
+                theme_color(&t, Color::hex(0xf6ead3), Color::hex(0x312618)),
+                theme_color(&t, Color::hex(0xefe0c3), Color::hex(0x3c2e1d)),
+                theme_color(&t, Color::hex(0xd8b881), Color::hex(0x5c4629)),
+                theme_color(&t, Color::hex(0x895313), Color::hex(0xebb057)),
+            ),
+        };
+        let radius = if compact { 15.0 } else { 8.0 };
+        let (_, resp) = ui
+            .container(
+                Style::row()
+                    .h(30)
+                    .px(10)
+                    .gap(6)
+                    .rounded(radius)
+                    .bg(bg)
+                    .border(1, border_c)
+                    .items_center(),
+            )
+            .hover(|s| s.bg(hover_bg))
+            .active(|s| s.bg(bg.mix(Color::hex(0x000000), 0.12)))
+            .children_with_response(|ui| {
+                ui.icon(IconName::Refresh).size(12.5).text_color(fg);
+                ui.text(label)
+                    .text_size(11.5)
+                    .font_semibold()
+                    .text_color(fg);
+            });
+        if resp.hovered() {
+            ui.set_cursor(CursorIcon::Pointer);
+        }
+        resp.clicked()
+    }
+
     /// Trigger a non-blocking background audit log reload when the Tokio runtime is active,
     /// falling back to synchronous reload only in headless/offscreen tests without a runtime.
     fn request_log_reload(&mut self) -> Option<usize> {
@@ -2250,7 +3015,7 @@ impl WaldoGuiApp {
                                 SidebarGlyph::Icon(IconName::Settings),
                                 self.active_tab == NavTab::Settings,
                                 nav_in_flight,
-                                None,
+                                self.settings_update_nav_badge(),
                             ) {
                                 next_tab = NavTab::Settings;
                             }
@@ -2347,6 +3112,7 @@ impl WaldoGuiApp {
         let kbd_border = theme_color(&t, Color::hex(0xc5cec0), Color::hex(0x33424d));
 
         let mut open_palette = false;
+        let mut jump_updates = false;
         let mut toggle_lang = false;
         let mut toggle_theme = false;
 
@@ -2381,6 +3147,9 @@ impl WaldoGuiApp {
 
                     // Right Toolbar + Unified Window Control Trio
                     ui.row().gap(7).items_center().children(|ui| {
+                        if self.render_top_update_pill(ui, false) {
+                            jump_updates = true;
+                        }
                         let (_, search_resp) = ui
                             .container(
                                 Style::row()
@@ -2510,6 +3279,10 @@ impl WaldoGuiApp {
             self.command_query.clear();
             ui.open_dialog("command_palette");
         }
+        if jump_updates {
+            self.sync_settings_draft();
+            self.active_tab = NavTab::Settings;
+        }
         if toggle_lang {
             self.toggle_language(ui);
         }
@@ -2564,6 +3337,7 @@ impl WaldoGuiApp {
         let lang_bg = theme_color(&t, Color::hex(0xe8ece3), Color::hex(0x19232a));
         let lang_hover = theme_color(&t, Color::hex(0xdfe5d8), Color::hex(0x223039));
         let lang_border = theme_color(&t, Color::hex(0xcfd8ca), Color::hex(0x2b3b45));
+        let mut jump_updates = false;
         let mut toggle_lang = false;
         let mut toggle_theme = false;
 
@@ -2610,6 +3384,9 @@ impl WaldoGuiApp {
                     ui.spacer();
 
                     ui.row().gap(6).items_center().children(|ui| {
+                        if self.render_top_update_pill(ui, true) {
+                            jump_updates = true;
+                        }
                         let (_, lang_resp) = ui
                             .container(
                                 Style::row()
@@ -2686,6 +3463,10 @@ impl WaldoGuiApp {
             ui.row().w_fill().h(1).bg(hairline).children(|_| {});
         });
 
+        if jump_updates {
+            self.sync_settings_draft();
+            self.active_tab = NavTab::Settings;
+        }
         if toggle_lang {
             self.toggle_language(ui);
         }
@@ -2772,7 +3553,7 @@ impl WaldoGuiApp {
                 tr.nav_settings,
                 self.active_tab == NavTab::Settings,
                 gliding,
-                None,
+                self.settings_update_nav_badge(),
                 8,
                 7,
                 12.0,
@@ -5829,10 +6610,544 @@ impl WaldoGuiApp {
                     });
                 });
             });
+
+            // 3. Software Updates Card (GitHub Releases + SHA-256 Verified In-App Upgrade)
+            self.render_settings_updates_card(ui, radius);
         });
 
         if let Some(target_lang) = next_lang {
             self.set_language(ui, target_lang);
+        }
+    }
+
+    fn render_settings_updates_card(&mut self, ui: &mut Ui<'_>, radius: f32) {
+        let t = ui.theme();
+        let lang = self.language;
+        let tr = lang.tr();
+        let snap = self.update_ui.snapshot.clone();
+        let phase = self.effective_update_phase();
+        let in_flight = self.update_ui.in_flight.is_some();
+        let restarting = self.update_ui.restarting;
+
+        let mut do_check = false;
+        let mut do_install = false;
+        let mut do_cancel = false;
+        let mut do_restart = false;
+        let mut do_open_releases = false;
+        let mut do_clear_skipped = false;
+        let mut auto_check = self.ui_state.auto_check_updates;
+
+        surface_card(ui, CardTier::Secondary, radius, t.border, |ui| {
+            ui.column().w_fill().px(20).py(18).gap(14).children(|ui| {
+                // Card Header + Status Badge
+                ui.row()
+                    .w_fill()
+                    .justify_between()
+                    .items_center()
+                    .gap(12)
+                    .children(|ui| {
+                        ui.column().gap(3).children(|ui| {
+                            ui.text(tr.settings_updates_card)
+                                .text_size(14.5)
+                                .font_bold();
+                            ui.text(tr.settings_updates_sub)
+                                .text_size(11.5)
+                                .text_color(t.muted_foreground);
+                        });
+
+                        let status_chip = match (&snap, phase) {
+                            (Some(_), Some(UpdatePhase::ReadyToRestart)) => Some((
+                                tr.update_badge_ready,
+                                theme_color(&t, Color::hex(0xd8ecd7), Color::hex(0x1b3b30)),
+                                theme_color(&t, Color::hex(0x1e502b), Color::hex(0x88e8c3)),
+                            )),
+                            (Some(s), Some(UpdatePhase::Available))
+                                if s.supported || s.target_version.is_some() =>
+                            {
+                                Some((
+                                    tr.update_badge_available,
+                                    theme_color(&t, Color::hex(0xf6ead3), Color::hex(0x312618)),
+                                    theme_color(&t, Color::hex(0x895313), Color::hex(0xebb057)),
+                                ))
+                            }
+                            (Some(s), Some(UpdatePhase::Idle)) if s.target_version.is_some() => {
+                                Some((
+                                    tr.update_badge_available,
+                                    theme_color(&t, Color::hex(0xf6ead3), Color::hex(0x312618)),
+                                    theme_color(&t, Color::hex(0x895313), Color::hex(0xebb057)),
+                                ))
+                            }
+                            (Some(_), Some(UpdatePhase::Failed)) => Some((
+                                tr.update_badge_failed,
+                                t.danger.alpha(0.14),
+                                t.danger,
+                            )),
+                            _ => None,
+                        };
+                        if let Some((chip_label, chip_bg, chip_fg)) = status_chip {
+                            ui.container(Style::row().px(9).py(3).rounded(6).bg(chip_bg))
+                                .children(|ui| {
+                                    ui.text(chip_label)
+                                        .text_size(11)
+                                        .font_semibold()
+                                        .text_color(chip_fg);
+                                });
+                        }
+                    });
+
+                // Version & Channel Key-Value Summary Box
+                let info_bg = theme_color(&t, Color::hex(0xf4f6f0), Color::hex(0x141c22));
+                let info_border = theme_color(&t, Color::hex(0xdce2d6), t.border);
+                let current_ver = snap
+                    .as_ref()
+                    .map(|s| s.current_version.as_str())
+                    .unwrap_or(env!("CARGO_PKG_VERSION"));
+                let channel_text = match &snap {
+                    Some(s) => s
+                        .install_format
+                        .map(|f| f.label())
+                        .unwrap_or_else(|| {
+                            if cfg!(target_os = "macos") {
+                                tr.update_channel_macos_dmg
+                            } else if cfg!(windows) {
+                                tr.update_channel_windows_zip
+                            } else {
+                                tr.update_channel_source_build
+                            }
+                        }),
+                    None => tr.update_detecting_install,
+                };
+
+                ui.container(
+                    Style::column()
+                        .w_fill()
+                        .px(14)
+                        .py(11)
+                        .gap(8)
+                        .rounded(11)
+                        .bg(info_bg)
+                        .border(1, info_border),
+                )
+                .children(|ui| {
+                    ui.row()
+                        .w_fill()
+                        .justify_between()
+                        .items_center()
+                        .children(|ui| {
+                            ui.text(tr.update_current_version_label)
+                                .text_size(12)
+                                .text_color(t.muted_foreground);
+                            ui.text(format!("Waldo v{current_ver}"))
+                                .mono()
+                                .text_size(12.5)
+                                .font_semibold();
+                        });
+
+                    ui.row()
+                        .w_fill()
+                        .justify_between()
+                        .items_center()
+                        .children(|ui| {
+                            ui.text(tr.update_channel_label)
+                                .text_size(12)
+                                .text_color(t.muted_foreground);
+                            ui.text(channel_text)
+                                .text_size(12)
+                                .font_medium()
+                                .text_color(t.foreground.alpha(0.88));
+                        });
+
+                    if let Some(target_ver) =
+                        snap.as_ref().and_then(|s| s.target_version.as_deref())
+                    {
+                        ui.row().w_fill().h(1).bg(info_border.alpha(0.7)).children(|_| {});
+                        ui.row()
+                            .w_fill()
+                            .justify_between()
+                            .items_center()
+                            .children(|ui| {
+                                ui.text(tr.update_target_version_label)
+                                    .text_size(12)
+                                    .text_color(t.muted_foreground);
+                                ui.text(format!("Waldo v{target_ver}"))
+                                    .mono()
+                                    .text_size(12.5)
+                                    .font_bold()
+                                    .text_color(t.accent);
+                            });
+                    }
+                });
+
+                // Phase-Specific Status / Progress / Alert Feedback
+                match (&snap, phase) {
+                    (None, _) => {
+                        ui.text(tr.update_detecting_install)
+                            .text_size(12)
+                            .text_color(t.muted_foreground);
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            if ui
+                                .button(tr.update_btn_open_releases)
+                                .outline()
+                                .small()
+                                .clicked()
+                            {
+                                do_open_releases = true;
+                            }
+                        });
+                    }
+                    (Some(s), Some(ph)) => {
+                        let cancelling = matches!(s.note, Some(UpdateStatusNote::CancellingDownload));
+                        match ph {
+                            UpdatePhase::Idle => {
+                                if let Some(msg) = s.localized_message(lang) {
+                                    let fg = if !s.supported && s.target_version.is_none() {
+                                        t.muted_foreground
+                                    } else {
+                                        t.foreground.alpha(0.88)
+                                    };
+                                    ui.text(msg).text_size(12).text_color(fg);
+                                }
+                            }
+                            UpdatePhase::Checking => {
+                                ui.text(tr.update_checking_status)
+                                    .text_size(12)
+                                    .text_color(t.muted_foreground);
+                            }
+                            UpdatePhase::Available => {
+                                let (msg, fg) = if s.supported {
+                                    let m = s.localized_message(lang).unwrap_or_else(|| {
+                                        lang.fmt_update_available_in_app(
+                                            s.target_version.as_deref().unwrap_or_default(),
+                                        )
+                                    });
+                                    (m, t.foreground)
+                                } else {
+                                    let m = s.localized_message(lang).unwrap_or_else(|| {
+                                        tr.update_note_manual_required.to_string()
+                                    });
+                                    (m, t.muted_foreground)
+                                };
+                                ui.text(msg).text_size(12).text_color(fg);
+                            }
+                            UpdatePhase::Downloading
+                            | UpdatePhase::Verifying
+                            | UpdatePhase::Installing => {
+                                let stage = match ph {
+                                    UpdatePhase::Downloading if cancelling => {
+                                        tr.update_stage_cancelling
+                                    }
+                                    UpdatePhase::Downloading => tr.update_stage_downloading,
+                                    UpdatePhase::Verifying => tr.update_stage_verifying,
+                                    _ => tr.update_stage_installing,
+                                };
+                                let progress = describe_download_progress(
+                                    s.downloaded_bytes,
+                                    s.total_bytes,
+                                    lang,
+                                );
+                                let track_bg =
+                                    theme_color(&t, Color::hex(0xe2e7dc), Color::hex(0x202b33));
+                                let bar_fg = if ph == UpdatePhase::Installing {
+                                    t.success
+                                } else {
+                                    t.accent
+                                };
+                                let ratio = progress.ratio.unwrap_or(0.0).clamp(0.0, 1.0);
+
+                                ui.container(
+                                    Style::column()
+                                        .w_fill()
+                                        .px(14)
+                                        .py(12)
+                                        .gap(9)
+                                        .rounded(11)
+                                        .bg(info_bg)
+                                        .border(1, info_border),
+                                )
+                                .children(|ui| {
+                                    ui.row()
+                                        .w_fill()
+                                        .justify_between()
+                                        .items_center()
+                                        .gap(10)
+                                        .children(|ui| {
+                                            ui.text(stage).text_size(12).font_medium();
+                                            ui.text(&progress.label)
+                                                .mono()
+                                                .text_size(11.5)
+                                                .text_color(t.muted_foreground);
+                                        });
+
+                                    ui.canvas(Sizing::FILL, 7)
+                                        .pointer_events_none()
+                                        .paint(move |p| {
+                                            let (w, h) = p.size();
+                                            if w > 0.0 && h > 0.0 {
+                                                let r = h * 0.5;
+                                                p.rounded(Rect::new(0.0, 0.0, w, h), r, track_bg);
+                                                let fill_w = (w * ratio).max(if ratio > 0.0 {
+                                                    h
+                                                } else {
+                                                    0.0
+                                                });
+                                                if fill_w > 0.0 {
+                                                    p.rounded(
+                                                        Rect::new(0.0, 0.0, fill_w.min(w), h),
+                                                        r,
+                                                        bar_fg,
+                                                    );
+                                                }
+                                            }
+                                        });
+                                });
+                            }
+                            UpdatePhase::ReadyToRestart => {
+                                let (msg, notice_bg, notice_border, notice_fg) = if s.retryable {
+                                    (
+                                        s.localized_message(lang).unwrap_or_else(|| {
+                                            tr.update_restart_failed_fallback.to_string()
+                                        }),
+                                        t.danger.alpha(0.10),
+                                        t.danger.alpha(0.32),
+                                        t.danger,
+                                    )
+                                } else {
+                                    (
+                                        lang.fmt_update_ready_to_restart(
+                                            s.target_version.as_deref().unwrap_or(""),
+                                        ),
+                                        theme_color(
+                                            &t,
+                                            Color::hex(0xe8f3e7),
+                                            Color::hex(0x182e26),
+                                        ),
+                                        theme_color(
+                                            &t,
+                                            Color::hex(0xa5c8a6),
+                                            Color::hex(0x2f5a4b),
+                                        ),
+                                        theme_color(
+                                            &t,
+                                            Color::hex(0x1f4d2b),
+                                            Color::hex(0x9ee8cb),
+                                        ),
+                                    )
+                                };
+                                ui.container(
+                                    Style::row()
+                                        .w_fill()
+                                        .px(13)
+                                        .py(10)
+                                        .rounded(10)
+                                        .bg(notice_bg)
+                                        .border(1, notice_border),
+                                )
+                                .children(|ui| {
+                                    ui.text(msg).text_size(12).text_color(notice_fg);
+                                });
+                            }
+                            UpdatePhase::Failed => {
+                                let msg = s
+                                    .localized_message(lang)
+                                    .unwrap_or_else(|| tr.update_failed_fallback.to_string());
+                                ui.container(
+                                    Style::row()
+                                        .w_fill()
+                                        .px(13)
+                                        .py(10)
+                                        .rounded(10)
+                                        .bg(t.danger.alpha(0.10))
+                                        .border(1, t.danger.alpha(0.32)),
+                                )
+                                .children(|ui| {
+                                    ui.text(msg).text_size(12).text_color(t.danger);
+                                });
+                            }
+                        }
+
+                        // Action Buttons Row
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            match ph {
+                                UpdatePhase::Idle
+                                | UpdatePhase::Checking
+                                | UpdatePhase::Available
+                                | UpdatePhase::Failed => {
+                                    let checking = ph == UpdatePhase::Checking;
+                                    let can_check = !in_flight
+                                        && !restarting
+                                        && (ph != UpdatePhase::Failed || s.retryable);
+                                    let check_label = if checking {
+                                        tr.update_btn_checking
+                                    } else if ph == UpdatePhase::Failed && s.retryable {
+                                        tr.update_btn_retry
+                                    } else {
+                                        tr.update_btn_check
+                                    };
+                                    if ui
+                                        .button(check_label)
+                                        .outline()
+                                        .small()
+                                        .icon(IconName::Refresh)
+                                        .disabled(!can_check)
+                                        .clicked()
+                                    {
+                                        do_check = true;
+                                    }
+
+                                    if ph == UpdatePhase::Available
+                                        && s.supported
+                                        && ui
+                                            .button(tr.update_btn_install)
+                                            .primary()
+                                            .small()
+                                            .disabled(in_flight || restarting)
+                                            .clicked()
+                                    {
+                                        do_install = true;
+                                    }
+
+                                    if !s.supported && s.target_version.is_some() && !checking {
+                                        if ui
+                                            .button(tr.update_btn_open_releases)
+                                            .primary()
+                                            .small()
+                                            .clicked()
+                                        {
+                                            do_open_releases = true;
+                                        }
+                                    } else if ui
+                                        .button(tr.update_btn_open_releases)
+                                        .outline()
+                                        .small()
+                                        .clicked()
+                                    {
+                                        do_open_releases = true;
+                                    }
+                                }
+                                UpdatePhase::Downloading => {
+                                    let cancel_label = if cancelling {
+                                        tr.update_btn_cancelling
+                                    } else {
+                                        tr.update_btn_cancel_download
+                                    };
+                                    if ui
+                                        .button(cancel_label)
+                                        .outline()
+                                        .small()
+                                        .disabled(cancelling)
+                                        .clicked()
+                                    {
+                                        do_cancel = true;
+                                    }
+                                }
+                                UpdatePhase::Verifying | UpdatePhase::Installing => {}
+                                UpdatePhase::ReadyToRestart => {
+                                    let restart_label = if restarting {
+                                        tr.update_btn_restarting
+                                    } else if s.retryable {
+                                        tr.update_btn_retry_restart
+                                    } else {
+                                        tr.update_btn_restart_now
+                                    };
+                                    if ui
+                                        .button(restart_label)
+                                        .primary()
+                                        .small()
+                                        .icon(IconName::Refresh)
+                                        .disabled(restarting)
+                                        .clicked()
+                                    {
+                                        do_restart = true;
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    _ => {}
+                }
+
+                // Auto-check toggle card + Skipped version reminder row
+                render_toggle_option_card(
+                    ui,
+                    "settings_auto_check_updates_card",
+                    &mut auto_check,
+                    tr.update_auto_check_title,
+                    Some((tr.update_auto_check_badge, ToggleBadgeTone::Emerald)),
+                    tr.update_auto_check_desc,
+                    |_| {},
+                );
+
+                if let Some(ref skipped) = self.ui_state.skipped_update_version {
+                    ui.container(
+                        Style::row()
+                            .w_fill()
+                            .px(14)
+                            .py(11)
+                            .gap(12)
+                            .rounded(11)
+                            .bg(info_bg)
+                            .border(1, info_border)
+                            .justify_between()
+                            .items_center(),
+                    )
+                    .children(|ui| {
+                        ui.column().w_fill().gap(3).children(|ui| {
+                            ui.text(lang.fmt_update_skipped_version_label(skipped))
+                                .text_size(12.5)
+                                .font_semibold();
+                            ui.text(tr.update_skipped_version_desc)
+                                .text_size(11.5)
+                                .text_color(t.muted_foreground);
+                        });
+                        if ui
+                            .button(tr.update_btn_restore_reminder)
+                            .outline()
+                            .small()
+                            .clicked()
+                        {
+                            do_clear_skipped = true;
+                        }
+                    });
+                }
+            });
+        });
+
+        if auto_check != self.ui_state.auto_check_updates {
+            self.ui_state.auto_check_updates = auto_check;
+            self.flush_ui_state();
+            if auto_check {
+                let should_check_now = !self.update_ui.auto_checked_once
+                    || self
+                        .update_ui
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|s| s.phase == UpdatePhase::Idle && s.target_version.is_none());
+                if should_check_now {
+                    self.start_update_check(true);
+                }
+                self.schedule_auto_update_loop();
+            } else {
+                self.stop_auto_update_loop();
+            }
+        }
+        if do_clear_skipped {
+            self.ui_state.skipped_update_version = None;
+            self.flush_ui_state();
+        }
+        if do_check {
+            self.start_update_check(false);
+        }
+        if do_install {
+            self.start_update_install();
+        }
+        if do_cancel {
+            self.cancel_update_install();
+        }
+        if do_restart {
+            self.start_update_restart();
+        }
+        if do_open_releases {
+            let _ = open_releases_page();
         }
     }
 
@@ -5853,6 +7168,7 @@ impl WaldoGuiApp {
         let mut copy_url = false;
         let mut toggle_theme = false;
         let mut toggle_lang = false;
+        let mut check_updates_cmd = false;
         let mut search_in_logs = false;
 
         ui.dialog("command_palette")
@@ -5912,7 +7228,7 @@ impl WaldoGuiApp {
                         }
                     }
 
-                    let commands: [(&str, &str, IconName, u8); 11] = [
+                    let commands: [(&str, &str, IconName, u8); 12] = [
                         (tr.cmd_goto_overview, "1", IconName::Home, 1),
                         (tr.cmd_goto_workspaces, "2", IconName::Folders, 2),
                         (tr.cmd_goto_logs, "3", IconName::List, 3),
@@ -5937,6 +7253,7 @@ impl WaldoGuiApp {
                         (tr.cmd_mode_workspace_write, "", IconName::ShieldCheck, 9),
                         (tr.cmd_toggle_theme, "D", IconName::Moon, 10),
                         (tr.cmd_toggle_language, "L", IconName::Globe, 11),
+                        (tr.cmd_check_updates, "", IconName::Refresh, 12),
                     ];
 
                     ui.column().w_fill().gap(2).children(|ui| {
@@ -5985,6 +7302,10 @@ impl WaldoGuiApp {
                                     9 => switch_mode = Some(SecurityMode::WorkspaceWrite),
                                     10 => toggle_theme = true,
                                     11 => toggle_lang = true,
+                                    12 => {
+                                        jump_tab = Some(NavTab::Settings);
+                                        check_updates_cmd = true;
+                                    }
                                     _ => {}
                                 }
                                 close_palette = true;
@@ -6027,6 +7348,9 @@ impl WaldoGuiApp {
         }
         if toggle_lang {
             self.toggle_language(ui);
+        }
+        if check_updates_cmd {
+            self.start_update_check(false);
         }
         if close_palette {
             ui.close_dialog("command_palette");
@@ -6077,6 +7401,7 @@ impl WaldoGuiApp {
                         .children(|ui| {
                             self.render_wide_page_header(ui);
                             self.render_pending_consents_banner(ui, true);
+                            self.render_update_prompt_banner(ui, true);
                             match self.active_tab {
                                 NavTab::Status => self.render_wide_status_view(ui),
                                 NavTab::Workspaces => self.render_workspaces_view(ui, true),
@@ -6117,6 +7442,7 @@ impl WaldoGuiApp {
                         .children(|ui| {
                             self.render_compact_subnav(ui);
                             self.render_pending_consents_banner(ui, false);
+                            self.render_update_prompt_banner(ui, false);
                             ui.column()
                                 .w_fill()
                                 .opacity(page_alpha)
@@ -6139,6 +7465,9 @@ impl App for WaldoGuiApp {
         self.attach_waker_and_listeners(ui.waker());
         self.ensure_tray_initialized();
         self.drain_events();
+        if let Some(toast_msg) = self.update_ui.pending_toast.take() {
+            ui.toast(&toast_msg);
+        }
         if let Some(since) = self.secrets_dirty_at {
             if since.elapsed() >= Duration::from_millis(250) {
                 self.maybe_flush_debounced_secrets(false);
@@ -6267,7 +7596,7 @@ impl App for WaldoGuiApp {
             self.flush_ui_state();
         }
         let mut show = std::mem::take(&mut self.pending_window_wakeup);
-        let mut quit = false;
+        let mut quit = std::mem::take(&mut self.update_ui.quit_for_restart);
         if let Some(rx) = &self.tray_rx {
             while let Ok(cmd) = rx.try_recv() {
                 match cmd {
@@ -6281,6 +7610,9 @@ impl App for WaldoGuiApp {
             if self.ui_state_dirty_at.is_some() {
                 self.flush_ui_state();
             }
+            self.stop_server();
+            self.tray = None;
+            self.tray_rx = None;
             app.quit();
             return;
         }
@@ -6489,33 +7821,13 @@ fn ensure_linux_desktop_integration() {
         .join("applications")
         .join(format!("{APP_ID}.desktop"));
 
-    let exe_str = std::env::current_exe()
+    let exe_str = crate::update::executable_path()
         .ok()
         .and_then(|p| clean_canonicalize(&p).ok().or(Some(p)))
-        .map(|p| {
-            let s = p.to_string_lossy();
-            if s.contains(' ') {
-                format!("\"{s}\"")
-            } else {
-                s.into_owned()
-            }
-        })
+        .and_then(|p| p.to_str().map(str::to_owned))
         .unwrap_or_else(|| "waldo".to_string());
 
-    let desktop_content = format!(
-        "[Desktop Entry]\n\
-         Type=Application\n\
-         Version=1.0\n\
-         Name=Waldo\n\
-         GenericName=Local MCP Gateway\n\
-         Comment=Secure remote-to-local AI MCP sandbox bridge and OAuth 2.1 console\n\
-         Exec={exe_str}\n\
-         Icon={APP_ID}\n\
-         Terminal=false\n\
-         Categories=Development;Utility;\n\
-         StartupWMClass={APP_ID}\n\
-         Keywords=MCP;AI;OAuth;Sandbox;Waldo;\n"
-    );
+    let desktop_content = crate::desktop_entry::render_desktop_entry(&exe_str);
 
     let write_if_changed = |path: &std::path::Path, bytes: &[u8]| -> bool {
         if std::fs::read(path).ok().as_deref() == Some(bytes) {
@@ -9847,5 +11159,121 @@ mod tests {
             &out_dir.join("pairing-airlock.png"),
             is_premultiplied,
         );
+    }
+
+    #[test]
+    fn software_updates_settings_banner_and_badges_render_across_all_phases_and_languages() {
+        use crate::update::InstallFormat;
+
+        let mut cfg = Config::default();
+        cfg.audit.log_file = None;
+        cfg.server.allow_unauthenticated = true;
+
+        let mut app = WaldoGuiApp::new(cfg, None, false).expect("init app");
+        let mut wide_target =
+            Offscreen::new_transparent(1080.0, 720.0, 1.0).expect("wide offscreen");
+        let mut compact_target =
+            Offscreen::new_transparent(480.0, 760.0, 1.0).expect("compact offscreen");
+        let mut ctx = Context::new(waldo_dark_theme());
+
+        let phases = [
+            (
+                UpdatePhase::Idle,
+                None,
+                Some(UpdateStatusNote::UpToDate),
+                None,
+                None,
+            ),
+            (UpdatePhase::Checking, None, None, None, None),
+            (
+                UpdatePhase::Available,
+                Some("0.2.0".to_string()),
+                None,
+                None,
+                None,
+            ),
+            (
+                UpdatePhase::Downloading,
+                Some("0.2.0".to_string()),
+                None,
+                Some(2_400_000),
+                Some(6_000_000),
+            ),
+            (
+                UpdatePhase::Verifying,
+                Some("0.2.0".to_string()),
+                None,
+                Some(6_000_000),
+                Some(6_000_000),
+            ),
+            (
+                UpdatePhase::Installing,
+                Some("0.2.0".to_string()),
+                None,
+                Some(6_000_000),
+                Some(6_000_000),
+            ),
+            (
+                UpdatePhase::ReadyToRestart,
+                Some("0.2.0".to_string()),
+                None,
+                Some(6_000_000),
+                Some(6_000_000),
+            ),
+            (
+                UpdatePhase::Failed,
+                None,
+                Some(UpdateStatusNote::Custom("Network timeout".to_string())),
+                None,
+                None,
+            ),
+        ];
+
+        for lang in [Language::ZhCn, Language::EnUs] {
+            app.language = lang;
+            app.ui_state.skipped_update_version = Some("0.1.9".to_string());
+
+            for (phase, target_version, note, downloaded_bytes, total_bytes) in &phases {
+                app.update_ui.snapshot = Some(UpdateSnapshot {
+                    current_version: "0.1.1".to_string(),
+                    target_version: target_version.clone(),
+                    install_format: Some(InstallFormat::Deb),
+                    supported: true,
+                    phase: *phase,
+                    downloaded_bytes: *downloaded_bytes,
+                    total_bytes: *total_bytes,
+                    note: note.clone(),
+                    retryable: *phase == UpdatePhase::Failed,
+                });
+                app.update_ui.prompt_open = true;
+
+                // Overview tab renders top update pill + global update prompt banner
+                app.active_tab = NavTab::Status;
+                ctx.frame(&mut wide_target, &mut app);
+                ctx.frame(&mut compact_target, &mut app);
+
+                // Settings tab renders Software Updates card + progress bar + skipped version row
+                app.active_tab = NavTab::Settings;
+                ctx.frame(&mut wide_target, &mut app);
+                ctx.frame(&mut compact_target, &mut app);
+            }
+        }
+
+        // Verify navigation badge responds to skipped_update_version
+        app.update_ui.snapshot = Some(UpdateSnapshot {
+            current_version: "0.1.1".to_string(),
+            target_version: Some("0.2.0".to_string()),
+            install_format: Some(InstallFormat::PortableTar),
+            supported: true,
+            phase: UpdatePhase::Available,
+            downloaded_bytes: None,
+            total_bytes: None,
+            note: None,
+            retryable: false,
+        });
+        app.ui_state.skipped_update_version = None;
+        assert_eq!(app.settings_update_nav_badge(), Some(1));
+        app.ui_state.skipped_update_version = Some("0.2.0".to_string());
+        assert_eq!(app.settings_update_nav_badge(), None);
     }
 }

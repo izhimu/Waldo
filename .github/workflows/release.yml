@@ -53,30 +53,38 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential pkg-config libfontconfig1-dev \
-            libwayland-dev libxcb1-dev libx11-dev libxkbcommon-dev libxkbcommon-x11-dev
+            libwayland-dev libxcb1-dev libx11-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            dpkg-dev rpm rpm2cpio cpio squashfs-tools patchelf
           rustup update stable --no-self-update
       - name: Run unit, integration, and headless checks
         run: |
           test "$(uname -m)" = "$RELEASE_ARCH"
           cargo test
           cargo check --no-default-features
-      - name: Build and verify Linux release archive
+      - name: Build and verify the Linux packages
         run: |
-          version="${RELEASE_TAG#v}"
-          cargo build --release
-          bundle="waldo-${version}-linux-${RELEASE_ARCH}"
-          stage="$RUNNER_TEMP/$bundle"
-          rm -rf "$stage"
-          mkdir -p "$stage" target/dist
-          install -m755 target/release/waldo "$stage/waldo"
-          strip --strip-unneeded "$stage/waldo"
-          test "$("$stage/waldo" --version)" = "waldo ${version}"
-          cp waldo.example.toml README.md LICENSE assets/icon.png assets/logo.svg packaging/linux/io.waldo.mcp.desktop "$stage/"
-          tar -czf "target/dist/${bundle}.tar.gz" -C "$RUNNER_TEMP" "$bundle"
+          chmod +x packaging/linux/*.sh
+          ./packaging/linux/package-linux.sh "$RELEASE_TAG"
+          for format in --deb --rpm --appimage; do
+            ./packaging/linux/package-linux.sh "$format" "$RELEASE_TAG"
+          done
+          ./packaging/linux/verify-packages.sh "$RELEASE_TAG"
+      - name: Install DEB on Ubuntu and RPM on Fedora
+        run: |
+          sudo apt-get install -y "./target/dist/waldo_${RELEASE_TAG#v}_$(dpkg --print-architecture).deb"
+          test "$(waldo --version)" = "waldo ${RELEASE_TAG#v}"
+          docker run --rm -v "$PWD/target/dist:/packages:ro" registry.fedoraproject.org/fedora:45 \
+            sh -ec 'dnf -y install /packages/*.rpm && test "$(waldo --version)" = "waldo $1"' sh "${RELEASE_TAG#v}"
+      - name: Verify updater behavior
+        run: cargo test --release --lib update::tests
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: waldo-linux-${{ matrix.arch }}
-          path: target/dist/waldo-*.tar.gz
+          path: |
+            target/dist/*.tar.gz
+            target/dist/*.deb
+            target/dist/*.rpm
+            target/dist/*.AppImage
           compression-level: 0
           if-no-files-found: error
 
@@ -200,13 +208,16 @@ jobs:
         run: |
           version=${RELEASE_TAG#v}
           base="dist/waldo-$version"
-          packages=(
-            "$base-windows-x86_64.zip"
-            "$base-macos-aarch64.dmg"
-            "$base-macos-x86_64.dmg"
-            "$base-linux-x86_64.tar.gz"
-            "$base-linux-aarch64.tar.gz"
-          )
+          packages=("$base-windows-x86_64.zip")
+          for arch in x86_64 aarch64; do
+            packages+=(
+              "$base-macos-$arch.dmg"
+              "$base-linux-$arch.tar.gz"
+              "$base-linux-$arch.rpm"
+              "$base-linux-$arch.AppImage"
+            )
+          done
+          packages+=("dist/waldo_${version}_amd64.deb" "dist/waldo_${version}_arm64.deb")
           for file in "${packages[@]}"; do test -s "$file"; done
           notes=(--generate-notes)
           if [[ -f CHANGELOG.md ]]; then

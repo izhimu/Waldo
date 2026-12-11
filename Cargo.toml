@@ -1,6 +1,6 @@
 [package]
 name = "waldo"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 description = "Compliant remote-to-local MCP server inspired by pi-agent tools"
 license = "MIT"
@@ -22,10 +22,13 @@ grep-searcher = "0.1"
 ignore = "0.4"
 png = { version = "0.18", optional = true }
 rand = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }
+semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 similar = "2"
+tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 # Linux 走 ksni（StatusNotifierItem，纯 D-Bus，无 GTK 依赖）；Windows/macOS 用原生后端
@@ -37,6 +40,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+flate2 = "1"
+tar = "0.4"
+
 [dev-dependencies]
-tempfile = "3"
 tower = { version = "0.5", features = ["util"] }

@@ -1,5 +1,7 @@
 pub mod audit;
 pub mod config;
+#[cfg(target_os = "linux")]
+pub mod desktop_entry;
 pub mod file_queue;
 #[cfg(feature = "gui")]
 pub mod gui;
@@ -11,3 +13,4 @@ pub mod oauth;
 pub mod security;
 pub mod tools;
 pub mod truncate;
+pub mod update;
