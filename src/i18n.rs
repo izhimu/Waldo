@@ -104,15 +104,6 @@ impl Language {
         }
     }
 
-    /// Returns the matching built-in `cpui::Locale` for framework widgets (context menus, alerts, file dialogs).
-    #[cfg(feature = "gui")]
-    pub fn cpui_locale(self) -> cpui::Locale {
-        match self {
-            Self::ZhCn => cpui::Locale::zh_cn(),
-            Self::EnUs => cpui::Locale::en(),
-        }
-    }
-
     // =========================================================================
     // Typed Dynamic Formatters (Natural Grammar & Pluralization)
     // =========================================================================

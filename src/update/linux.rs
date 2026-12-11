@@ -271,7 +271,7 @@ impl Installation {
     }
 
     pub(super) fn restart(&self, version: &str) -> Result<()> {
-        // Keep the writer alive through CPUI teardown (HTTP port & tray release) until actual process exit.
+        // Keep the writer alive through GPUI teardown (HTTP port & tray release) until actual process exit.
         static HANDOFF: Mutex<Option<UnixStream>> = Mutex::new(None);
         let mut handoff = HANDOFF.lock().unwrap();
         ensure!(handoff.is_none(), "Restart is already scheduled");

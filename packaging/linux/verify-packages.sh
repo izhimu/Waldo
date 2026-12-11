@@ -12,6 +12,7 @@ trap 'rm -rf -- "$stage"' EXIT
 cd "$stage"
 tar -xzf "$dist/$bundle.tar.gz"
 test "$("./$bundle/waldo" --version)" = "waldo $version"
+test -s "./$bundle/licenses/gpui-input-APACHE-2.0.txt"
 
 deb="$dist/waldo_${version}_$deb_arch.deb"
 test "$(dpkg-deb -f "$deb" Version)" = "$version"
@@ -28,6 +29,7 @@ for root in deb rpm; do
     test "$("$root/usr/bin/waldo" --version)" = "waldo $version"
     test -s "$root/usr/share/applications/io.waldo.mcp.desktop"
     test -s "$root/usr/share/doc/waldo/LICENSE"
+    test -s "$root/usr/share/doc/waldo/licenses/gpui-input-APACHE-2.0.txt"
     test -s "$root/usr/share/waldo/waldo.example.toml"
 done
 

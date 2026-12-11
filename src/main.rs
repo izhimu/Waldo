@@ -85,7 +85,7 @@ enum Commands {
         #[arg(long)]
         allow_unauthenticated: bool,
     },
-    /// Launch the native CPUI desktop console for OAuth, status, audit logs, and settings
+    /// Launch the native GPUI desktop console for OAuth, status, audit logs, and settings
     #[cfg(feature = "gui")]
     Gui {
         /// Path to TOML configuration file (defaults to user config ~/.config/waldo/waldo.toml)

@@ -12,12 +12,12 @@
 
 安全、合规、受控地将 **Gemini、ChatGPT、Claude、Muse** 等云端 AI 平台接入本地电脑，让远端模型在明确的工作区沙箱与权限边界内完成文件检索、精准编辑与受控命令执行。
 
-Waldo 基于 **Rust** 与 **CPUI** 构建，通过 **单一可执行文件（原生桌面控制台 + 托盘常驻 + 无头服务端 + Stdio CLI）**，配合 **OAuth 2.1 + PKCE 本机实时批准**、**多工作区隔离**与 **脱敏 JSONL 审计日志**，实现零长效静态密钥的本地远程 MCP（Model Context Protocol）接入。
+Waldo 基于 **Rust** 与 **GPUI** 构建，通过 **单一可执行文件（原生桌面控制台 + 托盘常驻 + 无头服务端 + Stdio CLI）**，配合 **OAuth 2.1 + PKCE 本机实时批准**、**多工作区隔离**与 **脱敏 JSONL 审计日志**，实现零长效静态密钥的本地远程 MCP（Model Context Protocol）接入。
 
-[0.1.2 更新日志](CHANGELOG.md) · [主要功能](#主要功能) · [系统架构](#系统架构) · [工具集设计](#工具集设计) · [安装与快速开始](#安装与快速开始) · [发行与软件升级](docs/release-updates.md) · [安全与合规边界](#安全与合规边界) · [从源码开发](#从源码开发) · [路线图](#路线图) · [赞助支持](#赞助支持)
+[0.1.3 更新日志](CHANGELOG.md) · [主要功能](#主要功能) · [系统架构](#系统架构) · [工具集设计](#工具集设计) · [安装与快速开始](#安装与快速开始) · [发行与软件升级](docs/release-updates.md) · [安全与合规边界](#安全与合规边界) · [从源码开发](#从源码开发) · [路线图](#路线图) · [赞助支持](#赞助支持)
 
 > [!NOTE]
-> Waldo 源自科幻经典中用于远程精密操控的机械手 *Waldo*。当前 `v0.1.2` 已完整实现 Streamable HTTP / Stdio 双传输、内置 OAuth 2.1 + PKCE 授权网关、请求速率限制、多工作区按客户端隔离、参考 `pi-agent` 的 10 项核心工具、审计凭据脱敏与自动轮转、跨平台原生桌面控制台，以及经 SHA-256 校验的桌面端与 CLI 在线软件升级（支持 Linux `DEB` / `RPM` / `AppImage` / `tar.gz` 四种发行包）；高危操作交互式二次确认见[路线图](#路线图)。
+> Waldo 源自科幻经典中用于远程精密操控的机械手 *Waldo*。当前 `v0.1.3` 已完整实现 Streamable HTTP / Stdio 双传输、内置 OAuth 2.1 + PKCE 授权网关、请求速率限制、多工作区按客户端隔离、参考 `pi-agent` 的 10 项核心工具、审计凭据脱敏与自动轮转、基于 GPUI 的跨平台原生桌面控制台，以及经 SHA-256 校验的桌面端与 CLI 在线软件升级（支持 Linux `DEB` / `RPM` / `AppImage` / `tar.gz` 四种发行包）；高危操作交互式二次确认见[路线图](#路线图)。
 
 ![Waldo 桌面控制台总览](docs/screenshots/overview.png)
 
@@ -36,7 +36,7 @@ Waldo 基于 **Rust** 与 **CPUI** 构建，通过 **单一可执行文件（原
   - 原生复用 ripgrep 生态 crate（`ignore`、`grep-searcher`、`grep-regex`）实现尊重 `.gitignore` 的多线程无锁搜索；`write` / `edit` 采用同路径串行写入锁与 $O(1)$ 局部窗口 Unified Diff。
 - **结构化脱敏审计与原生桌面控制台（Linux / macOS / Windows）**
   - 每次远端会话、工具调用、修改 Diff 与沙箱拦截均以 `0600` 私有权限记录为结构化 **JSONL 审计日志**（内置常见凭据自动脱敏与默认 16MB 自动轮转），可在桌面端「活动记录」按全部 / 写入变更 / 拦截异常实时搜索与抽屉详情追溯。
-  - 桌面端基于纯 CPU 渲染的 **CPUI** 构建，零 GPU 依赖、静默驻留零开销，关闭主窗口后自动收起至系统托盘（Linux 采用纯 D-Bus `StatusNotifierItem`，无 GTK 依赖）。
+  - 桌面端基于 GPU 硬件加速的 **GPUI** 原生界面框架构建，支持高帧率丝滑动效与系统级 IME 输入，关闭主窗口后自动释放窗口资源并静默收起至系统托盘（Linux 采用纯 D-Bus `StatusNotifierItem`，无 GTK 依赖）。
   - 内置浅色 / 深色双主题（`Mod+D`）、简体中文 / English 双语实时切换（`Mod+L`）、全局命令面板（`Mod+K`）与 `Mod+1..5` / `Mod+,` 键盘导航，并支持 `WALDO_REDUCE_MOTION=1` 减弱动效。
   - 支持 **SHA-256 校验的在线软件升级**（桌面端「设置 → 软件更新」+ 命令行 `waldo update`）：后台静默检测 GitHub Releases 正式版本，Linux 四种发行包（`DEB` / `RPM` / `AppImage` / `tar.gz`）支持应用内一键下载校验、`.previous` 备份原子替换或 `pkexec` 系统包升级及无端口冲突的握手重启，详见[发行与软件升级](docs/release-updates.md)。
 
@@ -226,13 +226,14 @@ cargo run --no-default-features -- serve
 cargo build --release --no-default-features
 ```
 
-> Linux 编译 GUI 版本需要：`pkg-config`、`libfontconfig1-dev`、`libxkbcommon-dev`、`libxkbcommon-x11-dev`、`libwayland-dev`、`libxcb1-dev`、`libx11-dev`。
+> Linux 编译 GUI 版本需要：`pkg-config`、`libfontconfig1-dev`、`libxkbcommon-dev`、`libxkbcommon-x11-dev`、`libwayland-dev`、`libxcb1-dev`、`libx11-dev`；Windows 编译需要安装包含 `fxc.exe` 的 Windows 10/11 SDK。
 
-### 运行测试与重新生成界面截图
+### 运行测试与静态检查
 
 ```sh
 cargo test
-cargo test --lib generate_readme_screenshots -- --ignored
+cargo clippy --all-targets
+cargo check --no-default-features
 ```
 
 ### 构建跨平台发行包
@@ -249,7 +250,7 @@ cargo test --lib generate_readme_screenshots -- --ignored
 - **语言与异步运行时**：Rust (2024 edition) + `tokio`
 - **HTTP 与 MCP 协议**：`axum` + `tower-http` + 自研轻量 MCP JSON-RPC 2.0 分发层（Streamable HTTP + Stdio）
 - **文件检索与 Diff**：`ignore`、`globset`、`grep-searcher`、`grep-regex`、`similar`
-- **桌面 GUI 与系统托盘**：`cpui`（纯 CPU 渲染）+ `tray-icon`（Linux `ksni` / Windows / macOS 原生托盘）
+- **桌面 GUI 与系统托盘**：`gpui`（GPU 硬件加速原生 UI）+ `tray-icon`（Linux `ksni` / Windows / macOS 原生托盘）
 - **配置与可观测性**：`serde`、`toml`、`clap`、`tracing`
 
 </details>
@@ -261,7 +262,7 @@ cargo test --lib generate_readme_screenshots -- --ignored
 - [x] 写入与受控执行工具集（`write`、`edit` Unified Diff、`bash` / `powershell` 超时清理）
 - [x] Streamable HTTP / Stdio 传输层与内置 OAuth 2.1 + PKCE（RFC 9728 / 8414 / 7591 / 8707）
 - [x] 多工作区隔离（`[[workspaces]]` / `[client_workspaces]`）、JSONL 审计日志与端到端集成测试
-- [x] 跨平台 CPUI 原生桌面控制台（中英文双语、深浅主题、命令面板、系统托盘与独立配对批准页）
+- [x] 跨平台 GPUI 原生桌面控制台（中英文双语、深浅主题、命令面板、系统托盘与独立配对批准页）
 - [x] HTTP / OAuth 请求速率限制（Rate Limit）、审计日志凭据脱敏与文件自动轮转
 - [ ] 高危操作桌面端交互式二次确认
 - [ ] 主流远端 AI 平台（Gemini / ChatGPT / Claude / Muse）分步接入指南与界面截图文档

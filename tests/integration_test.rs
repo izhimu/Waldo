@@ -2104,3 +2104,175 @@ async fn hardened_security_oauth21_mcp20250618_compliance_and_perf_invariants() 
         .unwrap();
     assert_eq!(rate_limited.status(), StatusCode::TOO_MANY_REQUESTS);
 }
+
+#[tokio::test]
+async fn mcp_protocol_version_negotiation_auth_ordering_and_restart_session_adoption() {
+    let tmp = TempDir::new().unwrap();
+    let reg = Arc::new(build_registry(tmp.path(), SecurityMode::ReadOnly, false));
+    let dispatcher = Arc::new(McpDispatcher::new(reg, Arc::new(AuditLogger::new(None))));
+    let sessions = SessionStore::new();
+
+    let app = build_router(HttpState {
+        dispatcher,
+        auth_token: Some("compat-token".to_string()),
+        oauth: None,
+        security_mode: SecurityMode::ReadOnly,
+        sessions: sessions.clone(),
+    });
+
+    // 1. Unauthenticated request with a future/unknown MCP-Protocol-Version header must return
+    //    401 Unauthorized (preserving OAuth discovery), NOT 400 Bad Request.
+    let unauth_future_ver = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("mcp-protocol-version", "2026-06-01")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-06-01"}}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_future_ver.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Authenticated `initialize` with MCP 2025-11-25 header & body negotiates 2025-11-25.
+    let init_20251125 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("authorization", "Bearer compat-token")
+                .header("mcp-protocol-version", "2025-11-25")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(init_20251125.status(), StatusCode::OK);
+    let init_20251125_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(init_20251125.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        init_20251125_json["result"]["protocolVersion"].as_str(),
+        Some("2025-11-25")
+    );
+
+    // 3. Authenticated `initialize` with an unknown future header/body version must NOT 400;
+    //    it negotiates down to the latest supported version (`2025-11-25`).
+    let init_future = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("authorization", "Bearer compat-token")
+                .header("mcp-protocol-version", "2026-06-01")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2026-06-01"}}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(init_future.status(), StatusCode::OK);
+    let init_future_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(init_future.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        init_future_json["result"]["protocolVersion"].as_str(),
+        Some("2025-11-25")
+    );
+
+    // 4. Subsequent non-`initialize` request with MCP-Protocol-Version 2025-11-25 and a pre-restart
+    //    (unknown in SessionStore) Mcp-Session-Id is silently adopted and succeeds.
+    let pre_restart_sid = "11111111-2222-3333-4444-555555555555";
+    let adopted_ping = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("authorization", "Bearer compat-token")
+                .header("mcp-protocol-version", "2025-11-25")
+                .header("mcp-session-id", pre_restart_sid)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(adopted_ping.status(), StatusCode::OK);
+    assert_eq!(
+        adopted_ping
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok()),
+        Some(pre_restart_sid)
+    );
+    assert!(sessions.active_count() >= 1);
+
+    // 5. Non-`initialize` request with unsupported MCP-Protocol-Version header returns 400.
+    let unsupported_ping = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("authorization", "Bearer compat-token")
+                .header("mcp-protocol-version", "2026-06-01")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"jsonrpc":"2.0","id":4,"method":"ping"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unsupported_ping.status(), StatusCode::BAD_REQUEST);
+
+    // 6. Batch request under MCP-Protocol-Version 2025-11-25 is rejected with 400.
+    let batch_20251125 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("authorization", "Bearer compat-token")
+                .header("mcp-protocol-version", "2025-11-25")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"[{"jsonrpc":"2.0","id":5,"method":"ping"}]"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch_20251125.status(), StatusCode::BAD_REQUEST);
+
+    // 7. JSON-RPC client response sent to POST /mcp returns 202 Accepted (not 400).
+    let client_response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("authorization", "Bearer compat-token")
+                .header("mcp-protocol-version", "2025-11-25")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"jsonrpc":"2.0","id":9,"result":{}}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(client_response.status(), StatusCode::ACCEPTED);
+}

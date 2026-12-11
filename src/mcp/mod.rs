@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
-pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
+    &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 #[derive(Debug, Deserialize)]
 pub struct JsonRpcRequest {
@@ -167,9 +168,11 @@ impl McpDispatcher {
             .and_then(|p| p.get("protocolVersion"))
             .and_then(|v| v.as_str());
 
-        let negotiated_version = requested_version
-            .filter(|v| SUPPORTED_PROTOCOL_VERSIONS.contains(v))
-            .unwrap_or(DEFAULT_PROTOCOL_VERSION);
+        let negotiated_version = match requested_version {
+            Some(v) if SUPPORTED_PROTOCOL_VERSIONS.contains(&v) => v,
+            Some(_) => SUPPORTED_PROTOCOL_VERSIONS[0],
+            None => DEFAULT_PROTOCOL_VERSION,
+        };
 
         JsonRpcResponse::ok(
             id,

@@ -53,6 +53,7 @@ if [[ $release_build != 1 ]]; then
     install -Dm644 assets/logo.svg "$root/usr/share/icons/hicolor/scalable/apps/$app_id.svg"
     install -Dm644 assets/icon.png "$root/usr/share/icons/hicolor/256x256/apps/$app_id.png"
     install -Dm644 LICENSE "$root/usr/share/doc/waldo/LICENSE"
+    install -Dm644 licenses/gpui-input-APACHE-2.0.txt "$root/usr/share/doc/waldo/licenses/gpui-input-APACHE-2.0.txt"
     install -Dm644 README.md "$root/usr/share/doc/waldo/README.md"
     install -Dm644 waldo.example.toml "$root/usr/share/waldo/waldo.example.toml"
 fi
@@ -106,6 +107,7 @@ else
     strip --strip-unneeded "$stage/$bundle/waldo"
     cp waldo.example.toml README.md LICENSE assets/icon.png assets/logo.svg \
         "packaging/linux/$app_id.desktop" "$stage/$bundle/"
+    install -Dm644 licenses/gpui-input-APACHE-2.0.txt "$stage/$bundle/licenses/gpui-input-APACHE-2.0.txt"
     tar -czf "$stage/$name" -C "$stage" "$bundle"
     mv -- "$stage/$name" "$dest/$name"
 fi

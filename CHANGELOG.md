@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.3 - 2026-12-11
+
+### GPUI Desktop Console & Motion System
+- Migrated Waldo's native desktop GUI framework from `cpui` to GPU-accelerated **`gpui` (`=0.2.2`)** while preserving 100% visual, geometric, theme, localization, keyboard-shortcut, and UX parity across Wide (`≥860px`) and Compact (`<860px`) layouts.
+- Implemented a custom UTF-8/UTF-16 IME-aware `TextInput` component (`src/gui/input.rs`, `licenses/gpui-input-APACHE-2.0.txt`) supporting leading icons, clearable search inputs, horizontal cursor tracking, clipboard bindings, and revealable password-masked Bearer/OAuth secret inputs.
+- Upgraded the unified motion choreographer (`src/motion.rs`) with first-frame spike protection (`primed` handshake), `240ms` continuous RGBA Light/Dark theme crossfades, layout-measured `SlidingPillTrack` capsules, `animated_presence` modal/command-palette enter & non-blocking exit transitions, `animated_collapse` accordion drawers, `spinning_icon` update indicators, and zero-idle-wakeup ambient pulses (`WALDO_REDUCE_MOTION` / `NO_MOTION` respected).
+- Added tiling-aware frameless window corner geometry (`window_corner_radii` / `inner_window_corner_radii`) and cross-platform system tray stay-alive (`tray-icon` / `ksni`) with automatic window wakeup on new OAuth 2.1 pairing requests, while keeping headless builds (`--no-default-features`) completely free of GUI dependencies.
+
+### MCP Streamable HTTP & Protocol Compatibility
+- Added support for MCP protocol revision **`2025-11-25`** alongside `2025-06-18`, `2025-03-26`, and `2024-11-05`, negotiating unrecognized `initialize` client protocol versions down to the latest supported revision per the MCP specification.
+- Ordered `Origin` validation and Bearer/OAuth authentication ahead of `MCP-Protocol-Version` rejection on `/mcp`, accepted client JSON-RPC responses with `202 Accepted`, enforced batching restrictions on `2025-06-18+`, and expanded session adoption across server restarts.
+
+### CI & Cross-Platform Packaging
+- Updated `.github/workflows/ci.yml`, `.github/workflows/release.yml`, and Linux/macOS/Windows packaging & verification scripts to configure macOS `BINDGEN_EXTRA_CLANG_ARGS`, locate Windows SDK `fxc.exe` (`GPUI_FXC_PATH`), and bundle `licenses/gpui-input-APACHE-2.0.txt`.
+
 ## 0.1.2 - 2026-12-10
 
 ### Online Software Updates

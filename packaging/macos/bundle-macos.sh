@@ -5,6 +5,10 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"
 
+if [[ -z "${BINDGEN_EXTRA_CLANG_ARGS:-}" ]] && command -v xcrun >/dev/null 2>&1; then
+  export BINDGEN_EXTRA_CLANG_ARGS="-isysroot $(xcrun --sdk macosx --show-sdk-path)"
+fi
+
 TARGET="${1:-}"
 if [[ -n "$TARGET" ]]; then
   cargo build --release --target "$TARGET"
@@ -22,6 +26,8 @@ cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/waldo"
 chmod +x "$APP_DIR/Contents/MacOS/waldo"
 cp "packaging/macos/Info.plist" "$APP_DIR/Contents/Info.plist"
 cp "LICENSE" "$APP_DIR/Contents/Resources/LICENSE"
+mkdir -p "$APP_DIR/Contents/Resources/licenses"
+cp "licenses/gpui-input-APACHE-2.0.txt" "$APP_DIR/Contents/Resources/licenses/gpui-input-APACHE-2.0.txt"
 
 if command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
   ICONSET_DIR="$(mktemp -d)/AppIcon.iconset"

@@ -6,6 +6,15 @@ $ErrorActionPreference = "Stop"
 $RootDir = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 Set-Location $RootDir
 
+if (-not $env:GPUI_FXC_PATH) {
+    $fxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\fxc.exe" -ErrorAction SilentlyContinue |
+        Sort-Object FullName -Descending |
+        Select-Object -First 1
+    if ($fxc) {
+        $env:GPUI_FXC_PATH = $fxc.FullName
+    }
+}
+
 cargo build --release --target $Target
 
 $DistDir = Join-Path $RootDir "target\windows-dist\Waldo"
@@ -19,6 +28,9 @@ Copy-Item "assets\icon.ico" (Join-Path $DistDir "waldo.ico")
 Copy-Item "waldo.example.toml" (Join-Path $DistDir "waldo.example.toml")
 Copy-Item "README.md" (Join-Path $DistDir "README.md")
 Copy-Item "LICENSE" (Join-Path $DistDir "LICENSE")
+$LicDir = Join-Path $DistDir "licenses"
+New-Item -ItemType Directory -Force -Path $LicDir | Out-Null
+Copy-Item "licenses\gpui-input-APACHE-2.0.txt" (Join-Path $LicDir "gpui-input-APACHE-2.0.txt")
 
 $ZipPath = Join-Path $RootDir "target\windows-dist\Waldo-$Target.zip"
 if (Test-Path $ZipPath) {

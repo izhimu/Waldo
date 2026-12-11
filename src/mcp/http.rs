@@ -426,11 +426,18 @@ async fn health_handler(State(state): State<HttpState>, headers: HeaderMap) -> J
 }
 
 async fn mcp_get_handler(State(state): State<HttpState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = validate_mcp_origin_and_version(&headers, &state) {
+    if let Err(resp) = validate_mcp_origin(&headers, &state) {
         return resp;
     }
     if let Err(failure) = authorize_request(&headers, &state) {
         return unauthorized_response(&headers, &state, failure);
+    }
+    let protocol_version = match parse_mcp_protocol_version(&headers) {
+        Ok(ver) => ver,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = validate_mcp_protocol_version(protocol_version.as_deref()) {
+        return resp;
     }
     (
         StatusCode::METHOD_NOT_ALLOWED,
@@ -443,11 +450,18 @@ async fn mcp_get_handler(State(state): State<HttpState>, headers: HeaderMap) -> 
 }
 
 async fn mcp_delete_handler(State(state): State<HttpState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = validate_mcp_origin_and_version(&headers, &state) {
+    if let Err(resp) = validate_mcp_origin(&headers, &state) {
         return resp;
     }
     if let Err(failure) = authorize_request(&headers, &state) {
         return unauthorized_response(&headers, &state, failure);
+    }
+    let protocol_version = match parse_mcp_protocol_version(&headers) {
+        Ok(ver) => ver,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = validate_mcp_protocol_version(protocol_version.as_deref()) {
+        return resp;
     }
     if let Some(session_id) = headers
         .get(MCP_SESSION_HEADER)
@@ -465,14 +479,18 @@ async fn mcp_post_handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let protocol_version_hdr = match validate_mcp_origin_and_version(&headers, &state) {
-        Ok(ver) => ver,
-        Err(resp) => return resp,
-    };
+    if let Err(resp) = validate_mcp_origin(&headers, &state) {
+        return resp;
+    }
 
     let auth_client = match authorize_request(&headers, &state) {
         Ok(client) => client,
         Err(failure) => return unauthorized_response(&headers, &state, failure),
+    };
+
+    let protocol_version_hdr = match parse_mcp_protocol_version(&headers) {
+        Ok(ver) => ver,
+        Err(resp) => return resp,
     };
 
     let incoming_session = headers
@@ -488,12 +506,21 @@ async fn mcp_post_handler(
     let first_non_ws = body.iter().copied().find(|b| !b.is_ascii_whitespace());
 
     if first_non_ws == Some(b'[') {
-        // MCP 2025-06-18 explicitly removed JSON-RPC batching support.
-        if protocol_version_hdr.as_deref() == Some("2025-06-18") {
+        // MCP 2025-06-18 and newer explicitly removed JSON-RPC batching support.
+        if let Some(ver) = protocol_version_hdr
+            .as_deref()
+            .filter(|v| protocol_version_disallows_batching(Some(v)))
+        {
+            tracing::warn!(
+                protocol_version = %ver,
+                "Rejected JSON-RPC batch request for protocol version without batching support"
+            );
             let resp = JsonRpcResponse::err(
                 Value::Null,
                 -32600,
-                "Invalid Request: JSON-RPC batching is not supported in MCP protocol version 2025-06-18",
+                format!(
+                    "Invalid Request: JSON-RPC batching is not supported in MCP protocol version {ver}"
+                ),
             );
             return (StatusCode::BAD_REQUEST, Json(resp)).into_response();
         }
@@ -501,6 +528,7 @@ async fn mcp_post_handler(
         let batch: Vec<BatchItem> = match serde_json::from_slice(&body) {
             Ok(b) => b,
             Err(err) => {
+                tracing::warn!(error = %err, "Rejected malformed JSON-RPC batch payload");
                 let resp = JsonRpcResponse::err(Value::Null, -32700, format!("Parse error: {err}"));
                 return (StatusCode::BAD_REQUEST, Json(resp)).into_response();
             }
@@ -514,6 +542,11 @@ async fn mcp_post_handler(
         let has_init = batch
             .iter()
             .any(|item| matches!(item, BatchItem::Valid(req) if req.method == "initialize"));
+        if !has_init
+            && let Err(resp) = validate_mcp_protocol_version(protocol_version_hdr.as_deref())
+        {
+            return resp;
+        }
         let session_id = if has_init && incoming_session.is_none() {
             Some(state.sessions.create_session())
         } else {
@@ -546,16 +579,31 @@ async fn mcp_post_handler(
     let req: JsonRpcRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(err) => {
+            if err.classify() == Category::Data && is_jsonrpc_client_response(&body) {
+                if let Err(resp) = validate_mcp_protocol_version(protocol_version_hdr.as_deref()) {
+                    return resp;
+                }
+                return StatusCode::ACCEPTED.into_response();
+            }
             let (code, prefix) = match err.classify() {
                 Category::Syntax | Category::Eof | Category::Io => (-32700, "Parse error"),
                 Category::Data => (-32600, "Invalid Request"),
             };
+            tracing::warn!(error = %err, code, "Rejected invalid JSON-RPC payload on POST /mcp");
             let resp = JsonRpcResponse::err(Value::Null, code, format!("{prefix}: {err}"));
             return (StatusCode::BAD_REQUEST, Json(resp)).into_response();
         }
     };
 
     let is_initialize = req.method == "initialize";
+    // Allow `initialize` to proceed regardless of `MCP-Protocol-Version` header so the server can
+    // negotiate down to a supported version in the JSON-RPC response per the MCP specification.
+    if !is_initialize
+        && let Err(resp) = validate_mcp_protocol_version(protocol_version_hdr.as_deref())
+    {
+        return resp;
+    }
+
     let session_id = if is_initialize {
         Some(state.sessions.create_session())
     } else {
@@ -697,12 +745,23 @@ fn is_allowed_browser_origin(raw_origin: &str, unauthenticated_server: bool) -> 
     parsed.host_str().is_some()
 }
 
-/// Validate MCP `Origin` header (DNS rebinding / local drive-by CSRF protection) and optional
-/// `MCP-Protocol-Version` header per MCP 2025-06-18 Streamable HTTP specification.
-fn validate_mcp_origin_and_version(
-    headers: &HeaderMap,
-    state: &HttpState,
-) -> Result<Option<String>, Response> {
+fn protocol_version_disallows_batching(version: Option<&str>) -> bool {
+    matches!(version, Some("2025-06-18" | "2025-11-25"))
+}
+
+/// Returns `true` when `body` is a JSON-RPC 2.0 response sent by the client (no `method` field,
+/// carrying `result` or `error`), which MCP Streamable HTTP accepts with `202 Accepted`.
+fn is_jsonrpc_client_response(body: &[u8]) -> bool {
+    let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    map.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
+        && !map.contains_key("method")
+        && (map.contains_key("result") || map.contains_key("error"))
+}
+
+/// Validate MCP `Origin` header (DNS rebinding / local drive-by CSRF protection).
+fn validate_mcp_origin(headers: &HeaderMap, state: &HttpState) -> Result<(), Response> {
     if let Some(origin_hdr) = headers.get("origin") {
         let Ok(raw_origin) = origin_hdr.to_str() else {
             return Err((
@@ -726,35 +785,54 @@ fn validate_mcp_origin_and_version(
                 .into_response());
         }
     }
+    Ok(())
+}
 
-    if let Some(ver_hdr) = headers.get(MCP_PROTOCOL_VERSION_HEADER) {
-        let Ok(ver_raw) = ver_hdr.to_str() else {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(json!({
-                    "error": "invalid_protocol_version",
-                    "error_description": "Malformed MCP-Protocol-Version header"
-                })),
-            )
-                .into_response());
-        };
-        let ver = ver_raw.trim();
-        if !ver.is_empty() {
-            if !SUPPORTED_PROTOCOL_VERSIONS.contains(&ver) {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({
-                        "error": "unsupported_protocol_version",
-                        "error_description": format!("Unsupported MCP-Protocol-Version '{ver}'")
-                    })),
-                )
-                    .into_response());
-            }
-            return Ok(Some(ver.to_string()));
-        }
+/// Parse optional `MCP-Protocol-Version` header without rejecting unrecognized versions yet, so
+/// `initialize` requests can negotiate protocol versions in their JSON-RPC response.
+fn parse_mcp_protocol_version(headers: &HeaderMap) -> Result<Option<String>, Response> {
+    let Some(ver_hdr) = headers.get(MCP_PROTOCOL_VERSION_HEADER) else {
+        return Ok(None);
+    };
+    let Ok(ver_raw) = ver_hdr.to_str() else {
+        tracing::warn!("Rejected malformed non-ASCII MCP-Protocol-Version header");
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "invalid_protocol_version",
+                "error_description": "Malformed MCP-Protocol-Version header"
+            })),
+        )
+            .into_response());
+    };
+    let ver = ver_raw.trim();
+    if ver.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(ver.to_string()))
     }
+}
 
-    Ok(None)
+/// Validate optional `MCP-Protocol-Version` header against supported MCP protocol revisions.
+fn validate_mcp_protocol_version(version: Option<&str>) -> Result<(), Response> {
+    if let Some(ver) = version
+        && !SUPPORTED_PROTOCOL_VERSIONS.contains(&ver)
+    {
+        tracing::warn!(
+            protocol_version = %ver,
+            supported = ?SUPPORTED_PROTOCOL_VERSIONS,
+            "Rejected unsupported MCP-Protocol-Version header"
+        );
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "unsupported_protocol_version",
+                "error_description": format!("Unsupported MCP-Protocol-Version '{ver}'")
+            })),
+        )
+            .into_response());
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
