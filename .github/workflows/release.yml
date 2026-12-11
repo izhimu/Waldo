@@ -139,6 +139,7 @@ jobs:
           hdiutil attach -readonly -nobrowse -mountpoint "$volume" "$dmg"
           trap 'hdiutil detach "$volume"' EXIT
           app="$volume/Waldo.app"
+          plutil -lint "$app/Contents/Info.plist"
           codesign --verify --strict "$app"
           test "$("$app/Contents/MacOS/waldo" --version)" = "waldo ${version}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

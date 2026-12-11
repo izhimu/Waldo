@@ -2181,6 +2181,7 @@ pub fn run_gui(config: Config, config_path: Option<PathBuf>) -> Result<()> {
 
     let mut initial_app = WaldoGuiApp::new(config, config_path, true)?;
     initial_app.start_background_services();
+    #[cfg(not(target_os = "macos"))]
     let tray_available = initial_app.ensure_tray_initialized();
     let wake_signal = initial_app.wake_signal.clone();
     let app = std::rc::Rc::new(Mutex::new(initial_app));
@@ -2188,6 +2189,11 @@ pub fn run_gui(config: Config, config_path: Option<PathBuf>) -> Result<()> {
 
     #[cfg(target_os = "macos")]
     {
+        // Defer `tray-icon` / `muda` initialization until inside `gpui_app.run(...)` (`applicationDidFinishLaunching:`):
+        // creating `NSStatusBar` or `NSMenu` earlier implicitly invokes `+[NSApplication sharedApplication]`,
+        // locking `NSApp` to plain `NSApplication` instead of GPUI's `GPUIApplication` subclass (`platform` ivar).
+        let tray_available_state = Arc::new(AtomicBool::new(false));
+        let tray_for_reopen = tray_available_state.clone();
         let app_for_run = app.clone();
         let quit_for_run = explicit_quit.clone();
         let app_for_reopen = app.clone();
@@ -2199,67 +2205,73 @@ pub fn run_gui(config: Config, config_path: Option<PathBuf>) -> Result<()> {
                     cx,
                     app_for_reopen.clone(),
                     quit_for_reopen.clone(),
-                    tray_available,
+                    tray_for_reopen.load(Ordering::SeqCst),
                 );
             }
         });
         gpui_app.run(move |cx: &mut App| {
-                bind_waldo_global_keys(cx);
-                open_waldo_main_window(
-                    cx,
-                    app_for_run.clone(),
-                    quit_for_run.clone(),
-                    tray_available,
-                );
+            let tray_available = app_for_run
+                .lock()
+                .expect("app lock")
+                .ensure_tray_initialized();
+            tray_available_state.store(tray_available, Ordering::SeqCst);
 
-                // macOS `NSApp.run()` remains alive when all windows close; keep polling tray & OAuth wakeups!
-                let app_bg = app_for_run.clone();
-                let quit_bg = quit_for_run.clone();
-                cx.spawn(async move |cx| {
-                    loop {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(80))
-                            .await;
-                        let should_stop = cx.update(|cx| {
-                            if !cx.windows().is_empty() {
-                                return false;
-                            }
-                            let mut reopen = false;
-                            let mut do_quit = !tray_available || quit_bg.load(Ordering::SeqCst);
-                            {
-                                let mut g = app_bg.lock().expect("app lock");
-                                g.drain_events();
-                                let (t_show, t_quit) = g.poll_tray_commands();
-                                if t_show || std::mem::take(&mut g.pending_window_wakeup) {
-                                    reopen = true;
-                                }
-                                if t_quit || std::mem::take(&mut g.update_ui.quit_for_restart) {
-                                    do_quit = true;
-                                }
-                                g.tick_housekeeping();
-                            }
-                            if do_quit {
-                                app_bg.lock().expect("app lock").shutdown_all();
-                                cx.quit();
-                                return true;
-                            }
-                            if reopen {
-                                open_waldo_main_window(
-                                    cx,
-                                    app_bg.clone(),
-                                    quit_bg.clone(),
-                                    tray_available,
-                                );
-                            }
-                            false
-                        });
-                        if should_stop.unwrap_or(true) {
-                            break;
+            bind_waldo_global_keys(cx);
+            open_waldo_main_window(
+                cx,
+                app_for_run.clone(),
+                quit_for_run.clone(),
+                tray_available,
+            );
+
+            // macOS `NSApp.run()` remains alive when all windows close; keep polling tray & OAuth wakeups!
+            let app_bg = app_for_run.clone();
+            let quit_bg = quit_for_run.clone();
+            cx.spawn(async move |cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(80))
+                        .await;
+                    let should_stop = cx.update(|cx| {
+                        if !cx.windows().is_empty() {
+                            return false;
                         }
+                        let mut reopen = false;
+                        let mut do_quit = !tray_available || quit_bg.load(Ordering::SeqCst);
+                        {
+                            let mut g = app_bg.lock().expect("app lock");
+                            g.drain_events();
+                            let (t_show, t_quit) = g.poll_tray_commands();
+                            if t_show || std::mem::take(&mut g.pending_window_wakeup) {
+                                reopen = true;
+                            }
+                            if t_quit || std::mem::take(&mut g.update_ui.quit_for_restart) {
+                                do_quit = true;
+                            }
+                            g.tick_housekeeping();
+                        }
+                        if do_quit {
+                            app_bg.lock().expect("app lock").shutdown_all();
+                            cx.quit();
+                            return true;
+                        }
+                        if reopen {
+                            open_waldo_main_window(
+                                cx,
+                                app_bg.clone(),
+                                quit_bg.clone(),
+                                tray_available,
+                            );
+                        }
+                        false
+                    });
+                    if should_stop.unwrap_or(true) {
+                        break;
                     }
-                })
-                .detach();
-            });
+                }
+            })
+            .detach();
+        });
         let _ = wake_signal;
         return Ok(());
     }
@@ -2452,11 +2464,46 @@ pub fn waldo_app_icon_dimensions() -> Option<(u32, u32)> {
 }
 
 #[cfg(target_os = "linux")]
+fn system_desktop_entry_exists_in(
+    xdg_data_dirs: Option<&std::ffi::OsStr>,
+    data_home: &std::path::Path,
+) -> bool {
+    let raw = xdg_data_dirs
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| std::ffi::OsStr::new("/usr/local/share:/usr/share"));
+    let rel = format!("applications/{APP_ID}.desktop");
+    let canonical_home = clean_canonicalize(data_home).ok();
+    std::env::split_paths(raw)
+        .filter(|dir| dir.is_absolute() && dir != data_home)
+        .filter(|dir| {
+            canonical_home
+                .as_ref()
+                .is_none_or(|home| clean_canonicalize(dir).ok().as_ref() != Some(home))
+        })
+        .any(|dir| dir.join(&rel).is_file())
+}
+
+#[cfg(target_os = "linux")]
+fn should_auto_write_linux_desktop_entry(
+    release_build: Option<&str>,
+    system_desktop_exists: bool,
+) -> bool {
+    !system_desktop_exists && matches!(release_build, Some("1" | "appimage"))
+}
+
+#[cfg(target_os = "linux")]
 fn ensure_linux_desktop_integration() {
     let data_home = std::env::var_os("XDG_DATA_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| user_home_dir().join(".local").join("share"));
+
+    let system_desktop_exists =
+        system_desktop_entry_exists_in(std::env::var_os("XDG_DATA_DIRS").as_deref(), &data_home);
+    if system_desktop_exists {
+        // System package (.deb / .rpm) already provides icons and /usr/share/applications/io.waldo.mcp.desktop.
+        return;
+    }
 
     let svg_path = data_home
         .join("icons/hicolor/scalable/apps")
@@ -2465,17 +2512,6 @@ fn ensure_linux_desktop_integration() {
         .join("icons/hicolor/256x256/apps")
         .join(format!("{APP_ID}.png"));
     let pixmap_path = data_home.join("pixmaps").join(format!("{APP_ID}.png"));
-    let desktop_path = data_home
-        .join("applications")
-        .join(format!("{APP_ID}.desktop"));
-
-    let exe_str = crate::update::executable_path()
-        .ok()
-        .and_then(|p| clean_canonicalize(&p).ok().or(Some(p)))
-        .and_then(|p| p.to_str().map(str::to_owned))
-        .unwrap_or_else(|| "waldo".to_string());
-
-    let desktop_content = crate::desktop_entry::render_desktop_entry(&exe_str);
 
     let write_if_changed = |path: &std::path::Path, bytes: &[u8]| -> bool {
         if std::fs::read(path).ok().as_deref() == Some(bytes) {
@@ -2487,27 +2523,47 @@ fn ensure_linux_desktop_integration() {
         std::fs::write(path, bytes).is_ok()
     };
 
-    let mut changed = false;
-    changed |= write_if_changed(&svg_path, APP_ICON_SVG);
-    changed |= write_if_changed(&png_path, APP_ICON_PNG);
-    changed |= write_if_changed(&pixmap_path, APP_ICON_PNG);
-    changed |= write_if_changed(&desktop_path, desktop_content.as_bytes());
+    let mut icons_changed = false;
+    icons_changed |= write_if_changed(&svg_path, APP_ICON_SVG);
+    icons_changed |= write_if_changed(&png_path, APP_ICON_PNG);
+    icons_changed |= write_if_changed(&pixmap_path, APP_ICON_PNG);
 
-    if changed {
+    let mut desktop_changed = false;
+    if should_auto_write_linux_desktop_entry(
+        option_env!("WALDO_RELEASE_BUILD"),
+        system_desktop_exists,
+    ) {
+        let desktop_path = data_home
+            .join("applications")
+            .join(format!("{APP_ID}.desktop"));
+        let exe_str = crate::update::executable_path()
+            .ok()
+            .and_then(|p| clean_canonicalize(&p).ok().or(Some(p)))
+            .and_then(|p| p.to_str().map(str::to_owned))
+            .unwrap_or_else(|| "waldo".to_string());
+        let desktop_content = crate::desktop_entry::render_desktop_entry(&exe_str);
+        desktop_changed = write_if_changed(&desktop_path, desktop_content.as_bytes());
+    }
+
+    if icons_changed || desktop_changed {
         let hicolor_dir = data_home.join("icons/hicolor");
         let apps_dir = data_home.join("applications");
         std::thread::spawn(move || {
-            let _ = std::process::Command::new("gtk-update-icon-cache")
-                .args(["-f", "-t"])
-                .arg(&hicolor_dir)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-            let _ = std::process::Command::new("update-desktop-database")
-                .arg(&apps_dir)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
+            if icons_changed {
+                let _ = std::process::Command::new("gtk-update-icon-cache")
+                    .args(["-f", "-t"])
+                    .arg(&hicolor_dir)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+            if desktop_changed {
+                let _ = std::process::Command::new("update-desktop-database")
+                    .arg(&apps_dir)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
         });
     }
 }
@@ -3325,5 +3381,60 @@ mod tests {
         assert_eq!(app.settings_update_nav_badge(), Some(1));
         app.ui_state.skipped_update_version = Some("0.2.0".to_string());
         assert_eq!(app.settings_update_nav_badge(), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_desktop_auto_integration_never_hijacks_system_packages_or_source_builds() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data_home = tmp.path().join("local-share");
+        let sys_share = tmp.path().join("usr-share");
+        std::fs::create_dir_all(data_home.join("applications")).unwrap();
+        std::fs::create_dir_all(sys_share.join("applications")).unwrap();
+
+        // User-level entry inside data_home must never be mistaken for a system-wide package entry.
+        std::fs::write(
+            data_home
+                .join("applications")
+                .join(format!("{APP_ID}.desktop")),
+            b"[Desktop Entry]\n",
+        )
+        .unwrap();
+        let dirs_with_home = std::env::join_paths([&data_home, &sys_share]).unwrap();
+        assert!(!system_desktop_entry_exists_in(
+            Some(&dirs_with_home),
+            &data_home
+        ));
+
+        // Once a system package (.deb / .rpm) entry exists, it is detected properly.
+        std::fs::write(
+            sys_share
+                .join("applications")
+                .join(format!("{APP_ID}.desktop")),
+            b"[Desktop Entry]\n",
+        )
+        .unwrap();
+        assert!(system_desktop_entry_exists_in(
+            Some(&dirs_with_home),
+            &data_home
+        ));
+
+        // Dev/source builds (`None`) and system package builds (`deb`/`rpm`) never auto-write user `.desktop`.
+        assert!(!should_auto_write_linux_desktop_entry(None, false));
+        assert!(!should_auto_write_linux_desktop_entry(None, true));
+        assert!(!should_auto_write_linux_desktop_entry(Some("deb"), false));
+        assert!(!should_auto_write_linux_desktop_entry(Some("rpm"), false));
+
+        // Portable tar/AppImage builds auto-write user `.desktop` only when no system package entry exists.
+        assert!(should_auto_write_linux_desktop_entry(Some("1"), false));
+        assert!(should_auto_write_linux_desktop_entry(
+            Some("appimage"),
+            false
+        ));
+        assert!(!should_auto_write_linux_desktop_entry(Some("1"), true));
+        assert!(!should_auto_write_linux_desktop_entry(
+            Some("appimage"),
+            true
+        ));
     }
 }

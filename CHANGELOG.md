@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.5 - 2026-12-11
+
+### Bug Fixes & Platform Integration
+- Fixed a macOS startup panic (`Ivar platform not found on class NSApplication`) by deferring `tray-icon` / `muda` initialization until inside `gpui_app.run(...)` (`applicationDidFinishLaunching:`) and declaring `NSPrincipalClass = GPUIApplication` in `packaging/macos/Info.plist`, preventing AppKit from instantiating a plain `NSApplication` singleton ahead of GPUI.
+- Hardened Linux desktop integration (`ensure_linux_desktop_integration()`) so local Cargo development/debug builds and systems with an existing package-managed `.desktop` entry (`/usr/share/applications/io.waldo.mcp.desktop`) never overwrite `~/.local/share/applications/io.waldo.mcp.desktop`, reserving automatic user-level `.desktop` creation strictly for portable `tar.gz` and `AppImage` release builds when no system package is installed.
+
 ## 0.1.4 - 2026-12-11
 
 ### Desktop UI & Visual Polish
