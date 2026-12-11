@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.4 - 2026-12-11
+
+### Desktop UI & Visual Polish
+- Replaced the thick concentric rings on the Overview hero card (Wide, Compact, and OAuth setup surfaces) with a soft top-right corner halo and delicate `1.25px` fading pulse arcs (`render_hero_surface_with_glow`).
+- Added exact rounded-rectangle path clipping (`point_in_rounded_rect`) for hero pulse arcs so zero stroke pixels bleed past `16px` / `18px` / `22px` card corners, while preserving zero-idle-wakeup behavior when paused, unfocused, or under reduced motion.
+
 ## 0.1.3 - 2026-12-11
 
 ### GPUI Desktop Console & Motion System

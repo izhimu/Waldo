@@ -10,10 +10,10 @@ use crate::motion::{
 use gpui::{
     AnyElement, AnyView, App, BoxShadow, ClickEvent, Context, Corners, CursorStyle, Decorations,
     Div, ElementId, FontWeight, ImageSource, MouseButton, PathBuilder, Pixels, ResizeEdge,
-    Resource, SharedString, Stateful, Window, WindowControlArea, canvas, div, img, point,
-    prelude::*, px, size,
+    Resource, SharedString, Stateful, Window, WindowControlArea, canvas, div, img,
+    linear_color_stop, linear_gradient, point, prelude::*, px, size,
 };
-use std::f32::consts::TAU;
+use std::f32::consts::{PI, TAU};
 use std::rc::Rc;
 
 struct TooltipView {
@@ -103,67 +103,166 @@ fn surface_card_inner(
         .child(content)
 }
 
-/// Hero surface card with subtle concentric circular radar rings clipped to the top-right quadrant.
-pub fn render_hero_surface_with_rings(
+/// Returns `true` if local card coordinate `(lx, ly)` lies strictly inside a rounded rectangle
+/// `[0..w] x [0..h]` with corner radius `rad`, preventing `canvas` strokes from bleeding past rounded corners.
+#[inline]
+fn point_in_rounded_rect(lx: f32, ly: f32, w: f32, h: f32, rad: f32) -> bool {
+    if lx < 0.0 || lx > w || ly < 0.0 || ly > h {
+        return false;
+    }
+    let r = rad.min(w * 0.5).min(h * 0.5).max(0.0);
+    if r <= 0.0 {
+        return true;
+    }
+    let dx = if lx < r {
+        r - lx
+    } else if lx > w - r {
+        lx - (w - r)
+    } else {
+        0.0
+    };
+    let dy = if ly < r {
+        r - ly
+    } else if ly > h - r {
+        ly - (h - r)
+    } else {
+        0.0
+    };
+    dx * dx + dy * dy <= r * r
+}
+
+/// Hero surface card with a soft top-right corner halo and delicate 1.25px fading pulse arcs (Scheme C).
+///
+/// - `glow_time_secs`: `Some(elapsed_secs)` when the gateway is running and the window is focused
+///   with motion enabled; `None` renders calm static resting arcs (0% idle wakeups when paused/unfocused).
+/// - `active`: reflects whether the gateway is live, subtly softening luminosity when paused.
+pub fn render_hero_surface_with_glow(
     t: &Theme,
-    radar_breath: f32,
+    glow_time_secs: Option<f32>,
+    active: bool,
     radius: f32,
     content: impl IntoElement,
 ) -> Div {
     let hero_bg = theme_color(t, Color::hex(0xe3ede1), Color::hex(0x1a2626));
     let hero_border = theme_color(t, Color::hex(0xd0dfcd), Color::hex(0x293c3c));
-    let ring_outer = theme_color(
-        t,
-        Color::hex(0x2f5b3d).alpha(0.042),
-        Color::hex(0x57d6a6).alpha(0.036),
-    );
-    let ring_inner = theme_color(
-        t,
-        Color::hex(0x2f5b3d).alpha(0.056),
-        Color::hex(0x57d6a6).alpha(0.048),
-    );
     let shadow_c = theme_color(
         t,
         Color::hex(0x1c2b1f).alpha(0.05),
         Color::hex(0x000000).alpha(0.24),
     );
 
-    let radar_canvas = canvas(
+    let elapsed = glow_time_secs.unwrap_or(0.0);
+    let state_mul = if active { 1.0 } else { 0.45 };
+    let breath = 0.5 + 0.5 * (elapsed * 1.1).sin();
+
+    // Layer 1: Soft top-right corner halo composed of two concentric diagonal washes
+    // (exact rounded-corner clipping via GPUI PaintQuad, matching a smooth radial falloff).
+    let halo_outer = theme_color(
+        t,
+        Color::hex(0x3a8652).alpha((0.060 + 0.022 * breath) * state_mul),
+        Color::hex(0x57d6a6).alpha((0.072 + 0.024 * breath) * state_mul),
+    );
+    let halo_inner = theme_color(
+        t,
+        Color::hex(0x3a8652).alpha((0.055 + 0.020 * breath) * state_mul),
+        Color::hex(0x57d6a6).alpha((0.068 + 0.022 * breath) * state_mul),
+    );
+
+    let halo_outer_layer = div()
+        .absolute()
+        .inset_0()
+        .rounded(px(radius))
+        .bg(linear_gradient(
+            224.0,
+            linear_color_stop(halo_outer.to_hsla(), 0.0),
+            linear_color_stop(Color::TRANSPARENT.to_hsla(), 0.58),
+        ));
+    let halo_inner_layer = div()
+        .absolute()
+        .inset_0()
+        .rounded(px(radius))
+        .bg(linear_gradient(
+            224.0,
+            linear_color_stop(halo_inner.to_hsla(), 0.0),
+            linear_color_stop(Color::TRANSPARENT.to_hsla(), 0.30),
+        ));
+
+    // Layer 2: Two delicate 1.25px pulse arcs expanding from top-right with smooth fade-in/fade-out,
+    // clipped strictly to the card's rounded interior so zero stroke pixels bleed past corner arcs.
+    let arc_base_color = theme_color(t, Color::hex(0x3a8652), Color::hex(0x57d6a6));
+    let arc_peak_alpha = lerp(0.20, 0.24, theme_dark_t(t));
+    let is_animating = glow_time_secs.is_some();
+
+    let pulse_arcs_canvas = canvas(
         move |bounds, _window, _cx| bounds,
         move |bounds, _, window, _cx| {
-            // Center positioned so top-right exterior corner [W-16..W, 0..16] sits cleanly
-            // inside the empty annulus [84.7..90.2px] between inner and outer rings (zero corner bleed).
-            let cx_pt = f32::from(bounds.origin.x) + f32::from(bounds.size.width) - 88.0;
-            let cy_pt = f32::from(bounds.origin.y) + 20.0;
-            let r_in = 70.0 + radar_breath * 2.4;
-            let r_out = 132.0 + radar_breath * 4.2;
-            let segments = 64usize;
-            for (r, color) in [(r_in, ring_inner), (r_out, ring_outer)] {
-                let mut pb = PathBuilder::stroke(px(20.0));
+            let bx = f32::from(bounds.origin.x);
+            let by = f32::from(bounds.origin.y);
+            let bw = f32::from(bounds.size.width);
+            let bh = f32::from(bounds.size.height);
+            if bw <= 1.0 || bh <= 1.0 {
+                return;
+            }
+
+            let cx_local = bw - 68.0;
+            let cy_local = 26.0;
+            let period = 4.6_f32;
+            let segments = 96usize;
+            let clip_r = (radius - 1.0).max(0.0);
+
+            for i in 0..2usize {
+                let p = if is_animating {
+                    ((elapsed / period) + (i as f32) * 0.5).rem_euclid(1.0)
+                } else {
+                    0.28 + (i as f32) * 0.36
+                };
+                let eased_r = 1.0 - (1.0 - p).powf(2.2);
+                let arc_r = 34.0 + eased_r * 155.0;
+                let env = (p * PI).sin();
+                let alpha = arc_peak_alpha * env * env * state_mul;
+                if alpha < 0.004 {
+                    continue;
+                }
+
+                let mut pb = PathBuilder::stroke(px(1.25));
+                let mut pen_down = false;
+                let mut has_segments = false;
+
                 for step in 0..=segments {
                     let angle = (step as f32 / segments as f32) * TAU;
-                    let pt = point(
-                        px(cx_pt + r * angle.cos()),
-                        px(cy_pt + r * angle.sin()),
-                    );
-                    if step == 0 {
-                        pb.move_to(pt);
+                    let lx = cx_local + arc_r * angle.cos();
+                    let ly = cy_local + arc_r * angle.sin();
+                    if point_in_rounded_rect(lx, ly, bw, bh, clip_r) {
+                        let pt = point(px(bx + lx), px(by + ly));
+                        if !pen_down {
+                            pb.move_to(pt);
+                            pen_down = true;
+                        } else {
+                            pb.line_to(pt);
+                            has_segments = true;
+                        }
                     } else {
-                        pb.line_to(pt);
+                        pen_down = false;
                     }
                 }
-                pb.close();
-                if let Ok(path) = pb.build() {
-                    window.paint_path(path, color.to_hsla());
+
+                if has_segments {
+                    if let Ok(path) = pb.build() {
+                        window.paint_path(path, arc_base_color.alpha(alpha).to_hsla());
+                    }
                 }
             }
         },
     )
-    .w(px(380.0))
-    .h(px(205.0))
     .absolute()
-    .top_0()
-    .right_0();
+    .inset_0();
+
+    let ambient_glow_layer = div()
+        .absolute()
+        .inset_0()
+        .child(halo_outer_layer)
+        .child(halo_inner_layer)
+        .child(pulse_arcs_canvas);
 
     div()
         .relative()
@@ -179,7 +278,7 @@ pub fn render_hero_surface_with_rings(
             spread_radius: px(0.0),
         }])
         .overflow_hidden()
-        .child(radar_canvas)
+        .child(ambient_glow_layer)
         .child(div().relative().w_full().child(content))
 }
 

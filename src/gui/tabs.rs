@@ -4,7 +4,7 @@
 use crate::config::{SecurityMode, generate_random_secret};
 use crate::gui::components::{
     ButtonSize, ButtonVariant, ToggleBadgeTone, render_access_toggle_chip,
-    render_alert_dialog_overlay, render_animated_progress_bar, render_hero_surface_with_rings,
+    render_alert_dialog_overlay, render_animated_progress_bar, render_hero_surface_with_glow,
     render_modal_overlay, render_pill_item, render_sliding_pill_group, render_toggle_option_card,
     render_waldo_logo, surface_card, waldo_button, waldo_button_with_spinner,
 };
@@ -1782,7 +1782,7 @@ impl WaldoGuiView {
                         .child(w),
                 )
             })
-            .child(render_hero_surface_with_rings(t, 0.0, 18.0, hero_body))
+            .child(render_hero_surface_with_glow(t, None, true, 18.0, hero_body))
     }
 
     // =========================================================================

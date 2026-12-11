@@ -7,7 +7,7 @@ use crate::config::{
 };
 use crate::gui::components::{
     ButtonSize, ButtonVariant, WindowChromeTone, apply_corners, inner_window_corner_radii,
-    render_custom_button, render_hero_surface_with_rings, render_inline_link,
+    render_custom_button, render_hero_surface_with_glow, render_inline_link,
     render_permission_radio_card, render_pill_item, render_sidebar_nav_item,
     render_sidebar_nav_track, render_sliding_pill_group, render_status_dot, render_toast_overlay,
     render_waldo_logo, render_window_controls, render_window_resize_handles, surface_card,
@@ -2913,7 +2913,7 @@ impl WaldoGuiView {
         let tr = lang.tr();
         let is_running = matches!(server_status, ServerStatus::Running { .. });
         let is_dark = t.is_dark();
-        let radar_breath = pulse.unwrap_or(0.0);
+        let glow_time = pulse.map(|_| self.pulse_origin.elapsed().as_secs_f32());
 
         let url_well_bg = theme_color(t, Color::hex(0xf5f9f3), Color::hex(0x111a1b));
         let url_well_border = theme_color(t, Color::hex(0xc7d7c4), Color::hex(0x243536));
@@ -3242,7 +3242,7 @@ impl WaldoGuiView {
             .flex()
             .flex_col()
             .gap(px(16.0))
-            .child(render_hero_surface_with_rings(t, radar_breath, 16.0, hero_body))
+            .child(render_hero_surface_with_glow(t, glow_time, is_running, 16.0, hero_body))
             .child(
                 div()
                     .w_full()
@@ -3839,7 +3839,7 @@ impl WaldoGuiView {
         let is_running = matches!(server_status, ServerStatus::Running { .. });
         let is_dark = t.is_dark();
         let now_utc = Utc::now();
-        let radar_breath = pulse.unwrap_or(0.0);
+        let glow_time = pulse.map(|_| self.pulse_origin.elapsed().as_secs_f32());
 
         let link_color = if is_dark {
             Color::hex(0x6ed7b0)
@@ -4154,7 +4154,7 @@ impl WaldoGuiView {
                     ),
             )
             // Hero Card
-            .child(render_hero_surface_with_rings(t, radar_breath, 22.0, hero_body))
+            .child(render_hero_surface_with_glow(t, glow_time, is_running, 22.0, hero_body))
             // Security Permissions Card
             .child(surface_card(
                 t,
