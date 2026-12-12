@@ -4,28 +4,44 @@
 
 pub mod components;
 pub mod icons;
-pub mod input;
+pub mod nodes;
 pub mod tabs;
 pub mod views;
 
 use crate::audit::{AuditEntry, AuditLogger, load_recent_audit_entries};
+use crate::cluster::{
+    ClusterManager, ClusterSnapshot, crypto::NodeIdentity, protocol::RemoteAdminAction,
+};
 use crate::config::{
-    Config, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, PersistedSecrets, PersistedUiState,
+    Config, InstanceLock, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, PersistedSecrets, PersistedUiState,
     SecurityConfig, SecurityMode, WorkspaceProfile, clean_canonicalize, default_workspace_alias,
     make_unique_workspace_id, secrets_path_for_config, ui_state_path_for_config, user_home_dir,
 };
 use crate::file_queue::FileMutationQueue;
-use crate::gui::icons::{APP_ICON_PNG, WaldoAssets};
-use crate::gui::input::bind_text_input_keys;
+use crate::gui::icons::{APP_ICON_PNG, waldo_assets};
 use crate::gui::views::WaldoGuiView;
 use crate::i18n::Language;
 use crate::mcp::McpDispatcher;
-use crate::mcp::http::{HttpState, SessionStore, serve_http_with_shutdown};
-pub(crate) use crate::motion::COPY_FEEDBACK_HOLD;
-use crate::motion::{
-    DURATION_FAST, DURATION_STANDARD, KeyedEntrance, PageTransition, Theme, ease_out_cubic,
+use crate::mcp::http::{
+    HttpState, SessionStore, serve_cluster_http_with_shutdown, serve_http_with_shutdown,
+    serve_mcp_only_http_with_shutdown,
 };
 use crate::oauth::{OAuthPendingInfo, OAuthService, OAuthSnapshot};
+pub type Theme = perch_ui::ThemePalette;
+use perch_ui::ThemeId;
+pub(crate) use perch_ui::motion::COPY_FEEDBACK_HOLD;
+use perch_ui::motion::{
+    DURATION_FAST, DURATION_STANDARD, KeyedEntrance, PageTransition, ease_out_cubic,
+};
+
+#[inline]
+pub(crate) fn theme_color(
+    t: &Theme,
+    light: perch_ui::Color,
+    dark: perch_ui::Color,
+) -> perch_ui::Color {
+    t.theme_color(light, dark)
+}
 use crate::security::SecurityGuard;
 use crate::tools::ToolRegistry;
 use crate::update::{
@@ -66,6 +82,7 @@ actions!(
     [
         TabStatus,
         TabWorkspaces,
+        TabNodes,
         TabLogs,
         TabOAuth,
         TabSettings,
@@ -81,6 +98,7 @@ actions!(
 pub(crate) enum NavTab {
     Status,
     Workspaces,
+    Nodes,
     Logs,
     OAuth,
     Settings,
@@ -96,6 +114,10 @@ pub(crate) enum ActiveDialog {
     WorkspaceEditor,
     WorkspaceRemoveConfirm,
     ConfirmFullControl,
+    NodeInvite,
+    NodeJoinUpstream,
+    NodeAirlock,
+    NodeRevokeConfirm,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,37 +168,39 @@ impl WakeSignal {
     }
 }
 
-/// Pre-computed UI row metadata for an `AuditEntry`.
+/// Pre-computed UI row metadata for an `AuditEntry`, wrapped in `Arc` inside `logs`
+/// and using `SharedString` display fields for zero-heap-allocation row rendering.
 #[derive(Clone)]
 pub(crate) struct CachedLogItem {
     pub entry: AuditEntry,
-    pub target: String,
-    pub table_target: String,
+    pub tool_label: gpui::SharedString,
+    pub target: gpui::SharedString,
+    pub table_target: gpui::SharedString,
     pub search_haystack: String,
     pub parsed_utc: Option<DateTime<Utc>>,
-    pub clock_time: String,
+    pub clock_time: gpui::SharedString,
     pub is_blocked: bool,
     pub is_mutation: bool,
 }
 
 impl CachedLogItem {
     fn from_entry(entry: AuditEntry) -> Self {
-        let target = extract_log_target(&entry);
-        let table_target = extract_table_log_target(&entry);
+        let target_raw = extract_log_target(&entry);
+        let table_target_raw = extract_table_log_target(&entry);
         let parsed_utc = DateTime::parse_from_rfc3339(&entry.timestamp)
             .ok()
             .map(|dt| dt.with_timezone(&Utc));
-        let clock_time = format_clock_time(&entry.timestamp);
+        let clock_time: gpui::SharedString = format_clock_time(&entry.timestamp).into();
         let is_blocked = entry.status != "ok";
         let is_mutation = entry.tool == "edit" || entry.tool == "write";
         let err_str = entry.error.as_deref().unwrap_or("");
         let client_str = entry.client_id.as_deref().unwrap_or("");
         let mut search_haystack = String::with_capacity(
-            entry.tool.len() + target.len() + err_str.len() + client_str.len() + 4,
+            entry.tool.len() + target_raw.len() + err_str.len() + client_str.len() + 4,
         );
         search_haystack.push_str(&entry.tool.to_lowercase());
         search_haystack.push('\n');
-        search_haystack.push_str(&target.to_lowercase());
+        search_haystack.push_str(&target_raw.to_lowercase());
         if !client_str.is_empty() {
             search_haystack.push('\n');
             search_haystack.push_str(&client_str.to_lowercase());
@@ -185,11 +209,13 @@ impl CachedLogItem {
             search_haystack.push('\n');
             search_haystack.push_str(&err_str.to_lowercase());
         }
+        let tool_label: gpui::SharedString = entry.tool.clone().into();
 
         Self {
             entry,
-            target,
-            table_target,
+            tool_label,
+            target: target_raw.into(),
+            table_target: table_target_raw.into(),
             search_haystack,
             parsed_utc,
             clock_time,
@@ -269,6 +295,9 @@ enum RuntimeEvent {
     AuditEntry(Box<AuditEntry>),
     LogsReloaded(Vec<AuditEntry>),
     OAuthChanged,
+    ClusterChanged,
+    LanKnockFinished(Result<(), String>),
+    RemoteAdminFinished(Result<(String, Option<String>), String>),
     ServerStatusChanged {
         generation: u64,
         status: ServerStatus,
@@ -402,6 +431,25 @@ impl SettingsDraft {
     }
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct JoinUpstreamForm {
+    pub uri_input: String,
+    pub alias_input: String,
+    pub expose_workspaces: Vec<String>,
+    pub error: Option<String>,
+}
+
+impl JoinUpstreamForm {
+    pub fn with_all_local_workspaces(cfg: &Config) -> Self {
+        Self {
+            uri_input: String::new(),
+            alias_input: String::new(),
+            expose_workspaces: cfg.effective_workspaces().into_iter().map(|w| w.id).collect(),
+            error: None,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct ActiveToast {
     message: String,
@@ -420,6 +468,15 @@ pub struct WaldoGuiApp {
     pub(crate) oauth: Option<OAuthService>,
     pub(crate) oauth_init_warning: Option<String>,
     pub(crate) audit: Arc<AuditLogger>,
+    pub(crate) cluster: Arc<ClusterManager>,
+    pub(crate) cluster_snapshot: Arc<ClusterSnapshot>,
+    pub(crate) last_cluster_snap_at: Instant,
+    pub(crate) last_alerted_airlock_id: Option<String>,
+    pub(crate) inspecting_airlock_id: Option<String>,
+    pub(crate) airlock_ceiling: SecurityMode,
+    pub(crate) pending_revoke_node_id: Option<String>,
+    pub(crate) join_upstream_form: JoinUpstreamForm,
+    pub(crate) expanded_worker_nodes: HashSet<String>,
     pub(crate) dispatcher: Arc<McpDispatcher>,
     pub(crate) sessions: SessionStore,
 
@@ -454,7 +511,9 @@ pub struct WaldoGuiApp {
     pub(crate) dismissed_consent_nonce: Option<String>,
     pub(crate) inspecting_consent_nonce: Option<String>,
     pub(crate) pending_window_wakeup: bool,
-    pub(crate) logs: VecDeque<CachedLogItem>,
+    pub(crate) pending_clipboard_text: Option<String>,
+    pub(crate) last_alerted_remote_pending_key: Option<String>,
+    pub(crate) logs: VecDeque<Arc<CachedLogItem>>,
     pub(crate) logs_revision: u64,
     cached_filtered_logs: Option<(u64, LogFilter, String, Arc<[usize]>)>,
     pub(crate) blocked_log_count: usize,
@@ -485,7 +544,7 @@ pub struct WaldoGuiApp {
 impl WaldoGuiApp {
     pub fn new(mut config: Config, config_path: Option<PathBuf>, auto_start: bool) -> Result<Self> {
         config.ensure_workspaces_populated();
-        let secrets = match &config_path {
+        let mut secrets = match &config_path {
             Some(path) => PersistedSecrets::load_or_init_for_config(&config, path)?,
             None => PersistedSecrets::default(),
         };
@@ -515,7 +574,33 @@ impl WaldoGuiApp {
         }
         config.sync_legacy_security_from_workspaces();
         let audit = Arc::new(AuditLogger::from_config(&config.audit));
+        let (node_identity, canonical_pkcs8) = NodeIdentity::from_pkcs8_b64_or_generate(
+            secrets.node_identity_pkcs8_b64.as_deref(),
+        )?;
+        if secrets.node_identity_pkcs8_b64.as_deref() != Some(canonical_pkcs8.as_str()) {
+            secrets.node_identity_pkcs8_b64 = Some(canonical_pkcs8);
+            if let Some(ref p) = config_path {
+                let _ = secrets.save_to_file(&secrets_path_for_config(p));
+            }
+        }
+        let cluster = ClusterManager::new(
+            &config,
+            Arc::new(node_identity),
+            &secrets.trusted_workers,
+            registry.clone(),
+            audit.clone(),
+        );
+        registry.attach_cluster(Arc::downgrade(&cluster));
+        let cluster_snapshot = Arc::new(cluster.snapshot());
+        let mut expanded_worker_nodes: HashSet<String> = cluster_snapshot
+            .workers
+            .iter()
+            .map(|w| w.node_id.clone())
+            .collect();
+        expanded_worker_nodes.insert("local".to_string());
+        let join_upstream_form = JoinUpstreamForm::with_all_local_workspaces(&config);
         let dispatcher = Arc::new(McpDispatcher::new(registry.clone(), audit.clone()));
+        dispatcher.set_mcp_enabled(config.server.mcp_enabled);
         let sessions = SessionStore::new();
 
         let mut oauth_init_warning = None;
@@ -540,6 +625,7 @@ impl WaldoGuiApp {
             }
         };
 
+        cluster.attach_oauth(oauth.clone());
         let auth_token = config
             .resolve_auth_token_with_store(Some(&secrets))
             .ok()
@@ -556,7 +642,7 @@ impl WaldoGuiApp {
         let mut initial_logs = VecDeque::with_capacity(initial_entries.len().max(64));
         let mut blocked_log_count = 0usize;
         for entry in initial_entries {
-            let item = CachedLogItem::from_entry(entry);
+            let item = Arc::new(CachedLogItem::from_entry(entry));
             if item.is_blocked {
                 blocked_log_count += 1;
             }
@@ -565,13 +651,7 @@ impl WaldoGuiApp {
 
         let (event_tx, event_rx) = std::sync::mpsc::channel();
         let runtime = if auto_start {
-            Some(
-                tokio::runtime::Builder::new_multi_thread()
-                    .enable_all()
-                    .thread_name("waldo-gui-rt")
-                    .build()
-                    .context("Failed to create background Tokio runtime")?,
-            )
+            Some(build_gui_tokio_runtime()?)
         } else {
             None
         };
@@ -599,6 +679,15 @@ impl WaldoGuiApp {
             oauth,
             oauth_init_warning,
             audit,
+            cluster,
+            cluster_snapshot,
+            last_cluster_snap_at: Instant::now(),
+            last_alerted_airlock_id: None,
+            inspecting_airlock_id: None,
+            airlock_ceiling: SecurityMode::WorkspaceWrite,
+            pending_revoke_node_id: None,
+            join_upstream_form,
+            expanded_worker_nodes,
             dispatcher,
             sessions,
             runtime,
@@ -629,6 +718,8 @@ impl WaldoGuiApp {
             dismissed_consent_nonce: None,
             inspecting_consent_nonce: None,
             pending_window_wakeup: false,
+            pending_clipboard_text: None,
+            last_alerted_remote_pending_key: None,
             logs: initial_logs,
             logs_revision: 1,
             cached_filtered_logs: None,
@@ -711,6 +802,48 @@ impl WaldoGuiApp {
         }
     }
 
+    /// Computes the next required wakeup interval when no external `WakeSignal` fires,
+    /// avoiding continuous `45ms` foreground polling when no toast/debounce/OAuth timer is active.
+    pub(crate) fn next_housekeeping_delay(&self) -> Duration {
+        let mut delay = Duration::from_secs(2);
+        if let Some(since) = self.secrets_dirty_at {
+            delay = delay.min(Duration::from_millis(250).saturating_sub(since.elapsed()));
+        }
+        if let Some(since) = self.ui_state_dirty_at {
+            delay = delay.min(Duration::from_millis(400).saturating_sub(since.elapsed()));
+        }
+        if self.active_toast.is_some() {
+            delay = delay.min(Duration::from_millis(45));
+        }
+        if let Some(since) = self.endpoint_copied_at {
+            delay = delay.min(COPY_FEEDBACK_HOLD.saturating_sub(since.elapsed()));
+        }
+        if self
+            .oauth_snapshot
+            .as_ref()
+            .is_some_and(|s| !s.pending_consents.is_empty())
+        {
+            let rem = self
+                .last_oauth_snap_at
+                .map(|at| Duration::from_secs(1).saturating_sub(at.elapsed()))
+                .unwrap_or(Duration::from_millis(250));
+            delay = delay.min(rem);
+        }
+        if self.cluster_snapshot.active_invite.is_some()
+            || !self.cluster_snapshot.pending_airlocks.is_empty()
+            || !self.cluster_snapshot.pending_lan_knocks.is_empty()
+            || self.cluster_snapshot.managed_hubs.iter().any(|h| {
+                !h.pending_airlocks.is_empty()
+                    || !h.pending_oauth_consents.is_empty()
+                    || h.active_invite_uri.is_some()
+            })
+        {
+            let rem = Duration::from_secs(1).saturating_sub(self.last_cluster_snap_at.elapsed());
+            delay = delay.min(rem);
+        }
+        delay.max(Duration::from_millis(16))
+    }
+
     pub(crate) fn tick_housekeeping(&mut self) -> bool {
         let mut changed = false;
         if let Some(since) = self.secrets_dirty_at
@@ -747,6 +880,19 @@ impl WaldoGuiApp {
                 .is_some_and(|at| at.elapsed() >= Duration::from_secs(1))
         {
             self.refresh_oauth_snapshot();
+            changed = true;
+        }
+        if (self.cluster_snapshot.active_invite.is_some()
+            || !self.cluster_snapshot.pending_airlocks.is_empty()
+            || !self.cluster_snapshot.pending_lan_knocks.is_empty()
+            || self.cluster_snapshot.managed_hubs.iter().any(|h| {
+                !h.pending_airlocks.is_empty()
+                    || !h.pending_oauth_consents.is_empty()
+                    || h.active_invite_uri.is_some()
+            }))
+            && self.last_cluster_snap_at.elapsed() >= Duration::from_secs(1)
+        {
+            self.refresh_cluster_snapshot();
             changed = true;
         }
         changed
@@ -842,6 +988,10 @@ impl WaldoGuiApp {
         svc.restore_persisted_access_tokens(&self.secrets.oauth_access_tokens);
         svc.restore_persisted_refresh_tokens(&self.secrets.oauth_refresh_tokens);
         self.oauth = Some(svc);
+        {
+            let _enter = self.runtime.as_ref().map(|rt| rt.enter());
+            self.cluster.attach_oauth(self.oauth.clone());
+        }
         self.oauth_init_warning = None;
         self.refresh_oauth_snapshot();
         let _ = self.persist_config();
@@ -910,6 +1060,7 @@ impl WaldoGuiApp {
     }
 
     fn sync_secrets_from_oauth(&mut self) {
+        self.secrets.trusted_workers = self.cluster.export_trusted_workers();
         if let Some(ref svc) = self.oauth {
             self.secrets.oauth_approve_password = svc.approve_password();
             self.secrets.oauth_clients = svc.export_persisted_clients();
@@ -983,12 +1134,7 @@ impl WaldoGuiApp {
 
     fn ensure_runtime(&mut self) -> Result<&tokio::runtime::Runtime> {
         if self.runtime.is_none() {
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .thread_name("waldo-gui-rt")
-                .build()
-                .context("Failed to create background Tokio runtime")?;
-            self.runtime = Some(rt);
+            self.runtime = Some(build_gui_tokio_runtime()?);
         }
         Ok(self.runtime.as_ref().expect("runtime initialized"))
     }
@@ -1003,6 +1149,13 @@ impl WaldoGuiApp {
         }
         self.spawn_audit_listener();
         self.spawn_oauth_listener();
+        self.spawn_cluster_listener();
+        if let Some(ref rt) = self.runtime {
+            let cluster_bg = self.cluster.clone();
+            rt.spawn(async move {
+                cluster_bg.sync_background_runtime();
+            });
+        }
         self.spawn_updater_init();
         if self.auto_start_server && matches!(self.server_status, ServerStatus::Stopped) {
             self.start_server();
@@ -1042,6 +1195,7 @@ impl WaldoGuiApp {
             self.flush_ui_state();
         }
         self.stop_auto_update_loop();
+        self.cluster.stop_background_tasks();
         self.stop_server();
         self.tray = None;
         self.tray_rx = None;
@@ -1359,11 +1513,52 @@ impl WaldoGuiApp {
         });
     }
 
+    pub(crate) fn spawn_cluster_listener(&self) {
+        let Some(rt) = &self.runtime else {
+            return;
+        };
+        let mut rx = self.cluster.subscribe();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_signal.clone();
+        rt.spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(()) => {
+                        let _ = tx.send(RuntimeEvent::ClusterChanged);
+                        wake.wake();
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+    }
+
     pub(crate) fn start_server(&mut self) {
         if matches!(self.server_status, ServerStatus::Running { .. }) {
             return;
         }
-        if self.oauth.is_none()
+        let mcp_enabled = self.config.server.mcp_enabled;
+        self.dispatcher.set_mcp_enabled(mcp_enabled);
+
+        let need_inbound_cluster = self.config.cluster.enabled
+            && (self.config.cluster.accept_workers
+                || self.config.cluster.management_enabled
+                || self
+                    .config
+                    .cluster
+                    .cluster_bind
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty()));
+
+        if !mcp_enabled && !need_inbound_cluster {
+            self.server_error_is_auth_unready = false;
+            self.server_status = ServerStatus::Stopped;
+            return;
+        }
+
+        if mcp_enabled
+            && self.oauth.is_none()
             && self.auth_token.is_none()
             && !self.config.server.allow_unauthenticated
         {
@@ -1392,6 +1587,16 @@ impl WaldoGuiApp {
             sessions: self.sessions.clone(),
         };
         let bind = self.config.server.bind.clone();
+        let split_cluster_bind = self
+            .config
+            .cluster
+            .cluster_bind
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty() && (!mcp_enabled || *b != bind.trim()))
+            .map(String::from);
+        let cluster = self.cluster.clone();
+        let cluster_enabled = self.config.cluster.enabled;
         let tx = self.event_tx.clone();
         let wake = self.wake_signal.clone();
 
@@ -1403,10 +1608,33 @@ impl WaldoGuiApp {
 
         if let Some(rt) = &self.runtime {
             rt.spawn(async move {
-                let res = serve_http_with_shutdown(&bind, state, async move {
-                    let _ = shutdown_rx.await;
-                })
-                .await;
+                let res = if !mcp_enabled {
+                    let c_bind = split_cluster_bind.unwrap_or(bind);
+                    serve_cluster_http_with_shutdown(&c_bind, cluster, async move {
+                        let _ = shutdown_rx.await;
+                    })
+                    .await
+                } else if let Some(c_bind) = split_cluster_bind.filter(|_| cluster_enabled) {
+                    let (stop_tx, mut stop_rx1) = tokio::sync::watch::channel(false);
+                    let mut stop_rx2 = stop_rx1.clone();
+                    tokio::spawn(async move {
+                        let _ = shutdown_rx.await;
+                        let _ = stop_tx.send(true);
+                    });
+                    let mcp_fut = serve_mcp_only_http_with_shutdown(&bind, state, async move {
+                        let _ = stop_rx1.changed().await;
+                    });
+                    let cluster_fut =
+                        serve_cluster_http_with_shutdown(&c_bind, cluster, async move {
+                            let _ = stop_rx2.changed().await;
+                        });
+                    tokio::try_join!(mcp_fut, cluster_fut).map(|_| ())
+                } else {
+                    serve_http_with_shutdown(&bind, state, async move {
+                        let _ = shutdown_rx.await;
+                    })
+                    .await
+                };
                 let next_status = match res {
                     Ok(()) => ServerStatus::Stopped,
                     Err(err) => ServerStatus::Error(err.to_string()),
@@ -1451,6 +1679,11 @@ impl WaldoGuiApp {
             svc.set_security_posture(self.config.security.mode, tools.clone());
         }
         self.enabled_tools = tools;
+        {
+            let _enter = self.runtime.as_ref().map(|rt| rt.enter());
+            self.cluster.reload_config(&self.config);
+        }
+        self.refresh_cluster_snapshot();
         self.sync_settings_draft();
         self.persist_config().map_err(|e| e.to_string())?;
         Ok(())
@@ -1654,7 +1887,7 @@ impl WaldoGuiApp {
     }
 
     pub(crate) fn push_log_entry(&mut self, entry: AuditEntry) {
-        let item = CachedLogItem::from_entry(entry);
+        let item = Arc::new(CachedLogItem::from_entry(entry));
         if item.is_blocked {
             self.blocked_log_count += 1;
         }
@@ -1673,7 +1906,7 @@ impl WaldoGuiApp {
         self.logs.clear();
         self.blocked_log_count = 0;
         for entry in entries.into_iter().take(MAX_IN_MEMORY_LOGS) {
-            let item = CachedLogItem::from_entry(entry);
+            let item = Arc::new(CachedLogItem::from_entry(entry));
             if item.is_blocked {
                 self.blocked_log_count += 1;
             }
@@ -1682,8 +1915,8 @@ impl WaldoGuiApp {
         self.logs_revision = self.logs_revision.wrapping_add(1);
     }
 
-    pub(crate) fn inspect_log_entry(&mut self, entry: AuditEntry) {
-        self.inspected_log = Some(InspectedLogCache::from_entry(entry, self.language));
+    pub(crate) fn inspect_log_entry(&mut self, entry: &AuditEntry) {
+        self.inspected_log = Some(InspectedLogCache::from_entry(entry.clone(), self.language));
     }
 
     pub(crate) fn drain_events(&mut self) -> bool {
@@ -1701,6 +1934,29 @@ impl WaldoGuiApp {
                     self.refresh_oauth_snapshot();
                     self.schedule_secrets_persist();
                 }
+                RuntimeEvent::ClusterChanged => {
+                    self.refresh_cluster_snapshot();
+                }
+                RuntimeEvent::LanKnockFinished(res) => match res {
+                    Ok(()) => {
+                        self.show_toast(self.language.tr().nodes_lan_toast_knocked);
+                    }
+                    Err(err) => {
+                        self.show_toast(err);
+                    }
+                },
+                RuntimeEvent::RemoteAdminFinished(res) => match res {
+                    Ok((_, Some(invite_uri))) => {
+                        self.pending_clipboard_text = Some(invite_uri);
+                        self.show_toast(self.language.tr().nodes_toast_remote_invite_copied);
+                    }
+                    Ok((_msg, None)) => {
+                        self.show_toast(self.language.tr().nodes_toast_remote_action_sent);
+                    }
+                    Err(err) => {
+                        self.show_toast(err);
+                    }
+                },
                 RuntimeEvent::ServerStatusChanged { generation, status } => {
                     if generation == self.server_generation {
                         self.server_error_is_auth_unready = false;
@@ -1792,6 +2048,460 @@ impl WaldoGuiApp {
                 self.inspecting_consent_nonce = None;
             }
         }
+    }
+
+    pub(crate) fn refresh_cluster_snapshot(&mut self) {
+        let snap = Arc::new(self.cluster.snapshot());
+        self.last_cluster_snap_at = Instant::now();
+
+        if let Some(first) = snap.pending_airlocks.first() {
+            if self.last_alerted_airlock_id.as_deref() != Some(first.pairing_id.as_str()) {
+                self.last_alerted_airlock_id = Some(first.pairing_id.clone());
+                self.inspecting_airlock_id = Some(first.pairing_id.clone());
+                self.airlock_ceiling = SecurityMode::WorkspaceWrite;
+                self.pending_window_wakeup = true;
+                if self.active_dialog.is_none() {
+                    self.active_dialog = Some(ActiveDialog::NodeAirlock);
+                }
+            }
+            if let Some(ref current_id) = self.inspecting_airlock_id
+                && !snap
+                    .pending_airlocks
+                    .iter()
+                    .any(|p| &p.pairing_id == current_id)
+            {
+                self.inspecting_airlock_id = Some(first.pairing_id.clone());
+            }
+        } else {
+            self.last_alerted_airlock_id = None;
+            self.inspecting_airlock_id = None;
+            if self.active_dialog == Some(ActiveDialog::NodeAirlock) {
+                self.active_dialog = None;
+            }
+        }
+
+        let next_trusted = self.cluster.export_trusted_workers();
+        if self.secrets.trusted_workers != next_trusted {
+            for w in &next_trusted {
+                if !self
+                    .secrets
+                    .trusted_workers
+                    .iter()
+                    .any(|prev| prev.node_id == w.node_id)
+                {
+                    self.expanded_worker_nodes.insert(w.node_id.clone());
+                }
+            }
+            self.secrets.trusted_workers = next_trusted;
+            self.schedule_secrets_persist();
+        }
+
+        let next_ceilings = self.cluster.export_worker_ceilings();
+        let next_upstreams = self.cluster.export_upstreams();
+        if self.config.cluster.worker_ceilings != next_ceilings
+            || self.config.cluster.upstreams != next_upstreams
+        {
+            self.config.cluster.worker_ceilings = next_ceilings;
+            self.config.cluster.upstreams = next_upstreams;
+            let _ = self.persist_config();
+        }
+
+        let remote_pending_key = snap
+            .managed_hubs
+            .iter()
+            .find_map(|h| {
+                h.pending_oauth_consents
+                    .first()
+                    .map(|p| format!("oauth:{}:{}", h.upstream_id, p.nonce))
+                    .or_else(|| {
+                        h.pending_airlocks
+                            .first()
+                            .map(|a| format!("airlock:{}:{}", h.upstream_id, a.pairing_id))
+                    })
+            });
+        if let Some(ref key) = remote_pending_key {
+            if self.last_alerted_remote_pending_key.as_ref() != Some(key) {
+                self.last_alerted_remote_pending_key = Some(key.clone());
+                self.pending_window_wakeup = true;
+            }
+        } else {
+            self.last_alerted_remote_pending_key = None;
+        }
+
+        self.cluster_snapshot = snap;
+    }
+
+    pub(crate) fn total_nodes_tab_pending_count(&self) -> usize {
+        let local = self.cluster_snapshot.pending_airlocks.len()
+            + self.cluster_snapshot.pending_lan_knocks.len();
+        let remote: usize = self
+            .cluster_snapshot
+            .managed_hubs
+            .iter()
+            .map(|h| h.pending_airlocks.len() + h.pending_oauth_consents.len())
+            .sum();
+        local + remote
+    }
+
+    pub(crate) fn toggle_mcp_server_feature(&mut self) {
+        self.config.server.mcp_enabled = !self.config.server.mcp_enabled;
+        self.dispatcher.set_mcp_enabled(self.config.server.mcp_enabled);
+        {
+            let _enter = self.runtime.as_ref().map(|rt| rt.enter());
+            self.cluster.reload_config(&self.config);
+        }
+        let _ = self.persist_config();
+        self.refresh_cluster_snapshot();
+        if self.config.server.mcp_enabled && matches!(self.server_status, ServerStatus::Stopped) {
+            self.start_server();
+        } else if !self.config.server.mcp_enabled {
+            let need_inbound = self.config.cluster.enabled
+                && (self.config.cluster.accept_workers || self.config.cluster.management_enabled);
+            if !need_inbound {
+                self.stop_server();
+            }
+        }
+    }
+
+    pub(crate) fn toggle_expose_local_workspaces(&mut self) {
+        self.config.server.expose_local_workspaces = !self.config.server.expose_local_workspaces;
+        let _ = self.reload_workspaces_and_persist();
+        {
+            let _enter = self.runtime.as_ref().map(|rt| rt.enter());
+            self.cluster.reload_config(&self.config);
+        }
+        if let Some(ref oauth) = self.oauth {
+            oauth.set_security_posture(
+                self.registry.security_mode(),
+                self.dispatcher.tool_names(),
+            );
+        }
+        self.refresh_cluster_snapshot();
+    }
+
+    pub(crate) fn toggle_management_feature(&mut self) {
+        self.config.cluster.management_enabled = !self.config.cluster.management_enabled;
+        {
+            let _enter = self.runtime.as_ref().map(|rt| rt.enter());
+            self.cluster.reload_config(&self.config);
+        }
+        let _ = self.persist_config();
+        self.refresh_cluster_snapshot();
+        if self.config.cluster.management_enabled
+            && matches!(self.server_status, ServerStatus::Stopped)
+        {
+            self.start_server();
+        }
+    }
+
+    pub(crate) fn toggle_worker_manager_role(&mut self, node_id: &str) {
+        let currently_mgr = self
+            .cluster_snapshot
+            .workers
+            .iter()
+            .find(|w| w.node_id == node_id)
+            .is_some_and(|w| w.is_manager);
+        if self.cluster.set_worker_manager_role(node_id, !currently_mgr) {
+            let _ = self.persist_secrets();
+            self.refresh_cluster_snapshot();
+        }
+    }
+
+    pub(crate) fn mint_node_invite_with_role_and_open(&mut self, grant_management: bool) {
+        match self
+            .cluster
+            .mint_enrollment_ticket_with_options(300, None, None, grant_management)
+        {
+            Ok(_) => {
+                self.refresh_cluster_snapshot();
+                self.open_dialog(ActiveDialog::NodeInvite);
+            }
+            Err(err) => {
+                self.show_toast(err.to_string());
+            }
+        }
+    }
+
+    pub(crate) fn dispatch_remote_hub_action(
+        &mut self,
+        upstream_id: String,
+        action: RemoteAdminAction,
+    ) {
+        if let Err(err) = self.ensure_runtime() {
+            self.show_toast(err.to_string());
+            return;
+        }
+        let Some(ref rt) = self.runtime else {
+            return;
+        };
+        let cluster = self.cluster.clone();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_signal.clone();
+        rt.spawn(async move {
+            let res = cluster
+                .send_remote_admin_action(&upstream_id, action)
+                .await
+                .map(|(msg, inv_uri, _)| (msg, inv_uri))
+                .map_err(|e| e.to_string());
+            let _ = tx.send(RuntimeEvent::RemoteAdminFinished(res));
+            wake.wake();
+        });
+    }
+
+    pub(crate) fn toggle_lan_discovery(&mut self) {
+        self.config.cluster.lan_discovery = !self.config.cluster.lan_discovery;
+        {
+            let _enter = self.runtime.as_ref().map(|rt| rt.enter());
+            self.cluster.reload_config(&self.config);
+        }
+        let _ = self.persist_config();
+        self.refresh_cluster_snapshot();
+    }
+
+    pub(crate) fn submit_join_upstream_form(&mut self) -> Result<String, String> {
+        let tr = self.language.tr();
+        let uri = self.join_upstream_form.uri_input.trim().to_string();
+        if uri.is_empty() {
+            return Err(tr.nodes_err_join_uri_empty.to_string());
+        }
+        if self.join_upstream_form.expose_workspaces.is_empty() {
+            return Err(tr.nodes_err_expose_empty.to_string());
+        }
+        let alias_opt = {
+            let a = self.join_upstream_form.alias_input.trim();
+            (!a.is_empty()).then_some(a)
+        };
+        self.config.cluster.enabled = true;
+        let expose = self.join_upstream_form.expose_workspaces.clone();
+        let up = {
+            let _enter = self.runtime.as_ref().map(|rt| rt.enter());
+            self.cluster
+                .add_upstream_from_ticket(&uri, alias_opt, expose)
+                .map_err(|e| e.to_string())?
+        };
+        self.config.cluster.upstreams = self.cluster.export_upstreams();
+        let _ = self.persist_config();
+        self.refresh_cluster_snapshot();
+        Ok(up.alias)
+    }
+
+    pub(crate) fn disconnect_upstream_and_persist(&mut self, upstream_id: &str) {
+        if self.cluster.remove_upstream(upstream_id) {
+            self.config.cluster.upstreams = self.cluster.export_upstreams();
+            let _ = self.persist_config();
+            self.refresh_cluster_snapshot();
+        }
+    }
+
+    pub(crate) fn approve_node_airlock(&mut self, pairing_id: &str) -> Result<String, String> {
+        let ceiling = self.airlock_ceiling;
+        let alias = self
+            .cluster
+            .approve_pending_airlock(pairing_id, ceiling)
+            .map_err(|e| e.to_string())?;
+        self.refresh_cluster_snapshot();
+        let _ = self.persist_secrets();
+        let _ = self.persist_config();
+        Ok(alias)
+    }
+
+    pub(crate) fn reject_node_airlock(&mut self, pairing_id: &str) {
+        self.cluster.reject_pending_airlock(pairing_id);
+        self.refresh_cluster_snapshot();
+    }
+
+    pub(crate) fn set_worker_node_ceiling(&mut self, node_id: &str, ceiling: SecurityMode) {
+        if self.cluster.set_worker_ceiling(node_id, ceiling) {
+            self.config
+                .cluster
+                .worker_ceilings
+                .insert(node_id.to_string(), ceiling);
+            let _ = self.persist_config();
+            let _ = self.persist_secrets();
+            self.refresh_cluster_snapshot();
+        }
+    }
+
+    pub(crate) fn accept_pending_lan_knock(&mut self, knock_id: &str) -> Result<String, String> {
+        self.config.cluster.enabled = true;
+        let up = {
+            let _enter = self.runtime.as_ref().map(|rt| rt.enter());
+            self.cluster
+                .accept_lan_knock(knock_id, Vec::new())
+                .map_err(|e| e.to_string())?
+        };
+        self.config.cluster.upstreams = self.cluster.export_upstreams();
+        let _ = self.persist_config();
+        self.refresh_cluster_snapshot();
+        Ok(up.alias)
+    }
+
+    pub(crate) fn dismiss_pending_lan_knock(&mut self, knock_id: &str) {
+        self.cluster.dismiss_lan_knock(knock_id);
+        self.refresh_cluster_snapshot();
+    }
+
+    pub(crate) fn revoke_worker_node_and_persist(&mut self, node_id: &str) {
+        let worker_alias = self
+            .cluster_snapshot
+            .workers
+            .iter()
+            .find(|w| w.node_id.eq_ignore_ascii_case(node_id))
+            .map(|w| w.alias.clone())
+            .unwrap_or_default();
+        self.cluster.revoke_worker(node_id);
+        self.registry.clear_bindings_for_node(node_id);
+        self.expanded_worker_nodes.remove(node_id);
+        self.config.client_workspaces.retain(|_, list| {
+            list.retain(|entry| {
+                let Some((node_part, _)) = entry.split_once('/') else {
+                    return true;
+                };
+                let np = node_part.trim();
+                !(np.eq_ignore_ascii_case(node_id)
+                    || (!worker_alias.is_empty() && np.eq_ignore_ascii_case(&worker_alias)))
+            });
+            !list.is_empty()
+        });
+        let _ = self.registry.reload_from_config(&self.config);
+        self.config.cluster.worker_ceilings = self.cluster.export_worker_ceilings();
+        let _ = self.persist_config();
+        let _ = self.persist_secrets();
+        self.refresh_cluster_snapshot();
+    }
+
+    pub(crate) fn is_client_allowed_on_qualified_ws(
+        &self,
+        client_id: &str,
+        node_id: &str,
+        ws_id: &str,
+    ) -> bool {
+        let Some(rules) = self.config.client_workspaces.get(client_id) else {
+            return true;
+        };
+        if rules.is_empty() {
+            return true;
+        }
+        let (node_alias, ws_alias) = if node_id.eq_ignore_ascii_case("local") {
+            let wa = self
+                .config
+                .workspaces
+                .iter()
+                .find(|w| w.id.eq_ignore_ascii_case(ws_id))
+                .map(|w| w.alias.as_str())
+                .unwrap_or("");
+            (self.config.cluster.node_alias.as_str(), wa)
+        } else if let Some(wk) = self
+            .cluster_snapshot
+            .workers
+            .iter()
+            .find(|w| w.node_id.eq_ignore_ascii_case(node_id))
+        {
+            let wa = wk
+                .workspaces
+                .iter()
+                .find(|w| w.id.eq_ignore_ascii_case(ws_id))
+                .map(|w| w.alias.as_str())
+                .unwrap_or("");
+            (wk.alias.as_str(), wa)
+        } else {
+            ("", "")
+        };
+
+        crate::config::client_rules_allow_workspace(
+            rules,
+            node_id.eq_ignore_ascii_case("local"),
+            &self.config.cluster.node_id,
+            &self.config.cluster.node_alias,
+            node_id,
+            node_alias,
+            ws_id,
+            ws_alias,
+        )
+    }
+
+    pub(crate) fn toggle_client_qualified_workspace_access(
+        &mut self,
+        client_id: &str,
+        node_id: &str,
+        ws_id: &str,
+    ) -> Result<(), ()> {
+        self.config.ensure_workspaces_populated();
+        let mut all_qualified: Vec<String> = self
+            .config
+            .workspaces
+            .iter()
+            .map(|w| format!("local/{}", w.id))
+            .collect();
+        for worker in &self.cluster_snapshot.workers {
+            for rws in &worker.workspaces {
+                all_qualified.push(format!("{}/{}", worker.node_id, rws.id));
+            }
+        }
+        if all_qualified.len() <= 1 {
+            self.config.client_workspaces.remove(client_id);
+            let _ = self.reload_workspaces_and_persist();
+            return Ok(());
+        }
+
+        let mut active_set: Vec<String> = all_qualified
+            .iter()
+            .filter(|q| {
+                let (n, w) = q.split_once('/').unwrap_or(("local", q.as_str()));
+                self.is_client_allowed_on_qualified_ws(client_id, n, w)
+            })
+            .cloned()
+            .collect();
+
+        let target = format!("{node_id}/{ws_id}");
+        if let Some(pos) = active_set
+            .iter()
+            .position(|x| x.eq_ignore_ascii_case(&target))
+        {
+            if active_set.len() <= 1 {
+                return Err(());
+            }
+            active_set.remove(pos);
+        } else {
+            active_set.push(target);
+        }
+
+        if active_set.len() == all_qualified.len() {
+            self.config.client_workspaces.remove(client_id);
+        } else {
+            // Normalize pure local/<id> back to <id> when no remote entries are present for clean TOML
+            let has_remote_rule = active_set.iter().any(|x| !x.starts_with("local/"));
+            let stored = if has_remote_rule {
+                active_set
+            } else {
+                active_set
+                    .into_iter()
+                    .map(|x| x.strip_prefix("local/").unwrap_or(&x).to_string())
+                    .collect()
+            };
+            self.config
+                .client_workspaces
+                .insert(client_id.to_string(), stored);
+        }
+        let _ = self.reload_workspaces_and_persist();
+        Ok(())
+    }
+
+    pub(crate) fn initiate_lan_peer_knock(&self, peer_pubkey_b64: String) {
+        let Some(ref rt) = self.runtime else {
+            return;
+        };
+        let cluster = self.cluster.clone();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_signal.clone();
+        rt.spawn(async move {
+            let res = cluster
+                .request_lan_peer_pairing(&peer_pubkey_b64)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(RuntimeEvent::LanKnockFinished(res));
+            wake.wake();
+        });
     }
 
     pub(crate) fn has_legacy_static_secrets(&self) -> bool {
@@ -2108,20 +2818,22 @@ impl Drop for WaldoGuiApp {
 }
 
 pub fn waldo_dark_theme() -> Theme {
-    Theme::dark()
+    ThemeId::WaldoDark.palette()
 }
 
 pub fn waldo_light_theme() -> Theme {
-    Theme::light()
+    ThemeId::WaldoLight.palette()
 }
 
-fn bind_waldo_global_keys(cx: &mut App) {
+fn bind_waldo_global_keys(cx: &mut App, initial_theme: ThemeId) {
+    perch_ui::init(cx, initial_theme);
     cx.bind_keys([
         KeyBinding::new("secondary-1", TabStatus, None),
         KeyBinding::new("secondary-2", TabWorkspaces, None),
-        KeyBinding::new("secondary-3", TabLogs, None),
-        KeyBinding::new("secondary-4", TabOAuth, None),
-        KeyBinding::new("secondary-5", TabSettings, None),
+        KeyBinding::new("secondary-3", TabNodes, None),
+        KeyBinding::new("secondary-4", TabLogs, None),
+        KeyBinding::new("secondary-5", TabOAuth, None),
+        KeyBinding::new("secondary-6", TabSettings, None),
         KeyBinding::new("secondary-,", TabSettings, None),
         KeyBinding::new("secondary-d", ToggleTheme, None),
         KeyBinding::new("secondary-l", ToggleLanguage, None),
@@ -2129,7 +2841,6 @@ fn bind_waldo_global_keys(cx: &mut App) {
         KeyBinding::new("tab", FocusNext, None),
         KeyBinding::new("shift-tab", FocusPrev, None),
     ]);
-    bind_text_input_keys(cx);
 }
 
 fn open_waldo_main_window(
@@ -2166,6 +2877,8 @@ fn open_waldo_main_window(
     };
 
     if let Ok(handle) = cx.open_window(window_options, move |window, cx| {
+        // Lock base rem_size to 16px so perch-ui `ui_length` (Rems) aligns 1:1 with Waldo `px(...)` chrome.
+        window.set_rem_size(px(perch_ui::theme::BASE_REM_SIZE));
         cx.new(|cx| WaldoGuiView::new(app, explicit_quit, tray_available, window, cx))
     }) {
         let _ = handle.update(cx, |_, window, _| window.activate_window());
@@ -2176,6 +2889,11 @@ fn open_waldo_main_window(
 /// Launches Waldo's native GPUI desktop console, keeping the HTTP MCP server and system tray
 /// resident when the window is closed to the tray and automatically waking the window on new OAuth 2.1 pairing requests.
 pub fn run_gui(config: Config, config_path: Option<PathBuf>) -> Result<()> {
+    let _instance_lock = config_path
+        .as_deref()
+        .map(InstanceLock::acquire_for_config)
+        .transpose()?;
+
     #[cfg(target_os = "linux")]
     ensure_linux_desktop_integration();
 
@@ -2198,7 +2916,7 @@ pub fn run_gui(config: Config, config_path: Option<PathBuf>) -> Result<()> {
         let quit_for_run = explicit_quit.clone();
         let app_for_reopen = app.clone();
         let quit_for_reopen = explicit_quit.clone();
-        let gpui_app = Application::new().with_assets(WaldoAssets);
+        let gpui_app = Application::new().with_assets(waldo_assets());
         gpui_app.on_reopen(move |cx| {
             if cx.windows().is_empty() && !quit_for_reopen.load(Ordering::SeqCst) {
                 open_waldo_main_window(
@@ -2210,13 +2928,19 @@ pub fn run_gui(config: Config, config_path: Option<PathBuf>) -> Result<()> {
             }
         });
         gpui_app.run(move |cx: &mut App| {
-            let tray_available = app_for_run
-                .lock()
-                .expect("app lock")
-                .ensure_tray_initialized();
+            let (tray_available, initial_theme) = {
+                let mut g = app_for_run.lock().expect("app lock");
+                let tray_ok = g.ensure_tray_initialized();
+                let theme_id = if g.is_dark {
+                    ThemeId::WaldoDark
+                } else {
+                    ThemeId::WaldoLight
+                };
+                (tray_ok, theme_id)
+            };
             tray_available_state.store(tray_available, Ordering::SeqCst);
 
-            bind_waldo_global_keys(cx);
+            bind_waldo_global_keys(cx, initial_theme);
             open_waldo_main_window(
                 cx,
                 app_for_run.clone(),
@@ -2282,9 +3006,14 @@ pub fn run_gui(config: Config, config_path: Option<PathBuf>) -> Result<()> {
             let app_for_run = app.clone();
             let quit_for_run = explicit_quit.clone();
             Application::new()
-                .with_assets(WaldoAssets)
+                .with_assets(waldo_assets())
                 .run(move |cx: &mut App| {
-                    bind_waldo_global_keys(cx);
+                    let initial_theme = if app_for_run.lock().expect("app lock").is_dark {
+                        ThemeId::WaldoDark
+                    } else {
+                        ThemeId::WaldoLight
+                    };
+                    bind_waldo_global_keys(cx, initial_theme);
                     open_waldo_main_window(cx, app_for_run, quit_for_run, tray_available);
                 });
 
@@ -2318,8 +3047,16 @@ pub fn run_gui(config: Config, config_path: Option<PathBuf>) -> Result<()> {
                 if reopen {
                     break true;
                 }
-                let wait_ms = if cfg!(windows) { 40 } else { 200 };
-                last_seq = wake_signal.wait_timeout(last_seq, Duration::from_millis(wait_ms));
+                let housekeeping_delay = app
+                    .lock()
+                    .map(|g| g.next_housekeeping_delay())
+                    .unwrap_or(Duration::from_secs(2));
+                let wait_dur = if cfg!(windows) {
+                    housekeeping_delay.min(Duration::from_millis(60))
+                } else {
+                    housekeeping_delay
+                };
+                last_seq = wake_signal.wait_timeout(last_seq, wait_dur);
             };
 
             if !should_reopen {
@@ -2328,6 +3065,19 @@ pub fn run_gui(config: Config, config_path: Option<PathBuf>) -> Result<()> {
         }
         Ok(())
     }
+}
+
+fn build_gui_tokio_runtime() -> Result<tokio::runtime::Runtime> {
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 4))
+        .unwrap_or(2);
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .max_blocking_threads(8)
+        .enable_all()
+        .thread_name("waldo-gui-rt")
+        .build()
+        .context("Failed to create background Tokio runtime")
 }
 
 #[cfg(windows)]
@@ -2799,14 +3549,31 @@ pub(crate) fn format_enabled_tools_two_lines(
     )
 }
 
-fn extract_log_target(entry: &AuditEntry) -> String {
+fn format_audit_scope_prefix(entry: &AuditEntry) -> String {
     let args = &entry.arguments;
-    let ws_prefix = args
+    let node_opt = entry
+        .node_id
+        .as_deref()
+        .or_else(|| args.get("node").and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("local"));
+    let ws_opt = args
         .get("workspace")
         .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .map(|ws| format!("[{}] ", ws.trim()))
-        .unwrap_or_default();
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match (node_opt, ws_opt) {
+        (Some(node), Some(ws)) => format!("[{node}/{ws}] "),
+        (Some(node), None) => format!("[{node}] "),
+        (None, Some(ws)) => format!("[{ws}] "),
+        (None, None) => String::new(),
+    }
+}
+
+fn extract_log_target(entry: &AuditEntry) -> String {
+    let args = &entry.arguments;
+    let ws_prefix = format_audit_scope_prefix(entry);
 
     if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
         return format!("{ws_prefix}$ {}", truncate_chars(cmd, 68));
@@ -2820,7 +3587,7 @@ fn extract_log_target(entry: &AuditEntry) -> String {
         (None, None) => {
             let has_non_ws = args
                 .as_object()
-                .is_some_and(|m| m.keys().any(|k| k != "workspace"));
+                .is_some_and(|m| m.keys().any(|k| k != "workspace" && k != "node"));
             if !has_non_ws {
                 ".".to_string()
             } else {
@@ -2833,12 +3600,7 @@ fn extract_log_target(entry: &AuditEntry) -> String {
 
 fn extract_table_log_target(entry: &AuditEntry) -> String {
     let args = &entry.arguments;
-    let ws_prefix = args
-        .get("workspace")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .map(|ws| format!("[{}] ", ws.trim()))
-        .unwrap_or_default();
+    let ws_prefix = format_audit_scope_prefix(entry);
 
     if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
         return format!("{ws_prefix}$ {}", truncate_chars(cmd, 68));
@@ -2852,7 +3614,7 @@ fn extract_table_log_target(entry: &AuditEntry) -> String {
         (None, None) => {
             let has_non_ws = args
                 .as_object()
-                .is_some_and(|m| m.keys().any(|k| k != "workspace"));
+                .is_some_and(|m| m.keys().any(|k| k != "workspace" && k != "node"));
             if !has_non_ws {
                 ".".to_string()
             } else {
@@ -2925,7 +3687,7 @@ mod tests {
     fn app_and_tray_icons_and_gpui_svg_assets_decode_cleanly() {
         assert_eq!(waldo_app_icon_dimensions(), Some((256, 256)));
 
-        let assets = WaldoAssets;
+        let assets = waldo_assets();
         assert!(assets.load("icon.png").unwrap().is_some());
         for &icon in IconName::ALL {
             let bytes = assets
@@ -2999,6 +3761,8 @@ mod tests {
             timestamp: Utc::now().to_rfc3339(),
             session_id: Some("sess-12345678".to_string()),
             client_id: Some("waldo-gemini".to_string()),
+            node_id: None,
+            tunnel_rtt_ms: None,
             tool: "edit".to_string(),
             arguments: json!({
                 "path": "src/oauth.rs",
@@ -3015,6 +3779,8 @@ mod tests {
             timestamp: Utc::now().to_rfc3339(),
             session_id: Some("sess-12345678".to_string()),
             client_id: Some("waldo-chatgpt".to_string()),
+            node_id: None,
+            tunnel_rtt_ms: None,
             tool: "read".to_string(),
             arguments: json!({ "path": ".env.production" }),
             status: "denied".to_string(),
@@ -3032,7 +3798,7 @@ mod tests {
         app.log_filter = LogFilter::Blocked;
         assert_eq!(app.filtered_log_indices().len(), 1);
 
-        app.inspect_log_entry(edit_entry);
+        app.inspect_log_entry(&edit_entry);
         assert_eq!(
             app.inspected_log.as_ref().unwrap().diff_lines.len(),
             2
@@ -3063,6 +3829,7 @@ mod tests {
                 nonce: "nonce-focused-test".to_string(),
                 pairing_code: "K7M-9P2".to_string(),
                 client_id: "waldo-gemini".to_string(),
+                client_name: None,
                 redirect_uri: "https://gemini.google.com/oauth/callback".to_string(),
                 scope: "mcp".to_string(),
                 remaining_secs: 74,
@@ -3236,10 +4003,12 @@ mod tests {
         app.start_server();
         assert!(matches!(&app.server_status, ServerStatus::Error(msg) if msg.contains("鉴权")));
 
-        app.inspect_log_entry(AuditEntry {
+        app.inspect_log_entry(&AuditEntry {
             timestamp: Utc::now().to_rfc3339(),
             session_id: Some("sess-i18n".to_string()),
             client_id: Some("waldo-gemini".to_string()),
+            node_id: None,
+            tunnel_rtt_ms: None,
             tool: "edit".to_string(),
             arguments: json!({ "path": "src/i18n.rs" }),
             status: "denied".to_string(),

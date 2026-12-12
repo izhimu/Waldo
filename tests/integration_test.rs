@@ -1006,6 +1006,15 @@ async fn zero_static_secret_desktop_approval_poll_redirect_and_one_time_pairing_
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
+    let approval_html = String::from_utf8(
+        axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(approval_html.contains("已在本机拒绝此次接入，正在返回客户端…"));
+    assert!(approval_html.contains("data.decision === \"denied\""));
 
     let snap = oauth_svc.snapshot();
     assert_eq!(snap.pending_consents.len(), 1);
@@ -1054,6 +1063,7 @@ async fn zero_static_secret_desktop_approval_poll_redirect_and_one_time_pairing_
     )
     .unwrap();
     assert_eq!(done_json["status"].as_str(), Some("redirect"));
+    assert_eq!(done_json["decision"].as_str(), Some("approved"));
     let redirect_loc = done_json["location"].as_str().expect("redirect location");
     let parsed_loc = Url::parse(redirect_loc).unwrap();
     let code = parsed_loc
@@ -1130,7 +1140,9 @@ async fn zero_static_secret_desktop_approval_poll_redirect_and_one_time_pairing_
         .unwrap();
     assert_eq!(mcp_resp.status(), StatusCode::OK);
 
-    // 5. Headless CLI fallback: per-request one-time pairing code works via POST /oauth/authorize without static password
+    // 5. Security invariant: browser-visible `pairing_code` is strictly a visual SAS code and MUST NOT
+    //    self-approve unauthenticated `POST /oauth/authorize` (preventing remote HTML scrape self-approval!),
+    //    while authenticated Waldo CLI/GUI `approve_pending_consent(&compact_pairing)` succeeds cleanly.
     let _ = app
         .clone()
         .oneshot(
@@ -1143,13 +1155,14 @@ async fn zero_static_secret_desktop_approval_poll_redirect_and_one_time_pairing_
         .await
         .unwrap();
     let snap2 = oauth_svc.snapshot();
-    let nonce2 = &snap2.pending_consents[0].nonce;
+    let nonce2 = snap2.pending_consents[0].nonce.clone();
     let compact_pairing = snap2.pending_consents[0]
         .pairing_code
         .replace('-', "")
         .to_lowercase();
 
-    let cli_post = app
+    let unauth_web_self_approve = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -1162,7 +1175,56 @@ async fn zero_static_secret_desktop_approval_poll_redirect_and_one_time_pairing_
         )
         .await
         .unwrap();
-    assert_eq!(cli_post.status(), StatusCode::SEE_OTHER);
+    assert_eq!(unauth_web_self_approve.status(), StatusCode::UNAUTHORIZED);
+
+    // Authenticated Waldo CLI (`waldo oauth approve <CODE>`) / Management Node approves by pairing_code
+    assert!(oauth_svc.approve_pending_consent(&compact_pairing));
+    assert!(oauth_svc.snapshot().pending_consents.is_empty());
+
+    // 6. Desktop rejection (`reject_pending_consent`) returns `decision: "denied"` + `error=access_denied` (never `approved` or `code=`).
+    let _ = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(&auth_uri)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let nonce_denied = oauth_svc.snapshot().pending_consents[0].nonce.clone();
+    assert!(oauth_svc.reject_pending_consent(&nonce_denied));
+    assert!(oauth_svc.snapshot().pending_consents.is_empty());
+
+    let poll_denied = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/oauth/authorize/poll?nonce={nonce_denied}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let denied_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(poll_denied.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(denied_json["status"].as_str(), Some("redirect"));
+    assert_eq!(denied_json["decision"].as_str(), Some("denied"));
+    let denied_loc = Url::parse(denied_json["location"].as_str().unwrap()).unwrap();
+    assert!(denied_loc.query_pairs().all(|(k, _)| k != "code"));
+    assert_eq!(
+        denied_loc
+            .query_pairs()
+            .find(|(k, _)| k == "error")
+            .map(|(_, v)| v.into_owned())
+            .as_deref(),
+        Some("access_denied")
+    );
 }
 
 #[tokio::test]
@@ -2275,4 +2337,1689 @@ async fn mcp_protocol_version_negotiation_auth_ordering_and_restart_session_adop
         .await
         .unwrap();
     assert_eq!(client_response.status(), StatusCode::ACCEPTED);
+}
+
+#[tokio::test]
+async fn distributed_worker_node_e2ee_sas_airlock_multi_node_mcp_routing_and_security() {
+    use std::time::Duration;
+    use waldo::cluster::{
+        ClusterManager, UpstreamPhase, crypto::NodeIdentity, protocol::EnrollmentTicketPayload,
+    };
+    use waldo::config::{Config, WorkspaceProfile};
+
+    // 1. Set up Gateway Waldo (`local` has workspace alias "Waldo") and Worker Waldo (`macbook-pro` ALSO has alias "Waldo")
+    let gw_tmp = TempDir::new().unwrap();
+    let wk_tmp = TempDir::new().unwrap();
+    let gw_ws_dir = gw_tmp.path().join("Waldo");
+    let wk_ws_dir = wk_tmp.path().join("Waldo");
+    std::fs::create_dir_all(gw_ws_dir.join(".git")).unwrap();
+    std::fs::create_dir_all(wk_ws_dir.join(".git")).unwrap();
+    std::fs::write(gw_ws_dir.join("origin.txt"), "from-local-gateway\n").unwrap();
+    std::fs::write(wk_ws_dir.join("origin.txt"), "from-remote-worker\n").unwrap();
+
+    let mut gw_cfg = Config::default();
+    gw_cfg.cluster.enabled = true;
+    gw_cfg.cluster.lan_discovery = false;
+    gw_cfg.cluster.node_id = "linux-gw".to_string();
+    gw_cfg.cluster.node_alias = "Linux-Gateway".to_string();
+    gw_cfg.workspaces = vec![WorkspaceProfile {
+        id: "waldo".to_string(),
+        alias: "Waldo".to_string(),
+        path: gw_ws_dir.clone(),
+        mode: SecurityMode::WorkspaceWrite,
+        require_git_repo_for_write: true,
+    }];
+    gw_cfg.audit.log_file = Some(gw_tmp.path().join("gw-audit.jsonl"));
+
+    let gw_reg = Arc::new(ToolRegistry::from_config(&gw_cfg, Arc::new(FileMutationQueue::new())).unwrap());
+    let gw_audit = Arc::new(AuditLogger::from_config(&gw_cfg.audit));
+    let (gw_id, _) = NodeIdentity::from_pkcs8_b64_or_generate(None).unwrap();
+    let gw_cluster = ClusterManager::new(&gw_cfg, Arc::new(gw_id), &[], gw_reg.clone(), gw_audit.clone());
+    gw_reg.attach_cluster(Arc::downgrade(&gw_cluster));
+    let gw_disp = Arc::new(McpDispatcher::new(gw_reg.clone(), gw_audit.clone()));
+
+    let app = build_router(HttpState {
+        dispatcher: gw_disp.clone(),
+        auth_token: Some("cluster-mcp-token".to_string()),
+        oauth: None,
+        security_mode: SecurityMode::Full,
+        sessions: SessionStore::new(),
+    });
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = listener.local_addr().unwrap();
+    let (gw_stop_tx, gw_stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let server_app = app.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            server_app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = gw_stop_rx.await;
+        })
+        .await;
+    });
+
+    // 2. Configure Worker Waldo (`Full` mode locally, so we can test Gateway narrowing it to `WorkspaceWrite`)
+    let mut wk_cfg = Config::default();
+    wk_cfg.cluster.enabled = true;
+    wk_cfg.cluster.lan_discovery = false;
+    wk_cfg.cluster.node_id = "macbook-pro".to_string();
+    wk_cfg.cluster.node_alias = "MacBook-Pro".to_string();
+    wk_cfg.workspaces = vec![WorkspaceProfile {
+        id: "waldo".to_string(),
+        alias: "Waldo".to_string(),
+        path: wk_ws_dir.clone(),
+        mode: SecurityMode::Full,
+        require_git_repo_for_write: true,
+    }];
+    wk_cfg.audit.log_file = Some(wk_tmp.path().join("wk-audit.jsonl"));
+
+    let wk_reg = Arc::new(ToolRegistry::from_config(&wk_cfg, Arc::new(FileMutationQueue::new())).unwrap());
+    let wk_audit = Arc::new(AuditLogger::from_config(&wk_cfg.audit));
+    let (wk_id, _) = NodeIdentity::from_pkcs8_b64_or_generate(None).unwrap();
+    let wk_cluster = ClusterManager::new(&wk_cfg, Arc::new(wk_id), &[], wk_reg.clone(), wk_audit.clone());
+    wk_reg.attach_cluster(Arc::downgrade(&wk_cluster));
+
+    // 3. Test MITM Public Key Pinning Defense: forged Gateway pubkey in ticket must be rejected by Worker!
+    let ws_url = format!("ws://{gw_addr}/cluster/tunnel");
+    let valid_invite = gw_cluster
+        .mint_enrollment_ticket(120, Some(&ws_url), None)
+        .unwrap();
+    let decoded_ticket = EnrollmentTicketPayload::decode_uri(&valid_invite.join_uri).unwrap();
+    let (rogue_id, _) = NodeIdentity::from_pkcs8_b64_or_generate(None).unwrap();
+    let mut mitm_ticket = decoded_ticket.clone();
+    mitm_ticket.gw_pubkey_b64 = rogue_id.pubkey_b64().to_string();
+    let mitm_uri = mitm_ticket.encode_uri().unwrap();
+
+    let (mitm_wk_id, _) = NodeIdentity::from_pkcs8_b64_or_generate(None).unwrap();
+    let mitm_cluster = ClusterManager::new(
+        &wk_cfg,
+        Arc::new(mitm_wk_id),
+        &[],
+        wk_reg.clone(),
+        wk_audit.clone(),
+    );
+    let mitm_up = mitm_cluster
+        .add_upstream_from_ticket(&mitm_uri, Some("MITM-GW"), Vec::new())
+        .unwrap();
+
+    let mut mitm_blocked = false;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let Some(st) = mitm_cluster
+            .snapshot()
+            .upstreams
+            .iter()
+            .find(|u| u.id == mitm_up.id)
+            && let UpstreamPhase::Disconnected { ref error } = st.phase
+            && error.contains("pinning mismatch")
+        {
+            mitm_blocked = true;
+            break;
+        }
+    }
+    mitm_cluster.stop_background_tasks();
+    assert!(mitm_blocked, "Worker must abort when Gateway Ed25519 key mismatches pinned ticket");
+
+    // 4. Genuine Worker Enrollment via 6-digit SAS Airlock (fresh single-use ticket since MITM test consumed the token on Gateway hello)
+    let fresh_invite = gw_cluster
+        .mint_enrollment_ticket(120, Some(&ws_url), None)
+        .unwrap();
+    let up = wk_cluster
+        .add_upstream_from_ticket(&fresh_invite.join_uri, Some("Linux-GW"), Vec::new())
+        .unwrap();
+
+    let mut gw_sas = None;
+    let mut wk_sas = None;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let g_snap = gw_cluster.snapshot();
+        let w_snap = wk_cluster.snapshot();
+        if let Some(first) = g_snap.pending_airlocks.first() {
+            gw_sas = Some((first.pairing_id.clone(), first.sas_code.clone()));
+        }
+        if let Some(u) = w_snap.upstreams.iter().find(|x| x.id == up.id)
+            && let UpstreamPhase::WaitingSasApproval { ref sas_code } = u.phase
+        {
+            wk_sas = Some(sas_code.clone());
+        }
+        if gw_sas.is_some() && wk_sas.is_some() {
+            break;
+        }
+    }
+    let (pairing_id, gw_sas_code) = gw_sas.expect("Gateway received pending SAS Airlock");
+    let wk_sas_code = wk_sas.expect("Worker entered WaitingSasApproval state");
+    assert_eq!(gw_sas_code, wk_sas_code, "Both ends must derive identical 6-digit SAS");
+
+    // Replaying the already-consumed single-use ticket must fail!
+    let (replay_id, _) = NodeIdentity::from_pkcs8_b64_or_generate(None).unwrap();
+    let replay_cluster = ClusterManager::new(&wk_cfg, Arc::new(replay_id), &[], wk_reg.clone(), wk_audit.clone());
+    let rep_up = replay_cluster
+        .add_upstream_from_ticket(&fresh_invite.join_uri, None, Vec::new())
+        .unwrap();
+    let mut replay_rejected = false;
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        if let Some(u) = replay_cluster.snapshot().upstreams.iter().find(|x| x.id == rep_up.id)
+            && let UpstreamPhase::Disconnected { ref error } = u.phase
+            && error.contains("already-used")
+        {
+            replay_rejected = true;
+            break;
+        }
+    }
+    replay_cluster.stop_background_tasks();
+    assert!(replay_rejected, "Single-use enrollment ticket must reject replay");
+
+    // Approve Worker in Gateway SAS Airlock with `WorkspaceWrite` capability ceiling
+    gw_cluster
+        .approve_pending_airlock(&pairing_id, SecurityMode::WorkspaceWrite)
+        .unwrap();
+
+    for _ in 0..50 {
+        if gw_cluster
+            .snapshot()
+            .workers
+            .iter()
+            .any(|w| w.node_id == "macbook-pro" && w.online)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert!(
+        gw_cluster
+            .snapshot()
+            .workers
+            .iter()
+            .any(|w| w.node_id == "macbook-pro" && w.online)
+    );
+
+    // Helper for MCP HTTP calls against Gateway
+    let mcp_call = |sid: Option<&str>, payload: Value| {
+        let router = app.clone();
+        let sid_owned = sid.map(String::from);
+        async move {
+            let mut builder = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("authorization", "Bearer cluster-mcp-token")
+                .header("content-type", "application/json");
+            if let Some(s) = sid_owned {
+                builder = builder.header("mcp-session-id", s);
+            }
+            let resp = router
+                .oneshot(builder.body(Body::from(payload.to_string())).unwrap())
+                .await
+                .unwrap();
+            let sid_hdr = resp
+                .headers()
+                .get("mcp-session-id")
+                .and_then(|v| v.to_str().ok())
+                .map(String::from);
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let val: Value = serde_json::from_slice(&bytes).unwrap();
+            (sid_hdr, val)
+        }
+    };
+
+    let (sid_opt, _) = mcp_call(
+        None,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26" }
+        }),
+    )
+    .await;
+    let sid = sid_opt.expect("Mcp-Session-Id returned");
+
+    // 5. `list_nodes` and `list_workspaces` expose both `local` and `macbook-pro`
+    let (_, nodes_res) = mcp_call(
+        Some(&sid),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "list_nodes", "arguments": {} }
+        }),
+    )
+    .await;
+    let nodes_json: Value = serde_json::from_str(
+        nodes_res["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(nodes_json["totalNodes"], 2);
+    assert_eq!(nodes_json["multiNodeActive"], true);
+
+    let (_, ws_res) = mcp_call(
+        Some(&sid),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "list_workspaces", "arguments": {} }
+        }),
+    )
+    .await;
+    let ws_json: Value =
+        serde_json::from_str(ws_res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(ws_json["totalAuthorized"], 2);
+    assert_eq!(ws_json["selectionRequired"], true);
+
+    // 6. Ambiguous Workspace Collision Protection: calling `read` with `workspace: "Waldo"` (without `node`) MUST be blocked!
+    let (_, ambig_res) = mcp_call(
+        Some(&sid),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "read",
+                "arguments": { "workspace": "Waldo", "path": "origin.txt" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(ambig_res["result"]["isError"], true);
+    assert!(
+        ambig_res["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("AMBIGUOUS_WORKSPACE_ACROSS_NODES")
+    );
+
+    // 7. `select_workspace` without `node` is blocked in multi-node mode, while `(node, workspace)` binds uniquely!
+    let (_, missing_node_sel) = mcp_call(
+        Some(&sid),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "select_workspace",
+                "arguments": { "workspace": "Waldo" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(missing_node_sel["result"]["isError"], true);
+
+    let (_, ok_sel) = mcp_call(
+        Some(&sid),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "select_workspace",
+                "arguments": { "node": "macbook-pro", "workspace": "Waldo" }
+            }
+        }),
+    )
+    .await;
+    assert!(ok_sel["result"]["isError"].is_null());
+
+    // 8. Bound session transparently reads & edits on the remote Worker over the ChaCha20-Poly1305 tunnel!
+    let (_, remote_read) = mcp_call(
+        Some(&sid),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": { "name": "read", "arguments": { "path": "origin.txt" } }
+        }),
+    )
+    .await;
+    assert!(
+        remote_read["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("from-remote-worker")
+    );
+
+    let (_, remote_edit) = mcp_call(
+        Some(&sid),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "edit",
+                "arguments": {
+                    "path": "origin.txt",
+                    "edits": [{ "oldText": "from-remote-worker", "newText": "edited-via-e2ee-tunnel" }]
+                }
+            }
+        }),
+    )
+    .await;
+    assert!(remote_edit["result"]["isError"].is_null());
+    assert_eq!(
+        std::fs::read_to_string(wk_ws_dir.join("origin.txt")).unwrap(),
+        "edited-via-e2ee-tunnel\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(gw_ws_dir.join("origin.txt")).unwrap(),
+        "from-local-gateway\n"
+    );
+
+    // 9. Gateway Capability Ceiling blocks `bash` (`WorkspaceWrite` ceiling < Worker's `Full`), then allows when raised!
+    let (_, ceiling_blocked) = mcp_call(
+        Some(&sid),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": { "name": "bash", "arguments": { "command": "echo remote-shell-ok" } }
+        }),
+    )
+    .await;
+    assert_eq!(ceiling_blocked["error"]["code"], -32602);
+
+    gw_cluster.set_worker_ceiling("macbook-pro", SecurityMode::Full);
+    let (_, ceiling_allowed) = mcp_call(
+        Some(&sid),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": { "name": "bash", "arguments": { "command": "echo remote-shell-ok" } }
+        }),
+    )
+    .await;
+    assert!(ceiling_allowed["result"]["isError"].is_null());
+    assert!(
+        ceiling_allowed["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("remote-shell-ok")
+    );
+
+    // 10. Offline Worker Fast Circuit-Breaker (`NODE_OFFLINE`) & Revocation
+    wk_cluster.stop_background_tasks();
+    for _ in 0..40 {
+        if gw_cluster
+            .snapshot()
+            .workers
+            .iter()
+            .any(|w| w.node_id == "macbook-pro" && !w.online)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    let (_, offline_res) = mcp_call(
+        Some(&sid),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": { "name": "read", "arguments": { "path": "origin.txt" } }
+        }),
+    )
+    .await;
+    assert_eq!(offline_res["result"]["isError"], true);
+    assert!(
+        offline_res["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("NODE_OFFLINE")
+    );
+
+    assert!(gw_cluster.revoke_worker("macbook-pro"));
+    gw_reg.clear_bindings_for_node("macbook-pro");
+    assert!(gw_cluster.snapshot().workers.is_empty());
+
+    let _ = gw_stop_tx.send(());
+}
+
+#[tokio::test]
+async fn worker_node_lan_knock_ssrf_local_admin_auth_alias_expose_and_per_ip_rate_limit() {
+    use axum::extract::ConnectInfo;
+    use std::net::SocketAddr;
+    use std::time::Duration;
+    use waldo::cluster::{
+        ClusterManager,
+        crypto::NodeIdentity,
+        protocol::{EnrollmentTicketPayload, LanKnockRequest, LocalAdminInviteRequest},
+    };
+    use waldo::config::{Config, WorkspaceProfile};
+
+    let gw_tmp = TempDir::new().unwrap();
+    let gw_ws = gw_tmp.path().join("gw-proj");
+    std::fs::create_dir_all(gw_ws.join(".git")).unwrap();
+    std::fs::write(gw_ws.join("readme.md"), "gateway").unwrap();
+
+    let mut gw_cfg = Config::default();
+    gw_cfg.cluster.enabled = true;
+    gw_cfg.cluster.lan_discovery = true;
+    gw_cfg.cluster.node_id = "gw-host".to_string();
+    gw_cfg.cluster.node_alias = "Gateway-Host".to_string();
+    gw_cfg.workspaces = vec![WorkspaceProfile {
+        id: "gw-proj".to_string(),
+        alias: "GW Project".to_string(),
+        path: gw_ws,
+        mode: SecurityMode::ReadOnly,
+        require_git_repo_for_write: false,
+    }];
+
+    let gw_reg = Arc::new(ToolRegistry::from_config(&gw_cfg, Arc::new(FileMutationQueue::new())).unwrap());
+    let gw_audit = Arc::new(AuditLogger::new(None));
+    let (gw_id, _) = NodeIdentity::from_pkcs8_b64_or_generate(None).unwrap();
+    let gw_admin_tok = gw_id.local_admin_token().to_string();
+    let gw_cluster = ClusterManager::new(&gw_cfg, Arc::new(gw_id), &[], gw_reg.clone(), gw_audit.clone());
+    gw_reg.attach_cluster(Arc::downgrade(&gw_cluster));
+    let gw_disp = Arc::new(McpDispatcher::new(gw_reg.clone(), gw_audit));
+
+    let app = build_router(HttpState {
+        dispatcher: gw_disp,
+        auth_token: Some("tok".to_string()),
+        oauth: None,
+        security_mode: SecurityMode::ReadOnly,
+        sessions: SessionStore::new(),
+    });
+
+    // 1. `/cluster/lan-knock` security checks: proxy headers, public IP, and third-party SSRF reflection
+    let (peer_gw_id, _) = NodeIdentity::from_pkcs8_b64_or_generate(None).unwrap();
+    let valid_peer_ticket = EnrollmentTicketPayload {
+        gw_url: "ws://192.168.1.50:8787/cluster/tunnel".to_string(),
+        gw_alias: "Office-Mac".to_string(),
+        gw_pubkey_b64: peer_gw_id.pubkey_b64().to_string(),
+        gw_pubkey_fp: peer_gw_id.fingerprint().to_string(),
+        token: "secret-lan-token-1234567890".to_string(),
+        exp_unix: chrono::Utc::now().timestamp() + 120,
+        grant_management: false,
+    };
+    let knock_body = serde_json::to_vec(&LanKnockRequest {
+        join_uri: valid_peer_ticket.encode_uri().unwrap(),
+        gateway_alias: "Office-Mac".to_string(),
+    })
+    .unwrap();
+
+    // 1a. Reverse-proxy header (`X-Forwarded-For`) must be blocked even if socket is 127.0.0.1!
+    let mut proxied_req = Request::builder()
+        .method("POST")
+        .uri("/cluster/lan-knock")
+        .header("content-type", "application/json")
+        .header("x-forwarded-for", "203.0.113.9")
+        .body(Body::from(knock_body.clone()))
+        .unwrap();
+    proxied_req
+        .extensions_mut()
+        .insert(ConnectInfo("127.0.0.1:54321".parse::<SocketAddr>().unwrap()));
+    let resp_proxied = app.clone().oneshot(proxied_req).await.unwrap();
+    assert_eq!(resp_proxied.status(), StatusCode::FORBIDDEN);
+
+    // 1b. Public IP socket must be blocked!
+    let mut pub_req = Request::builder()
+        .method("POST")
+        .uri("/cluster/lan-knock")
+        .header("content-type", "application/json")
+        .body(Body::from(knock_body.clone()))
+        .unwrap();
+    pub_req
+        .extensions_mut()
+        .insert(ConnectInfo("203.0.113.9:54321".parse::<SocketAddr>().unwrap()));
+    let resp_pub = app.clone().oneshot(pub_req).await.unwrap();
+    assert_eq!(resp_pub.status(), StatusCode::FORBIDDEN);
+
+    // 1c. SSRF reflection on LAN: peer `192.168.1.77` sending a ticket pointing to `192.168.1.50` must be rejected!
+    let mut ssrf_req = Request::builder()
+        .method("POST")
+        .uri("/cluster/lan-knock")
+        .header("content-type", "application/json")
+        .body(Body::from(knock_body.clone()))
+        .unwrap();
+    ssrf_req
+        .extensions_mut()
+        .insert(ConnectInfo("192.168.1.77:54321".parse::<SocketAddr>().unwrap()));
+    let resp_ssrf = app.clone().oneshot(ssrf_req).await.unwrap();
+    assert_eq!(resp_ssrf.status(), StatusCode::BAD_REQUEST);
+    assert!(gw_cluster.export_upstreams().is_empty());
+
+    // 1d. Genuine direct LAN knock (`192.168.1.50`) queues into `pending_lan_knocks` WITHOUT auto-adding upstream!
+    let mut ok_knock_req = Request::builder()
+        .method("POST")
+        .uri("/cluster/lan-knock")
+        .header("content-type", "application/json")
+        .body(Body::from(knock_body))
+        .unwrap();
+    ok_knock_req
+        .extensions_mut()
+        .insert(ConnectInfo("192.168.1.50:54321".parse::<SocketAddr>().unwrap()));
+    let resp_ok_knock = app.clone().oneshot(ok_knock_req).await.unwrap();
+    assert_eq!(resp_ok_knock.status(), StatusCode::ACCEPTED);
+    assert!(
+        gw_cluster.export_upstreams().is_empty(),
+        "LAN knock must NEVER auto-persist or auto-connect without local user approval"
+    );
+    assert_eq!(gw_cluster.snapshot().pending_lan_knocks.len(), 1);
+    let knock_id = gw_cluster.snapshot().pending_lan_knocks[0].knock_id.clone();
+    assert!(gw_cluster.dismiss_lan_knock(&knock_id));
+    assert!(gw_cluster.snapshot().pending_lan_knocks.is_empty());
+
+    // 2. `/cluster/local-admin/*` loopback + anti-proxy + `0600`-derived Bearer auth defense-in-depth
+    let invite_body = serde_json::to_vec(&LocalAdminInviteRequest {
+        ttl_secs: 120,
+        gateway_ws_url: None,
+        grant_management: false,
+        pre_approve: false,
+        pre_approved_ceiling: None,
+    })
+    .unwrap();
+
+    // Non-loopback LAN IP rejected even with valid admin token
+    let mut lan_admin_req = Request::builder()
+        .method("POST")
+        .uri("/cluster/local-admin/invite")
+        .header("authorization", format!("Bearer {gw_admin_tok}"))
+        .header("content-type", "application/json")
+        .body(Body::from(invite_body.clone()))
+        .unwrap();
+    lan_admin_req
+        .extensions_mut()
+        .insert(ConnectInfo("192.168.1.50:50000".parse::<SocketAddr>().unwrap()));
+    assert_eq!(
+        app.clone().oneshot(lan_admin_req).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Loopback with `Cf-Connecting-Ip` proxy header rejected
+    let mut cf_admin_req = Request::builder()
+        .method("POST")
+        .uri("/cluster/local-admin/invite")
+        .header("authorization", format!("Bearer {gw_admin_tok}"))
+        .header("cf-connecting-ip", "198.51.100.2")
+        .header("content-type", "application/json")
+        .body(Body::from(invite_body.clone()))
+        .unwrap();
+    cf_admin_req
+        .extensions_mut()
+        .insert(ConnectInfo("127.0.0.1:50000".parse::<SocketAddr>().unwrap()));
+    assert_eq!(
+        app.clone().oneshot(cf_admin_req).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Loopback with wrong token -> 401
+    let mut bad_tok_req = Request::builder()
+        .method("POST")
+        .uri("/cluster/local-admin/invite")
+        .header("authorization", "Bearer wrong-token")
+        .header("content-type", "application/json")
+        .body(Body::from(invite_body.clone()))
+        .unwrap();
+    bad_tok_req
+        .extensions_mut()
+        .insert(ConnectInfo("127.0.0.1:50000".parse::<SocketAddr>().unwrap()));
+    assert_eq!(
+        app.clone().oneshot(bad_tok_req).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Loopback with genuine `0600`-derived token -> 200 OK
+    let mut good_admin_req = Request::builder()
+        .method("POST")
+        .uri("/cluster/local-admin/invite")
+        .header("authorization", format!("Bearer {gw_admin_tok}"))
+        .header("content-type", "application/json")
+        .body(Body::from(invite_body))
+        .unwrap();
+    good_admin_req
+        .extensions_mut()
+        .insert(ConnectInfo("127.0.0.1:50000".parse::<SocketAddr>().unwrap()));
+    assert_eq!(
+        app.clone().oneshot(good_admin_req).await.unwrap().status(),
+        StatusCode::OK
+    );
+
+    // 3. End-to-end TCP test for `--expose <Human Alias>` (where `alias != id`) & non-exposed isolation
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv_app = app.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            srv_app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = stop_rx.await;
+        })
+        .await;
+    });
+
+    let wk_tmp = TempDir::new().unwrap();
+    let pub_dir = wk_tmp.path().join("pub");
+    let priv_dir = wk_tmp.path().join("priv");
+    std::fs::create_dir_all(&pub_dir).unwrap();
+    std::fs::create_dir_all(&priv_dir).unwrap();
+    std::fs::write(pub_dir.join("visible.txt"), "shared-ok").unwrap();
+    std::fs::write(priv_dir.join("secret.txt"), "never-exposed").unwrap();
+
+    let mut wk_cfg = Config::default();
+    wk_cfg.cluster.enabled = true;
+    wk_cfg.cluster.lan_discovery = false;
+    wk_cfg.cluster.node_id = "worker-two".to_string();
+    wk_cfg.cluster.node_alias = "Worker Two".to_string();
+    wk_cfg.workspaces = vec![
+        WorkspaceProfile {
+            id: "shared-repo".to_string(),
+            alias: "My Shared Repo".to_string(), // Human alias with spaces != slug id!
+            path: pub_dir,
+            mode: SecurityMode::ReadOnly,
+            require_git_repo_for_write: false,
+        },
+        WorkspaceProfile {
+            id: "private-vault".to_string(),
+            alias: "Private Vault".to_string(),
+            path: priv_dir,
+            mode: SecurityMode::Full,
+            require_git_repo_for_write: false,
+        },
+    ];
+
+    let wk_reg = Arc::new(ToolRegistry::from_config(&wk_cfg, Arc::new(FileMutationQueue::new())).unwrap());
+    let (wk_id, _) = NodeIdentity::from_pkcs8_b64_or_generate(None).unwrap();
+    let wk_cluster = ClusterManager::new(
+        &wk_cfg,
+        Arc::new(wk_id),
+        &[],
+        wk_reg.clone(),
+        Arc::new(AuditLogger::new(None)),
+    );
+
+    let ws_url = format!("ws://{gw_addr}/cluster/tunnel");
+    let ticket = gw_cluster
+        .mint_enrollment_ticket(120, Some(&ws_url), Some(SecurityMode::Full))
+        .unwrap();
+
+    // Expose ONLY by human alias `"My Shared Repo"` (NOT `"shared-repo"` id!)
+    let _ = wk_cluster
+        .add_upstream_from_ticket(
+            &ticket.join_uri,
+            Some("GW"),
+            vec!["My Shared Repo".to_string()],
+        )
+        .unwrap();
+
+    for _ in 0..50 {
+        if gw_cluster
+            .snapshot()
+            .workers
+            .iter()
+            .any(|w| w.node_id == "worker-two" && w.online)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // Verify ONLY `shared-repo` is advertised to Gateway (`private-vault` stays hidden!)
+    let wk_snap = gw_cluster
+        .snapshot()
+        .workers
+        .into_iter()
+        .find(|w| w.node_id == "worker-two")
+        .unwrap();
+    assert_eq!(wk_snap.workspaces.len(), 1);
+    assert_eq!(wk_snap.workspaces[0].id, "shared-repo");
+
+    // Verify reading via `node="worker-two", workspace="My Shared Repo"` succeeds end-to-end!
+    let outcome = gw_reg
+        .call_detailed_with_context(
+            "read",
+            json!({
+                "node": "worker-two",
+                "workspace": "My Shared Repo",
+                "path": "visible.txt"
+            }),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.audit_status, "ok");
+
+    // Verify directly forging a tunnel RPC for `private-vault` is blocked by Worker sovereignty!
+    let (forged_out, _) = gw_cluster
+        .call_remote_tool(
+            "worker-two",
+            "read",
+            json!({
+                "workspace": "private-vault",
+                "path": "secret.txt"
+            }),
+            None,
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(forged_out.audit_status, "denied");
+
+    // Verify directly forging a `bash` tunnel RPC on `shared-repo` (which is ReadOnly on Worker, even though Gateway ceiling is Full!) is blocked locally by Worker!
+    let (forged_bash, _) = gw_cluster
+        .call_remote_tool(
+            "worker-two",
+            "bash",
+            json!({
+                "workspace": "shared-repo",
+                "command": "echo should-not-run"
+            }),
+            None,
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(forged_bash.audit_status, "denied");
+
+    wk_cluster.stop_background_tasks();
+    let _ = stop_tx.send(());
+}
+
+#[tokio::test]
+async fn three_node_peer_mesh_split_bind_remote_oauth_and_node_approval_e2e() {
+    use axum::extract::ConnectInfo;
+    use std::net::SocketAddr;
+    use std::time::Duration;
+    use waldo::cluster::ClusterManager;
+    use waldo::cluster::crypto::NodeIdentity;
+    use waldo::cluster::protocol::RemoteAdminAction;
+    use waldo::config::{Config, WorkspaceProfile};
+    use waldo::mcp::http::{build_cluster_only_router, build_mcp_only_router};
+
+    // =========================================================================
+    // 1. Node A: Headless Public VPS MCP Hub
+    //    - `mcp_enabled = true`, `expose_local_workspaces = false` (zero VPS host files exposed!)
+    //    - `management_enabled = false` (delegates all approvals to remote Management Node)
+    //    - Split dual-listener: public MCP/OAuth port vs private VPN/mesh Cluster port
+    // =========================================================================
+    let pub_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pub_addr = pub_listener.local_addr().unwrap();
+    let priv_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let priv_addr = priv_listener.local_addr().unwrap();
+
+    let mut vps_cfg = Config::default();
+    vps_cfg.server.mcp_enabled = true;
+    vps_cfg.server.bind = pub_addr.to_string();
+    vps_cfg.server.expose_local_workspaces = false;
+    vps_cfg.workspaces.clear();
+    vps_cfg.security.allowed_roots.clear();
+    vps_cfg.oauth.enabled = true;
+    vps_cfg.oauth.allow_dynamic_registration = true;
+    vps_cfg.oauth.public_url = Some(format!("http://{pub_addr}"));
+    vps_cfg.cluster.enabled = true;
+    vps_cfg.cluster.node_id = "vps-mcp".to_string();
+    vps_cfg.cluster.node_alias = "Public-VPS-MCP".to_string();
+    vps_cfg.cluster.management_enabled = false;
+    vps_cfg.cluster.accept_workers = true;
+    vps_cfg.cluster.lan_discovery = false;
+    vps_cfg.cluster.cluster_bind = Some(priv_addr.to_string());
+    vps_cfg.cluster.cluster_allow_cidrs = vec!["127.0.0.0/8".to_string()];
+    vps_cfg.validate().unwrap();
+
+    let vps_reg =
+        Arc::new(ToolRegistry::from_config(&vps_cfg, Arc::new(FileMutationQueue::new())).unwrap());
+    let vps_audit = Arc::new(AuditLogger::new(None));
+    let (vps_id, _) = NodeIdentity::from_pkcs8_b64_or_generate(None).unwrap();
+    let vps_cluster = ClusterManager::new(
+        &vps_cfg,
+        Arc::new(vps_id),
+        &[],
+        vps_reg.clone(),
+        vps_audit.clone(),
+    );
+    vps_reg.attach_cluster(Arc::downgrade(&vps_cluster));
+    let vps_oauth = OAuthService::new(&vps_cfg.oauth, None, None, SecurityMode::ReadOnly, vec![]);
+    vps_cluster.attach_oauth(Some(vps_oauth.clone()));
+    let vps_dispatcher = Arc::new(McpDispatcher::new(vps_reg.clone(), vps_audit));
+
+    let vps_pub_app = build_mcp_only_router(HttpState {
+        dispatcher: vps_dispatcher.clone(),
+        auth_token: None,
+        oauth: Some(vps_oauth.clone()),
+        security_mode: SecurityMode::ReadOnly,
+        sessions: SessionStore::new(),
+    });
+    let vps_priv_app = build_cluster_only_router(vps_cluster.clone());
+
+    // 1a. Verify split-listener physical isolation: `/cluster/tunnel` is NOT mounted on public MCP listener!
+    let pub_tunnel_probe = vps_pub_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/cluster/tunnel")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pub_tunnel_probe.status(), StatusCode::NOT_FOUND);
+
+    // 1b. Verify CIDR guard on private cluster listener blocks non-whitelisted IPs (`203.0.113.5`)!
+    let mut blocked_cidr_req = Request::builder()
+        .method("GET")
+        .uri("/cluster/tunnel")
+        .header("connection", "upgrade")
+        .header("upgrade", "websocket")
+        .header("sec-websocket-version", "13")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .body(Body::empty())
+        .unwrap();
+    blocked_cidr_req
+        .extensions_mut()
+        .insert(ConnectInfo("203.0.113.5:41234".parse::<SocketAddr>().unwrap()));
+    let blocked_cidr_resp = vps_priv_app.clone().oneshot(blocked_cidr_req).await.unwrap();
+    assert_eq!(blocked_cidr_resp.status(), StatusCode::FORBIDDEN);
+
+    // 1c. Verify Enrollment Lockdown: while `management_enabled = false` and 0 Managers are paired,
+    // dynamic OAuth registration on the VPS is locked (`403 Forbidden`)!
+    let locked_reg = vps_pub_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/register")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "client_name": "Stranger-Bot",
+                        "redirect_uris": ["https://example.com/cb"],
+                        "token_endpoint_auth_method": "none"
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(locked_reg.status(), StatusCode::FORBIDDEN);
+
+    let (stop_pub_tx, stop_pub_rx) = tokio::sync::oneshot::channel::<()>();
+    let (stop_priv_tx, stop_priv_rx) = tokio::sync::oneshot::channel::<()>();
+    let pub_srv = vps_pub_app.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            pub_listener,
+            pub_srv.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = stop_pub_rx.await;
+        })
+        .await;
+    });
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            priv_listener,
+            vps_priv_app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = stop_priv_rx.await;
+        })
+        .await;
+    });
+
+    // =========================================================================
+    // 2. Node C: Ubuntu Laptop (GUI Management Node + Peer Worker, 0 inbound ports)
+    // =========================================================================
+    let laptop_tmp = TempDir::new().unwrap();
+    std::fs::write(laptop_tmp.path().join("notes.md"), "ubuntu-laptop-workspace").unwrap();
+
+    let mut laptop_cfg = Config::default();
+    laptop_cfg.server.mcp_enabled = false;
+    laptop_cfg.cluster.enabled = true;
+    laptop_cfg.cluster.management_enabled = true;
+    laptop_cfg.cluster.accept_workers = false;
+    laptop_cfg.cluster.lan_discovery = false;
+    laptop_cfg.cluster.node_id = "ubuntu-laptop".to_string();
+    laptop_cfg.cluster.node_alias = "Ubuntu-Laptop".to_string();
+    laptop_cfg.workspaces = vec![WorkspaceProfile {
+        id: "laptop-ws".to_string(),
+        alias: "Laptop Workspace".to_string(),
+        path: laptop_tmp.path().to_path_buf(),
+        mode: SecurityMode::WorkspaceWrite,
+        require_git_repo_for_write: false,
+    }];
+
+    let laptop_reg = Arc::new(
+        ToolRegistry::from_config(&laptop_cfg, Arc::new(FileMutationQueue::new())).unwrap(),
+    );
+    let (laptop_id, _) = NodeIdentity::from_pkcs8_b64_or_generate(None).unwrap();
+    let laptop_cluster = ClusterManager::new(
+        &laptop_cfg,
+        Arc::new(laptop_id),
+        &[],
+        laptop_reg,
+        Arc::new(AuditLogger::new(None)),
+    );
+
+    // Bootstrap Ubuntu Laptop as trusted Management Node on VPS
+    let mgmt_ticket = vps_cluster
+        .mint_enrollment_ticket_with_options(
+            300,
+            Some(&format!("ws://{priv_addr}/cluster/tunnel")),
+            Some(SecurityMode::WorkspaceWrite),
+            true,
+        )
+        .unwrap();
+    assert!(mgmt_ticket.grant_management);
+
+    let _ = laptop_cluster
+        .add_upstream_from_ticket(&mgmt_ticket.join_uri, Some("VPS-Hub"), vec![])
+        .unwrap();
+
+    for _ in 0..60 {
+        if !laptop_cluster.snapshot().managed_hubs.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert_eq!(laptop_cluster.snapshot().managed_hubs.len(), 1);
+    assert!(vps_cluster.has_trusted_managers());
+    assert!(vps_oauth.is_enrollment_open());
+
+    // =========================================================================
+    // 3. Node B: Intranet Server (Headless Pure Peer Worker, 0 inbound ports)
+    //    - Ubuntu Laptop remotely mints a worker invite on VPS!
+    //    - Intranet Server joins VPS -> Ubuntu Laptop receives SAS Airlock & signs approval!
+    // =========================================================================
+    let (_, minted_uri_opt, _) = laptop_cluster
+        .send_remote_admin_action(
+            "VPS-Hub",
+            RemoteAdminAction::MintEnrollmentTicket {
+                ttl_secs: 300,
+                grant_management: false,
+            },
+        )
+        .await
+        .unwrap();
+    let worker_join_uri = minted_uri_opt.expect("remote invite URI minted on VPS");
+
+    let intra_tmp = TempDir::new().unwrap();
+    std::fs::write(intra_tmp.path().join("service.rs"), "fn main() { /* intranet */ }").unwrap();
+
+    let mut intra_cfg = Config::default();
+    intra_cfg.server.mcp_enabled = false;
+    intra_cfg.cluster.enabled = true;
+    intra_cfg.cluster.management_enabled = false;
+    intra_cfg.cluster.accept_workers = false;
+    intra_cfg.cluster.lan_discovery = false;
+    intra_cfg.cluster.node_id = "intranet-srv".to_string();
+    intra_cfg.cluster.node_alias = "Intranet-Server".to_string();
+    intra_cfg.workspaces = vec![WorkspaceProfile {
+        id: "backend".to_string(),
+        alias: "Intranet Backend".to_string(),
+        path: intra_tmp.path().to_path_buf(),
+        mode: SecurityMode::WorkspaceWrite,
+        require_git_repo_for_write: false,
+    }];
+
+    let intra_reg = Arc::new(
+        ToolRegistry::from_config(&intra_cfg, Arc::new(FileMutationQueue::new())).unwrap(),
+    );
+    let (intra_id, _) = NodeIdentity::from_pkcs8_b64_or_generate(None).unwrap();
+    let intra_cluster = ClusterManager::new(
+        &intra_cfg,
+        Arc::new(intra_id),
+        &[],
+        intra_reg,
+        Arc::new(AuditLogger::new(None)),
+    );
+
+    let _ = intra_cluster
+        .add_upstream_from_ticket(&worker_join_uri, Some("VPS-Hub"), vec![])
+        .unwrap();
+
+    // Wait for Intranet Server's SAS Airlock to appear on Ubuntu Laptop's synchronized Hub snapshot!
+    let mut synced_sas = None;
+    for _ in 0..60 {
+        let lsnap = laptop_cluster.snapshot();
+        if let Some(pa) = lsnap
+            .managed_hubs
+            .first()
+            .and_then(|h| h.pending_airlocks.first())
+        {
+            synced_sas = Some(pa.sas_code.clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let sas_code = synced_sas.expect("SAS Airlock pushed over reverse tunnel to Ubuntu Laptop");
+
+    // Ubuntu Laptop signs & approves Intranet Server's pairing remotely!
+    laptop_cluster
+        .send_remote_admin_action(
+            "VPS-Hub",
+            RemoteAdminAction::ApproveNodeAirlock {
+                target: sas_code,
+                max_ceiling: SecurityMode::WorkspaceWrite,
+                grant_management: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Wait for Peer Directory (PEX) on Ubuntu Laptop to show BOTH `ubuntu-laptop` and `intranet-srv` online!
+    for _ in 0..60 {
+        let lsnap = laptop_cluster.snapshot();
+        let online_peers = lsnap
+            .managed_hubs
+            .first()
+            .map(|h| h.peers.iter().filter(|p| p.online).count())
+            .unwrap_or(0);
+        if online_peers == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert_eq!(
+        laptop_cluster.snapshot().managed_hubs[0]
+            .peers
+            .iter()
+            .filter(|p| p.online)
+            .count(),
+        2
+    );
+
+    // =========================================================================
+    // 4. Remote MCP OAuth 2.1 Approval Flow (Public AI Agent -> VPS -> Ubuntu Laptop Approval)
+    // =========================================================================
+    let reg_resp = vps_pub_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/register")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "client_name": "Claude-Remote",
+                        "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"],
+                        "token_endpoint_auth_method": "none"
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reg_resp.status(), StatusCode::CREATED);
+    let reg_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(reg_resp.into_body(), 16 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let client_id = reg_json["client_id"].as_str().unwrap().to_string();
+
+    let verifier = "pkce_verifier_secret_string_for_three_node_mesh_e2e_test_12345";
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let auth_uri = format!(
+        "/oauth/authorize?response_type=code&client_id={client_id}&redirect_uri={}&code_challenge={challenge}&code_challenge_method=S256&state=xyz123",
+        urlencoding_simple("https://claude.ai/api/mcp/auth_callback")
+    );
+    let auth_get_resp = vps_pub_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(&auth_uri)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(auth_get_resp.status(), StatusCode::OK);
+
+    // Wait for pending OAuth 2.1 request to arrive on Ubuntu Laptop over reverse E2EE tunnel!
+    let mut remote_oauth_req = None;
+    for _ in 0..60 {
+        let lsnap = laptop_cluster.snapshot();
+        if let Some(po) = lsnap
+            .managed_hubs
+            .first()
+            .and_then(|h| h.pending_oauth_consents.first())
+            .cloned()
+        {
+            remote_oauth_req = Some(po);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let po = remote_oauth_req.expect("OAuth 2.1 pending request pushed to Ubuntu Laptop");
+    assert_eq!(po.client_name.as_deref(), Some("Claude-Remote"));
+
+    // Ubuntu Laptop signs & approves OAuth 2.1 consent by pairing_code!
+    laptop_cluster
+        .send_remote_admin_action(
+            "VPS-Hub",
+            RemoteAdminAction::ApproveOAuthConsent {
+                target: po.pairing_code.clone(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Poll `/oauth/authorize/poll` on VPS to retrieve authorization code redirect
+    let poll_resp = vps_pub_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/oauth/authorize/poll?nonce={}", po.nonce))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let poll_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(poll_resp.into_body(), 16 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(poll_json["status"], "redirect");
+    assert_eq!(poll_json["decision"], "approved");
+    let redirect_loc = poll_json["location"].as_str().unwrap();
+    let parsed_loc = url::Url::parse(redirect_loc).unwrap();
+    let auth_code = parsed_loc
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .map(|(_, v)| v.to_string())
+        .unwrap();
+
+    // Exchange authorization code + PKCE verifier for Bearer access token on VPS
+    let tok_body = format!(
+        "grant_type=authorization_code&code={auth_code}&client_id={client_id}&redirect_uri={}&code_verifier={verifier}",
+        urlencoding_simple("https://claude.ai/api/mcp/auth_callback")
+    );
+    let tok_resp = vps_pub_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/token")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(tok_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tok_resp.status(), StatusCode::OK);
+    let tok_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(tok_resp.into_body(), 16 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let access_token = tok_json["access_token"].as_str().unwrap().to_string();
+
+    // =========================================================================
+    // 5. Agent calls `/mcp` on Public VPS -> operates Intranet Server & Ubuntu Laptop
+    //    while VPS host filesystem itself (`local`) is 100% hidden!
+    // =========================================================================
+    let call_mcp = |app: axum::Router, token: String, payload: Value| async move {
+        app.oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("host", pub_addr.to_string())
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    };
+
+    let nodes_resp = call_mcp(
+        vps_pub_app.clone(),
+        access_token.clone(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "list_nodes", "arguments": {} }
+        }),
+    )
+    .await;
+    assert_eq!(nodes_resp.status(), StatusCode::OK);
+    let nodes_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(nodes_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let nodes_text = nodes_body["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(nodes_text.contains("intranet-srv"));
+    assert!(nodes_text.contains("ubuntu-laptop"));
+    assert!(
+        !nodes_text.contains("\"nodeId\": \"local\""),
+        "VPS local host node must not be exposed when expose_local_workspaces=false"
+    );
+
+    // Read file from Intranet Server over reverse E2EE tunnel
+    let read_intra_resp = call_mcp(
+        vps_pub_app.clone(),
+        access_token.clone(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "read",
+                "arguments": {
+                    "node": "intranet-srv",
+                    "workspace": "backend",
+                    "path": "service.rs"
+                }
+            }
+        }),
+    )
+    .await;
+    let read_intra_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(read_intra_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        read_intra_json["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("intranet")
+    );
+
+    // Read file from Ubuntu Laptop over reverse E2EE tunnel
+    let read_laptop_resp = call_mcp(
+        vps_pub_app.clone(),
+        access_token.clone(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "read",
+                "arguments": {
+                    "node": "ubuntu-laptop",
+                    "workspace": "laptop-ws",
+                    "path": "notes.md"
+                }
+            }
+        }),
+    )
+    .await;
+    let read_laptop_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(read_laptop_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        read_laptop_json["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("ubuntu-laptop-workspace")
+    );
+
+    // Hot-disable `mcp_server` -> `/mcp` returns 503 Service Unavailable while tunnels remain up!
+    vps_dispatcher.set_mcp_enabled(false);
+    let paused_resp = call_mcp(
+        vps_pub_app.clone(),
+        access_token.clone(),
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}),
+    )
+    .await;
+    assert_eq!(paused_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    vps_dispatcher.set_mcp_enabled(true);
+
+    // Remote OAuth token revocation from Ubuntu Laptop immediately invalidates Agent's Bearer token!
+    laptop_cluster
+        .send_remote_admin_action(
+            "VPS-Hub",
+            RemoteAdminAction::RevokeOAuthClientTokens {
+                client_id: client_id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let revoked_resp = call_mcp(
+        vps_pub_app.clone(),
+        access_token,
+        json!({"jsonrpc": "2.0", "id": 5, "method": "tools/list"}),
+    )
+    .await;
+    assert_eq!(revoked_resp.status(), StatusCode::UNAUTHORIZED);
+
+    intra_cluster.stop_background_tasks();
+    laptop_cluster.stop_background_tasks();
+    vps_cluster.stop_background_tasks();
+    let _ = stop_pub_tx.send(());
+    let _ = stop_priv_tx.send(());
+}
+
+#[tokio::test]
+async fn review_round3_security_reusability_and_state_consistency_regressions() {
+    use std::net::SocketAddr;
+    use std::time::Duration;
+    use waldo::cluster::crypto::NodeIdentity;
+    use waldo::cluster::{ClusterManager, UpstreamPhase};
+    use waldo::config::{Config, WorkspaceProfile};
+    use waldo::mcp::http::build_cluster_only_router;
+
+    // -------------------------------------------------------------------------
+    // 1. `expose_local_workspaces = false` drops stale `local` bindings, hides
+    //    `local` node queries, and isolates `security_mode()` from local Full ws.
+    // -------------------------------------------------------------------------
+    let tmp = TempDir::new().unwrap();
+    let ws_dir = tmp.path().join("local-repo");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    std::fs::write(ws_dir.join("a.txt"), "secret-host-file").unwrap();
+
+    let mut cfg = Config::default();
+    cfg.server.expose_local_workspaces = true;
+    cfg.workspaces = vec![WorkspaceProfile {
+        id: "local-repo".to_string(),
+        alias: "LocalRepo".to_string(),
+        path: ws_dir.clone(),
+        mode: SecurityMode::Full,
+        require_git_repo_for_write: false,
+    }];
+    cfg.ensure_workspaces_populated();
+
+    let reg = ToolRegistry::from_config(&cfg, Arc::new(FileMutationQueue::new())).unwrap();
+    assert_eq!(reg.security_mode(), SecurityMode::Full);
+    let sel_ok = reg
+        .call_detailed_with_context(
+            "select_workspace",
+            json!({"node": "local", "workspace": "local-repo"}),
+            Some("sess-1"),
+            Some("client-a"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sel_ok.audit_status, "ok");
+    assert!(reg.session_coordinate("sess-1").is_some());
+    assert!(reg.client_fallback_coordinate("client-a").is_some());
+
+    // Hot-toggle `expose_local_workspaces = false` -> clears `local` session & fallback bindings,
+    // drops effective MCP `security_mode()` to `ReadOnly`, and treats `node: "local"` as unknown!
+    cfg.server.expose_local_workspaces = false;
+    reg.reload_from_config(&cfg).unwrap();
+    assert_eq!(reg.security_mode(), SecurityMode::ReadOnly);
+    assert!(reg.session_coordinate("sess-1").is_none());
+    assert!(reg.client_fallback_coordinate("client-a").is_none());
+
+    let probe_local = reg
+        .call_detailed_with_context(
+            "read",
+            json!({"node": "local", "workspace": "local-repo", "path": "a.txt"}),
+            Some("sess-1"),
+            Some("client-a"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(probe_local.audit_status, "denied");
+    assert!(first_text(&probe_local.output).contains("No workspaces are currently available"));
+
+    // Yet Worker-side `call_local_only_with_context` continues serving exposed worker workspaces!
+    let worker_local = reg
+        .call_local_only_with_context(
+            "read",
+            json!({"workspace": "local-repo", "path": "a.txt"}),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(worker_local.audit_status, "ok");
+    assert!(first_text(&worker_local.output).contains("secret-host-file"));
+
+    // -------------------------------------------------------------------------
+    // 2. Delegated OAuth Hub (`local_management_enabled = false`) omits CLI
+    //    `<details>` form from HTML and blocks web pairing_code self-approval.
+    // -------------------------------------------------------------------------
+    let oauth_cfg = OAuthConfig {
+        enabled: true,
+        client_id: Some("delegated-client".to_string()),
+        ..OAuthConfig::default()
+    };
+    let oauth_svc = OAuthService::new(&oauth_cfg, None, None, SecurityMode::ReadOnly, vec![]);
+    oauth_svc.set_local_management_enabled(false);
+    oauth_svc.set_enrollment_open(true);
+
+    let app = build_router(HttpState {
+        dispatcher: Arc::new(McpDispatcher::new(
+            Arc::new(reg),
+            Arc::new(AuditLogger::new(None)),
+        )),
+        auth_token: None,
+        oauth: Some(oauth_svc.clone()),
+        security_mode: SecurityMode::ReadOnly,
+        sessions: SessionStore::new(),
+    });
+    let verifier = "v".repeat(48);
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let get_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/oauth/authorize?response_type=code&client_id=delegated-client&redirect_uri={}&code_challenge={challenge}&code_challenge_method=S256",
+                    urlencoding_simple("https://example.com/cb")
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let html = String::from_utf8(
+        axum::body::to_bytes(get_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        !html.contains("<input id=\"w-cli-input\"") && !html.contains("<details"),
+        "Delegated Hub with local_management_enabled=false must not render terminal token form"
+    );
+
+    // -------------------------------------------------------------------------
+    // 3. `ActiveInviteInfo.grant_management` never cross-contaminates across
+    //    invites, and an already-paired non-manager worker presenting a
+    //    non-pre-approved `grant_management` ticket MUST enter SAS Airlock!
+    // -------------------------------------------------------------------------
+    let hub_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hub_addr = hub_listener.local_addr().unwrap();
+    let mut hub_cfg = Config::default();
+    hub_cfg.server.expose_local_workspaces = false;
+    hub_cfg.workspaces.clear();
+    hub_cfg.security.allowed_roots.clear();
+    hub_cfg.cluster.node_id = "hub".to_string();
+    hub_cfg.cluster.node_alias = "Hub".to_string();
+    hub_cfg.cluster.lan_discovery = false;
+    hub_cfg.cluster.cluster_bind = Some(hub_addr.to_string());
+
+    let hub_reg =
+        Arc::new(ToolRegistry::from_config(&hub_cfg, Arc::new(FileMutationQueue::new())).unwrap());
+    let (hub_id, _) = NodeIdentity::from_pkcs8_b64_or_generate(None).unwrap();
+    let hub_cluster = ClusterManager::new(
+        &hub_cfg,
+        Arc::new(hub_id),
+        &[],
+        hub_reg.clone(),
+        Arc::new(AuditLogger::new(None)),
+    );
+    hub_reg.attach_cluster(Arc::downgrade(&hub_cluster));
+
+    // Mint a manager invite, then a regular worker invite -> `active_invite.grant_management` MUST be false!
+    let _mgmt_inv = hub_cluster
+        .mint_enrollment_ticket_with_options(300, None, None, true)
+        .unwrap();
+    assert!(
+        hub_cluster.snapshot().active_invite.unwrap().grant_management
+    );
+    let normal_inv = hub_cluster
+        .mint_enrollment_ticket_with_options(300, None, Some(SecurityMode::ReadOnly), false)
+        .unwrap();
+    let normal_ui_inv = hub_cluster
+        .mint_enrollment_ticket_with_options(300, None, None, false)
+        .unwrap();
+    assert_eq!(
+        hub_cluster
+            .snapshot()
+            .active_invite
+            .as_ref()
+            .unwrap()
+            .join_uri,
+        normal_ui_inv.join_uri
+    );
+    assert!(
+        !hub_cluster.snapshot().active_invite.unwrap().grant_management
+    );
+
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let hub_app = build_cluster_only_router(hub_cluster.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            hub_listener,
+            hub_app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async {
+            let _ = stop_rx.await;
+        })
+        .await;
+    });
+
+    // Connect a normal worker using pre-approved `normal_inv` (`is_manager == false`)
+    let mut wk_cfg = Config {
+        workspaces: vec![WorkspaceProfile {
+            id: "w1".to_string(),
+            alias: "W1".to_string(),
+            path: ws_dir,
+            mode: SecurityMode::ReadOnly,
+            require_git_repo_for_write: false,
+        }],
+        ..Config::default()
+    };
+    wk_cfg.ensure_workspaces_populated();
+    wk_cfg.cluster.node_id = "peer-one".to_string();
+    wk_cfg.cluster.node_alias = "PeerOne".to_string();
+    wk_cfg.cluster.lan_discovery = false;
+    let wk_reg =
+        Arc::new(ToolRegistry::from_config(&wk_cfg, Arc::new(FileMutationQueue::new())).unwrap());
+    let (wk_id, _) = NodeIdentity::from_pkcs8_b64_or_generate(None).unwrap();
+    let wk_cluster = ClusterManager::new(
+        &wk_cfg,
+        Arc::new(wk_id),
+        &[],
+        wk_reg,
+        Arc::new(AuditLogger::new(None)),
+    );
+    wk_cluster
+        .add_upstream_from_ticket(&normal_inv.join_uri, Some("Hub"), vec!["w1".to_string()])
+        .unwrap();
+
+    for _ in 0..80 {
+        if hub_cluster
+            .workers_snapshot()
+            .iter()
+            .any(|w| w.node_id == "peer-one" && w.online && !w.is_manager)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        hub_cluster
+            .workers_snapshot()
+            .iter()
+            .any(|w| w.node_id == "peer-one" && !w.is_manager)
+    );
+
+    // Now mint a NON-pre-approved `grant_management = true` ticket (`--grant-management` WITHOUT `--pre-approve`)
+    // and have the ALREADY-trusted `peer-one` attempt to claim it: MUST stop in SAS Airlock (NOT auto-promote!).
+    let non_pre_mgmt_inv = hub_cluster
+        .mint_enrollment_ticket_with_options(300, None, None, true)
+        .unwrap();
+    wk_cluster
+        .add_upstream_from_ticket(
+            &non_pre_mgmt_inv.join_uri,
+            Some("Hub"),
+            vec!["w1".to_string()],
+        )
+        .unwrap();
+
+    let mut saw_airlock = false;
+    for _ in 0..80 {
+        let snap = hub_cluster.snapshot();
+        if snap
+            .pending_airlocks
+            .iter()
+            .any(|a| a.grant_management_requested)
+        {
+            saw_airlock = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        saw_airlock,
+        "Already-trusted non-manager worker MUST enter SAS Airlock for non-pre-approved manager elevation"
+    );
+    assert!(
+        !hub_cluster.workers_snapshot()[0].is_manager,
+        "Worker must NOT gain manager role before human SAS Airlock approval"
+    );
+    assert!(matches!(
+        wk_cluster.snapshot().upstreams[0].phase,
+        UpstreamPhase::WaitingSasApproval { .. }
+    ));
+
+    // Once approved in SAS Airlock, `peer-one` is promoted in-place (preserving `node_id == "peer-one"`!)
+    let sas = hub_cluster.snapshot().pending_airlocks[0].sas_code.clone();
+    hub_cluster
+        .approve_pending_airlock_with_role(&sas, SecurityMode::WorkspaceWrite, true)
+        .unwrap();
+    for _ in 0..80 {
+        let workers = hub_cluster.workers_snapshot();
+        if workers.len() == 1 && workers[0].node_id == "peer-one" && workers[0].is_manager && workers[0].online {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let final_workers = hub_cluster.workers_snapshot();
+    assert_eq!(final_workers.len(), 1);
+    assert_eq!(final_workers[0].node_id, "peer-one");
+    assert!(final_workers[0].is_manager);
+
+    wk_cluster.stop_background_tasks();
+    hub_cluster.stop_background_tasks();
+    let _ = stop_tx.send(());
+}
+
+fn urlencoding_simple(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 16);
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }

@@ -260,10 +260,22 @@ pub struct HttpState {
 }
 
 pub fn build_router(state: HttpState) -> Router {
-    build_router_with_rate_limits(
+    build_router_with_options(
         state,
         DEFAULT_MCP_RATE_LIMIT_PER_WINDOW,
         DEFAULT_OAUTH_RATE_LIMIT_PER_WINDOW,
+        true,
+    )
+}
+
+/// Build an MCP + OAuth HTTP router WITHOUT mounting public `/cluster/tunnel` or `/cluster/lan-knock`
+/// (used when `cluster.cluster_bind` isolates peer mesh traffic onto a dedicated private/VPN port).
+pub fn build_mcp_only_router(state: HttpState) -> Router {
+    build_router_with_options(
+        state,
+        DEFAULT_MCP_RATE_LIMIT_PER_WINDOW,
+        DEFAULT_OAUTH_RATE_LIMIT_PER_WINDOW,
+        false,
     )
 }
 
@@ -271,6 +283,114 @@ pub fn build_router_with_rate_limits(
     state: HttpState,
     mcp_max_per_10s: u32,
     oauth_max_per_10s: u32,
+) -> Router {
+    build_router_with_options(state, mcp_max_per_10s, oauth_max_per_10s, true)
+}
+
+fn build_cluster_routes(
+    cluster: Arc<crate::cluster::ClusterManager>,
+    include_public_tunnel: bool,
+    oauth_max_per_10s: u32,
+) -> Router {
+    let mut router = Router::new();
+    if include_public_tunnel {
+        let cluster_limiter = EndpointRateLimiter::new(oauth_max_per_10s, RATE_LIMIT_WINDOW_MS);
+        let cluster_public_routes = Router::new()
+            .route(
+                "/cluster/tunnel",
+                get(crate::cluster::cluster_tunnel_ws_handler),
+            )
+            .route(
+                "/cluster/lan-knock",
+                post(crate::cluster::cluster_lan_knock_handler),
+            )
+            .route_layer(middleware::from_fn_with_state(
+                cluster_limiter,
+                rate_limit_middleware,
+            ))
+            .route_layer(middleware::from_fn_with_state(
+                cluster.clone(),
+                crate::cluster::cluster_cidr_guard_middleware,
+            ))
+            .with_state(cluster.clone());
+        router = router.merge(cluster_public_routes);
+    }
+
+    // Separate rate-limit bucket for loopback-only `0600`-authenticated local CLI admin routes
+    // so external traffic flooding `/cluster/tunnel` can never starve local `waldo node`/`waldo oauth` commands.
+    let local_admin_limiter =
+        EndpointRateLimiter::new(oauth_max_per_10s.max(120), RATE_LIMIT_WINDOW_MS);
+    let cluster_admin_routes = Router::new()
+        .route(
+            "/cluster/local-admin/status",
+            get(crate::cluster::cluster_local_admin_status_handler),
+        )
+        .route(
+            "/cluster/local-admin/invite",
+            post(crate::cluster::cluster_local_admin_invite_handler),
+        )
+        .route(
+            "/cluster/local-admin/airlock",
+            post(crate::cluster::cluster_local_admin_airlock_handler),
+        )
+        .route(
+            "/cluster/local-admin/knock",
+            post(crate::cluster::cluster_local_admin_knock_handler),
+        )
+        .route(
+            "/cluster/local-admin/revoke",
+            post(crate::cluster::cluster_local_admin_revoke_handler),
+        )
+        .route(
+            "/cluster/local-admin/oauth-decision",
+            post(crate::cluster::cluster_local_admin_oauth_decision_handler),
+        )
+        .route(
+            "/cluster/local-admin/oauth-revoke",
+            post(crate::cluster::cluster_local_admin_oauth_revoke_handler),
+        )
+        .route(
+            "/cluster/local-admin/remote-hub",
+            post(crate::cluster::cluster_local_admin_remote_hub_handler),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            local_admin_limiter,
+            rate_limit_middleware,
+        ))
+        .with_state(cluster);
+
+    router.merge(cluster_admin_routes)
+}
+
+/// Build a dedicated Cluster-only router (no `/mcp` or `/oauth/*`) for `cluster.cluster_bind`
+/// or nodes running with `mcp_enabled = false` + `management_enabled = true`.
+pub fn build_cluster_only_router(cluster: Arc<crate::cluster::ClusterManager>) -> Router {
+    Router::new()
+        .route(
+            "/health",
+            get(|| async {
+                Json(json!({
+                    "status": "ok",
+                    "name": "waldo",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "surface": "cluster"
+                }))
+            }),
+        )
+        .merge(build_cluster_routes(
+            cluster,
+            true,
+            DEFAULT_OAUTH_RATE_LIMIT_PER_WINDOW,
+        ))
+        .layer(DefaultBodyLimit::max(MAX_MCP_BODY_BYTES))
+        .layer(TraceLayer::new_for_http())
+}
+
+fn build_router_with_options(
+    state: HttpState,
+    mcp_max_per_10s: u32,
+    oauth_max_per_10s: u32,
+    include_public_cluster_routes: bool,
 ) -> Router {
     let is_unauthenticated = state.auth_token.is_none() && state.oauth.is_none();
     let cors = CorsLayer::new()
@@ -305,6 +425,14 @@ pub fn build_router_with_rate_limits(
         .route("/health", get(health_handler))
         .with_state(state.clone())
         .merge(mcp_routes);
+
+    if let Some(cluster) = state.dispatcher.cluster() {
+        router = router.merge(build_cluster_routes(
+            cluster,
+            include_public_cluster_routes,
+            oauth_max_per_10s,
+        ));
+    }
 
     if let Some(oauth_service) = state.oauth {
         let oauth_limiter = EndpointRateLimiter::new(oauth_max_per_10s, RATE_LIMIT_WINDOW_MS);
@@ -355,9 +483,46 @@ pub async fn serve_http_with_shutdown<F>(bind: &str, state: HttpState, shutdown:
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
-    let oauth_enabled = state.oauth.is_some();
-    let app = build_router(state);
+    serve_router_with_shutdown(bind, build_router(state), "MCP/Cluster HTTP", shutdown).await
+}
 
+pub async fn serve_mcp_only_http_with_shutdown<F>(
+    bind: &str,
+    state: HttpState,
+    shutdown: F,
+) -> Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    serve_router_with_shutdown(bind, build_mcp_only_router(state), "MCP/OAuth HTTP", shutdown).await
+}
+
+pub async fn serve_cluster_http_with_shutdown<F>(
+    bind: &str,
+    cluster: Arc<crate::cluster::ClusterManager>,
+    shutdown: F,
+) -> Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    serve_router_with_shutdown(
+        bind,
+        build_cluster_only_router(cluster),
+        "Cluster Mesh HTTP",
+        shutdown,
+    )
+    .await
+}
+
+async fn serve_router_with_shutdown<F>(
+    bind: &str,
+    app: Router,
+    surface_label: &str,
+    shutdown: F,
+) -> Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     // Retry briefly on `AddrInUse` so non-blocking hot-restarts bind cleanly while a previous
     // graceful-shutdown listener finishes releasing its socket.
     let mut last_err = None;
@@ -384,26 +549,29 @@ where
             return Err(
                 last_err.unwrap_or_else(|| std::io::Error::other("TcpListener bind failed"))
             )
-            .with_context(|| format!("Failed to bind HTTP server on {bind}"));
+            .with_context(|| format!("Failed to bind {surface_label} server on {bind}"));
         }
     };
 
     tracing::info!(
         bind = %bind,
-        endpoint = format!("http://{bind}/mcp"),
-        oauth_enabled = oauth_enabled,
-        "Waldo MCP Streamable HTTP server listening"
+        surface = %surface_label,
+        "Waldo HTTP listener started"
     );
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown)
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await?;
     Ok(())
 }
 
 /// Public `/health` check omits sensitive tool/posture inventory unless valid credentials are supplied.
 async fn health_handler(State(state): State<HttpState>, headers: HeaderMap) -> Json<Value> {
     let _ = state.security_mode;
+    let mcp_enabled = state.dispatcher.is_mcp_enabled();
     let is_unauth_server = state.auth_token.is_none() && state.oauth.is_none();
     let authorized = !is_unauth_server && authorize_request(&headers, &state).is_ok();
     if authorized || is_unauth_server {
@@ -411,6 +579,7 @@ async fn health_handler(State(state): State<HttpState>, headers: HeaderMap) -> J
             "status": "ok",
             "name": "waldo",
             "version": env!("CARGO_PKG_VERSION"),
+            "mcpEnabled": mcp_enabled,
             "securityMode": state.dispatcher.security_mode(),
             "oauthEnabled": state.oauth.is_some(),
             "tools": state.dispatcher.tool_names()
@@ -420,12 +589,28 @@ async fn health_handler(State(state): State<HttpState>, headers: HeaderMap) -> J
             "status": "ok",
             "name": "waldo",
             "version": env!("CARGO_PKG_VERSION"),
+            "mcpEnabled": mcp_enabled,
             "oauthEnabled": state.oauth.is_some()
         }))
     }
 }
 
+fn mcp_disabled_response() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [("cache-control", "no-store")],
+        Json(json!({
+            "error": "mcp_server_disabled",
+            "error_description": "MCP Server feature is currently disabled on this peer node."
+        })),
+    )
+        .into_response()
+}
+
 async fn mcp_get_handler(State(state): State<HttpState>, headers: HeaderMap) -> Response {
+    if !state.dispatcher.is_mcp_enabled() {
+        return mcp_disabled_response();
+    }
     if let Err(resp) = validate_mcp_origin(&headers, &state) {
         return resp;
     }
@@ -450,6 +635,9 @@ async fn mcp_get_handler(State(state): State<HttpState>, headers: HeaderMap) -> 
 }
 
 async fn mcp_delete_handler(State(state): State<HttpState>, headers: HeaderMap) -> Response {
+    if !state.dispatcher.is_mcp_enabled() {
+        return mcp_disabled_response();
+    }
     if let Err(resp) = validate_mcp_origin(&headers, &state) {
         return resp;
     }
@@ -479,6 +667,9 @@ async fn mcp_post_handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if !state.dispatcher.is_mcp_enabled() {
+        return mcp_disabled_response();
+    }
     if let Err(resp) = validate_mcp_origin(&headers, &state) {
         return resp;
     }
@@ -949,7 +1140,7 @@ fn unauthorized_response(
     resp
 }
 
-async fn shutdown_signal() {
+pub async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
-    tracing::info!("Shutdown signal received, stopping Waldo MCP server");
+    tracing::info!("Shutdown signal received, stopping Waldo node");
 }

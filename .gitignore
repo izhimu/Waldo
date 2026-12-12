@@ -1,5 +1,6 @@
 /target
 Cargo.lock
+.cargo/config.toml
 waldo.toml
 *.jsonl
 .env

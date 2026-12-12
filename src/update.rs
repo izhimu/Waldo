@@ -27,8 +27,15 @@ const MAX_DOWNLOAD: u64 = 128 * 1024 * 1024;
 const MAX_EXECUTABLE: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EditionSwitch {
+    Gui,
+    Headless,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InstallFormat {
     PortableTar,
+    HeadlessTar,
     AppImage,
     Deb,
     Rpm,
@@ -38,6 +45,7 @@ impl InstallFormat {
     pub const fn label(self) -> &'static str {
         match self {
             Self::PortableTar => "Linux tar.gz",
+            Self::HeadlessTar => "Linux Headless tar.gz",
             Self::AppImage => "Linux AppImage",
             Self::Deb => "Linux DEB",
             Self::Rpm => "Linux RPM",
@@ -77,7 +85,19 @@ struct GitHubAsset {
 }
 
 impl GitHubRelease {
+    #[cfg(test)]
     fn select(self, current: &Version, os: &str, arch: &str, build: Option<&str>) -> Result<Check> {
+        self.select_with_policy(current, os, arch, build, false)
+    }
+
+    fn select_with_policy(
+        self,
+        current: &Version,
+        os: &str,
+        arch: &str,
+        build: Option<&str>,
+        allow_same_version: bool,
+    ) -> Result<Check> {
         if self.draft || self.prerelease {
             return Ok(Check::NoRelease);
         }
@@ -87,7 +107,11 @@ impl GitHubRelease {
             .and_then(|tag| Version::parse(tag).ok())
             .filter(|version| version.pre.is_empty() && version.build.is_empty())
             .context("GitHub stable release tags must use vMAJOR.MINOR.PATCH")?;
-        if version.cmp_precedence(current).is_le() {
+        if allow_same_version {
+            if version.cmp_precedence(current).is_lt() {
+                return Ok(Check::Current);
+            }
+        } else if version.cmp_precedence(current).is_le() {
             return Ok(Check::Current);
         }
 
@@ -96,6 +120,7 @@ impl GitHubRelease {
         }
         let package = format!("waldo-{version}-{os}-{arch}");
         let filename = match (os, build) {
+            ("linux", Some("headless")) => format!("{package}-headless.tar.gz"),
             ("linux", Some("deb")) => {
                 let deb_arch = match arch {
                     "x86_64" => "amd64",
@@ -107,7 +132,11 @@ impl GitHubRelease {
             ("linux", Some("rpm")) => format!("{package}.rpm"),
             ("linux", Some("appimage")) => format!("{package}.AppImage"),
             ("linux", Some("1")) => format!("{package}.tar.gz"),
+            ("macos", Some("headless")) => format!("{package}-headless.tar.gz"),
             ("macos", _) => format!("{package}.dmg"),
+            ("windows", Some("headless")) if arch == "x86_64" => {
+                format!("{package}-headless.zip")
+            }
             ("windows", _) if arch == "x86_64" => format!("{package}.zip"),
             _ => return Ok(Check::Unavailable(version)),
         };
@@ -166,10 +195,45 @@ fn client() -> Result<Client> {
 }
 
 pub fn check() -> Result<Check> {
-    check_at(&client()?, LATEST_RELEASE)
+    check_for_edition(None)
 }
 
-fn check_at(client: &Client, endpoint: &str) -> Result<Check> {
+pub fn check_for_edition(edition: Option<EditionSwitch>) -> Result<Check> {
+    let raw_build = option_env!("WALDO_RELEASE_BUILD");
+    let (effective_build, allow_same_version) = resolve_edition_build_target(raw_build, edition)?;
+    check_at(&client()?, LATEST_RELEASE, effective_build, allow_same_version)
+}
+
+pub(crate) fn resolve_edition_build_target(
+    raw_build: Option<&'static str>,
+    edition: Option<EditionSwitch>,
+) -> Result<(Option<&'static str>, bool)> {
+    match (raw_build, edition) {
+        (b, None) => Ok((b, false)),
+        (Some("headless"), Some(EditionSwitch::Gui)) => Ok((Some("1"), true)),
+        (Some("1"), Some(EditionSwitch::Headless)) => Ok((Some("headless"), true)),
+        (Some("1"), Some(EditionSwitch::Gui)) => Ok((Some("1"), false)),
+        (Some("headless"), Some(EditionSwitch::Headless)) => Ok((Some("headless"), false)),
+        (Some(pkg @ ("deb" | "rpm" | "appimage")), Some(EditionSwitch::Gui)) => {
+            Ok((Some(pkg), false))
+        }
+        (Some(pkg @ ("deb" | "rpm" | "appimage")), Some(EditionSwitch::Headless)) => {
+            bail!(
+                "Current installation ({pkg}) is a desktop package that already includes all headless commands (`waldo serve`, `waldo node ...`)."
+            )
+        }
+        (None, Some(EditionSwitch::Gui)) => Ok((Some("1"), true)),
+        (None, Some(EditionSwitch::Headless)) => Ok((Some("headless"), true)),
+        (other, _) => Ok((other, false)),
+    }
+}
+
+fn check_at(
+    client: &Client,
+    endpoint: &str,
+    target_build: Option<&str>,
+    allow_same_version: bool,
+) -> Result<Check> {
     let response = client
         .get(endpoint)
         .header(reqwest::header::ACCEPT, "application/vnd.github+json")
@@ -196,11 +260,12 @@ fn check_at(client: &Client, endpoint: &str) -> Result<Check> {
     );
     let release: GitHubRelease =
         serde_json::from_slice(&body).context("Failed to parse GitHub release metadata")?;
-    release.select(
+    release.select_with_policy(
         &Version::parse(VERSION)?,
         env::consts::OS,
         env::consts::ARCH,
-        option_env!("WALDO_RELEASE_BUILD"),
+        target_build,
+        allow_same_version,
     )
 }
 

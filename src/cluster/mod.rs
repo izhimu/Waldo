@@ -1,0 +1,4203 @@
+#![forbid(unsafe_code)]
+//! Distributed Worker Node mesh (`ClusterManager`):
+//! - Symmetric Gateway & Worker roles over single-port WebSocket E2EE tunnels (`/cluster/tunnel`)
+//! - `Ed25519` static identity + `X25519` ECDHE + `ChaCha20-Poly1305` frame encryption
+//! - Zero-cleartext-path handshake + full length-prefixed metadata signature coverage
+//! - Zero-static-secret 6-digit SAS Node Pairing Airlock, Incoming LAN Knock Airlock & single-use `waldo://join/...` tickets
+//! - Signed privacy-preserving local network multicast discovery (`239.255.87.87:18787`)
+//! - Worker local sovereignty (`EffectiveMode = min(GatewayCeiling, WorkerLocalMode)`) enforced on BOTH ends
+
+pub mod crypto;
+pub mod discovery;
+pub mod protocol;
+
+use crate::audit::AuditLogger;
+use crate::cluster::crypto::{
+    NodeIdentity, WorkerInitMeta, compute_pubkey_fingerprint, compute_transcript_hash,
+    constant_time_eq_bytes, derive_tunnel_ciphers, generate_ephemeral_x25519, sign_gateway_resp,
+    sign_remote_admin_cmd, sign_worker_init, verify_gateway_resp, verify_remote_admin_cmd,
+    verify_worker_init,
+};
+use crate::cluster::discovery::{DiscoveredLanPeer, LanDiscoveryService, LocalBeaconInfo};
+use crate::cluster::protocol::{
+    CLUSTER_PROTOCOL_VERSION, EnrollmentTicketPayload, GatewayHelloWire, HandshakeAuthMode,
+    LanKnockRequest, LocalAdminAirlockDecisionRequest, LocalAdminInviteRequest,
+    LocalAdminKnockDecisionRequest, LocalAdminOAuthDecisionRequest, LocalAdminOAuthRevokeRequest,
+    LocalAdminRemoteHubCommandRequest, LocalAdminRevokeRequest, RemoteAdminAction,
+    RemoteHubManagementSnapshot, RemoteOAuthClientDto, RemoteOAuthPendingDto, RemotePeerNodeDto,
+    RemotePendingAirlockDto, RemoteWorkspaceInfo, TunnelFrame, WorkerHelloWire,
+};
+use crate::config::{
+    ClusterConfig, Config, IpCidr, PersistedTrustedWorker, SecurityMode, UpstreamGatewayConfig,
+    WorkspaceProfile, generate_random_secret, ip_allowed_by_compiled_cidrs,
+    make_unique_workspace_id, parse_ip_cidrs,
+};
+use crate::oauth::OAuthService;
+use crate::tools::{ToolCallOutcome, ToolOutput, ToolRegistry};
+use anyhow::{Context, Result, anyhow, bail};
+use axum::Json;
+use axum::extract::ws::{Message as AxumWsMessage, WebSocket, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, FromRequestParts, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::{DateTime, Utc};
+use futures_util::{SinkExt, StreamExt};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio_tungstenite::tungstenite::Message as TungMessage;
+use url::Url;
+use uuid::Uuid;
+
+const MAX_ACTIVE_INVITES: usize = 16;
+const MAX_PENDING_AIRLOCKS: usize = 16;
+const MAX_PENDING_LAN_KNOCKS: usize = 16;
+const MAX_TRACKED_ENROLLMENT_IPS: usize = 256;
+const MAX_ENROLLMENT_FAILURES_PER_IP: u32 = 6;
+const ENROLLMENT_RATE_WINDOW: Duration = Duration::from_secs(60);
+const MAX_REPLAY_NONCES: usize = 512;
+const REPLAY_NONCE_TTL: Duration = Duration::from_secs(610);
+const ADMIN_REPLAY_TTL: Duration = Duration::from_secs(260);
+const HANDSHAKE_IO_TIMEOUT: Duration = Duration::from_secs(15);
+const AIRLOCK_DECISION_TIMEOUT: Duration = Duration::from_secs(180);
+const LAN_KNOCK_DECISION_TIMEOUT: Duration = Duration::from_secs(120);
+const CLUSTER_NOTIFY_CAPACITY: usize = 128;
+const RTT_UNMEASURED: u64 = u64::MAX;
+
+/// Amortized $O(1)$ replay-protection cache backed by a FIFO expiration queue + hash set.
+/// Never evicts entries that are still inside their active signature validity horizon: if the
+/// window reaches `cap` before entries expire, new requests fail closed until old ones age out.
+struct BoundedReplayGuard<K> {
+    ttl: Duration,
+    cap: usize,
+    order: VecDeque<(K, Instant)>,
+    seen: HashSet<K>,
+}
+
+impl<K: Clone + Eq + std::hash::Hash> BoundedReplayGuard<K> {
+    fn new(ttl: Duration, cap: usize) -> Self {
+        Self {
+            ttl,
+            cap,
+            order: VecDeque::new(),
+            seen: HashSet::new(),
+        }
+    }
+
+    fn record(&mut self, key: K, label: &str) -> Result<()> {
+        let now = Instant::now();
+        while let Some((_, ts)) = self.order.front() {
+            if now.duration_since(*ts) >= self.ttl {
+                if let Some((expired_key, _)) = self.order.pop_front() {
+                    self.seen.remove(&expired_key);
+                }
+            } else {
+                break;
+            }
+        }
+        if self.seen.contains(&key) {
+            bail!("Replayed {label} rejected");
+        }
+        if self.seen.len() >= self.cap {
+            bail!("Replay protection window saturated for {label}; retry shortly");
+        }
+        self.seen.insert(key.clone());
+        self.order.push_back((key, now));
+        Ok(())
+    }
+}
+
+fn lan_knock_http_client() -> Result<&'static reqwest::blocking::Client> {
+    static CLIENT: OnceLock<Option<reqwest::blocking::Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .no_proxy()
+                .build()
+                .ok()
+        })
+        .as_ref()
+        .ok_or_else(|| anyhow!("Failed to initialize LAN HTTP client"))
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum InviteClaimState {
+    Available,
+    InAirlock { worker_pubkey_b64: String },
+}
+
+#[derive(Clone)]
+struct InviteRecord {
+    token: String,
+    expires_at: Instant,
+    exp_unix: i64,
+    pre_approved_ceiling: Option<SecurityMode>,
+    grant_management: bool,
+    claim_state: InviteClaimState,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveInviteInfo {
+    pub join_uri: String,
+    pub gw_url: String,
+    pub pubkey_fp: String,
+    pub remaining_secs: u64,
+    #[serde(default)]
+    pub grant_management: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum AirlockDecision {
+    Approve {
+        max_ceiling: SecurityMode,
+        grant_management: bool,
+    },
+    Reject,
+}
+
+struct PendingAirlockRecord {
+    pub info: PendingNodeAirlockInfo,
+    pub expires_at: Instant,
+    pub decision_tx: Option<oneshot::Sender<AirlockDecision>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingNodeAirlockInfo {
+    pub pairing_id: String,
+    pub requested_node_id: String,
+    pub alias: String,
+    pub remote_addr: String,
+    pub os: String,
+    pub arch: String,
+    pub version: String,
+    pub pubkey_b64: String,
+    pub pubkey_fp: String,
+    pub sas_code: String,
+    #[serde(default)]
+    pub grant_management_requested: bool,
+    pub candidate_workspaces: Vec<RemoteWorkspaceInfo>,
+    pub remaining_secs: u64,
+}
+
+struct PendingLanKnockRecord {
+    pub info: PendingLanKnockInfo,
+    pub expires_at: Instant,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingLanKnockInfo {
+    pub knock_id: String,
+    pub gateway_alias: String,
+    pub gw_url: String,
+    pub gw_pubkey_b64: String,
+    pub gw_pubkey_fp: String,
+    pub join_uri: String,
+    pub sender_ip: String,
+    pub remaining_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManagedWorkerNodeSnapshot {
+    pub node_id: String,
+    pub alias: String,
+    pub online: bool,
+    pub remote_addr: Option<String>,
+    pub os: String,
+    pub arch: String,
+    pub version: String,
+    pub pubkey_fp: String,
+    pub rtt_ms: Option<u64>,
+    pub max_ceiling: SecurityMode,
+    #[serde(default)]
+    pub is_manager: bool,
+    pub paired_at: DateTime<Utc>,
+    pub last_seen: Option<DateTime<Utc>>,
+    pub workspaces: Vec<RemoteWorkspaceInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum UpstreamPhase {
+    Connecting,
+    WaitingSasApproval {
+        sas_code: String,
+    },
+    Connected {
+        assigned_node_id: String,
+        max_ceiling: SecurityMode,
+        #[serde(default)]
+        is_manager: bool,
+    },
+    Disconnected {
+        error: String,
+    },
+    Disabled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpstreamGatewaySnapshot {
+    pub id: String,
+    pub alias: String,
+    pub url: String,
+    pub gateway_pubkey_fp: String,
+    pub expose_workspaces: Vec<String>,
+    pub enabled: bool,
+    pub phase: UpstreamPhase,
+    pub rtt_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClusterSnapshot {
+    pub enabled: bool,
+    pub mcp_enabled: bool,
+    pub expose_local_workspaces: bool,
+    pub management_enabled: bool,
+    pub local_node_id: String,
+    pub local_node_alias: String,
+    pub local_pubkey_b64: String,
+    pub local_pubkey_fp: String,
+    pub accept_workers: bool,
+    pub cluster_bind: Option<String>,
+    pub lan_discovery: bool,
+    pub active_invite: Option<ActiveInviteInfo>,
+    pub pending_airlocks: Vec<PendingNodeAirlockInfo>,
+    pub pending_lan_knocks: Vec<PendingLanKnockInfo>,
+    pub workers: Vec<ManagedWorkerNodeSnapshot>,
+    pub upstreams: Vec<UpstreamGatewaySnapshot>,
+    pub lan_peers: Vec<DiscoveredLanPeer>,
+    pub managed_hubs: Vec<RemoteHubManagementSnapshot>,
+}
+
+struct ConnectedWorkerHandle {
+    connection_gen: u64,
+    remote_addr: String,
+    version: String,
+    is_manager: Arc<AtomicBool>,
+    rtt_ms: Arc<AtomicU64>,
+    workspaces: Arc<RwLock<Vec<RemoteWorkspaceInfo>>>,
+    frame_tx: mpsc::Sender<TunnelFrame>,
+    mgmt_sync_tx: watch::Sender<Option<Arc<RemoteHubManagementSnapshot>>>,
+    in_flight: Arc<Mutex<HashMap<String, oneshot::Sender<TunnelFrame>>>>,
+    close_tx: Mutex<Option<oneshot::Sender<()>>>,
+}
+
+#[derive(Clone)]
+struct UpstreamAdminHandle {
+    gw_pubkey: [u8; 32],
+    frame_tx: mpsc::Sender<TunnelFrame>,
+    pending_rpcs: Arc<Mutex<HashMap<String, oneshot::Sender<TunnelFrame>>>>,
+}
+
+struct UpstreamTaskEntry {
+    generation: u64,
+    halted: bool,
+    abort_tx: Option<oneshot::Sender<()>>,
+}
+
+type CachedWorkspacesMap = HashMap<String, (Vec<RemoteWorkspaceInfo>, DateTime<Utc>)>;
+
+struct InvitePoolState {
+    records: Vec<InviteRecord>,
+    /// Tracks `(token, join_uri)` of the latest interactive UI invite so `snapshot()` reflects
+    /// the exact ticket's `grant_management` flag and clears immediately once consumed.
+    latest_ui_invite: Option<(String, String)>,
+    failed_by_ip: HashMap<IpAddr, (u32, Instant)>,
+}
+
+pub struct ClusterManager {
+    epoch: Instant,
+    instance_id: String,
+    identity: Arc<NodeIdentity>,
+    local_registry: Arc<ToolRegistry>,
+    local_audit: Arc<AuditLogger>,
+    oauth: RwLock<Option<OAuthService>>,
+    oauth_bridge_gen: AtomicU64,
+    config: RwLock<Config>,
+    compiled_allow_cidrs: RwLock<Arc<[IpCidr]>>,
+    trusted_workers: RwLock<HashMap<String, PersistedTrustedWorker>>,
+    last_known_workspaces: RwLock<CachedWorkspacesMap>,
+    connected_workers: RwLock<HashMap<String, ConnectedWorkerHandle>>,
+    next_conn_gen: AtomicU64,
+    invites: Mutex<InvitePoolState>,
+    pending_airlocks: Mutex<Vec<PendingAirlockRecord>>,
+    pending_lan_knocks: Mutex<Vec<PendingLanKnockRecord>>,
+    seen_nonces: Mutex<BoundedReplayGuard<[u8; 32]>>,
+    seen_admin_requests: Mutex<BoundedReplayGuard<String>>,
+    upstream_statuses: RwLock<HashMap<String, (UpstreamPhase, Option<u64>)>>,
+    upstream_tasks: Mutex<HashMap<String, UpstreamTaskEntry>>,
+    upstream_admin_handles: RwLock<HashMap<String, UpstreamAdminHandle>>,
+    remote_hub_states: RwLock<HashMap<String, RemoteHubManagementSnapshot>>,
+    upstream_gen: AtomicU64,
+    discovery: Mutex<Option<LanDiscoveryService>>,
+    notify_tx: broadcast::Sender<()>,
+}
+
+impl ClusterManager {
+    pub fn new(
+        cfg: &Config,
+        identity: Arc<NodeIdentity>,
+        trusted: &[PersistedTrustedWorker],
+        local_registry: Arc<ToolRegistry>,
+        local_audit: Arc<AuditLogger>,
+    ) -> Arc<Self> {
+        let mut trusted_map = HashMap::new();
+        let mut cfg_copy = cfg.clone();
+        for item in trusted {
+            let mut w = item.clone();
+            if let Some(&ceiling) = cfg.cluster.worker_ceilings.get(&w.node_id) {
+                w.max_ceiling = ceiling;
+            } else {
+                cfg_copy
+                    .cluster
+                    .worker_ceilings
+                    .insert(w.node_id.clone(), w.max_ceiling);
+            }
+            trusted_map.insert(w.node_id.clone(), w);
+        }
+        let compiled_cidrs: Arc<[IpCidr]> = parse_ip_cidrs(&cfg.cluster.cluster_allow_cidrs)
+            .unwrap_or_default()
+            .into();
+        let (notify_tx, _) = broadcast::channel(CLUSTER_NOTIFY_CAPACITY);
+        Arc::new(Self {
+            epoch: Instant::now(),
+            instance_id: Uuid::new_v4().to_string(),
+            identity,
+            local_registry,
+            local_audit,
+            oauth: RwLock::new(None),
+            oauth_bridge_gen: AtomicU64::new(0),
+            config: RwLock::new(cfg_copy),
+            compiled_allow_cidrs: RwLock::new(compiled_cidrs),
+            trusted_workers: RwLock::new(trusted_map),
+            last_known_workspaces: RwLock::new(HashMap::new()),
+            connected_workers: RwLock::new(HashMap::new()),
+            next_conn_gen: AtomicU64::new(1),
+            invites: Mutex::new(InvitePoolState {
+                records: Vec::new(),
+                latest_ui_invite: None,
+                failed_by_ip: HashMap::new(),
+            }),
+            pending_airlocks: Mutex::new(Vec::new()),
+            pending_lan_knocks: Mutex::new(Vec::new()),
+            seen_nonces: Mutex::new(BoundedReplayGuard::new(
+                REPLAY_NONCE_TTL,
+                MAX_REPLAY_NONCES,
+            )),
+            seen_admin_requests: Mutex::new(BoundedReplayGuard::new(
+                ADMIN_REPLAY_TTL,
+                MAX_REPLAY_NONCES,
+            )),
+            upstream_statuses: RwLock::new(HashMap::new()),
+            upstream_tasks: Mutex::new(HashMap::new()),
+            upstream_admin_handles: RwLock::new(HashMap::new()),
+            remote_hub_states: RwLock::new(HashMap::new()),
+            upstream_gen: AtomicU64::new(1),
+            discovery: Mutex::new(None),
+            notify_tx,
+        })
+    }
+
+    /// Attach or update the node's `OAuthService` so pending OAuth 2.1 authorization requests and
+    /// active OAuth client sessions are synchronized over E2EE reverse tunnels to connected
+    /// Management Nodes (`is_manager == true`), and enrollment lockdown tracks `management_enabled`.
+    pub fn attach_oauth(self: &Arc<Self>, oauth: Option<OAuthService>) {
+        *self.oauth.write().expect("cluster oauth lock") = oauth;
+        let next_gen = self.oauth_bridge_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        self.refresh_oauth_enrollment_gate();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            self.spawn_oauth_sync_bridge(next_gen);
+        }
+        self.push_management_sync_to_managers();
+    }
+
+    fn spawn_oauth_sync_bridge(self: &Arc<Self>, expected_gen: u64) {
+        let Some(oauth) = self.oauth.read().expect("cluster oauth lock").clone() else {
+            return;
+        };
+        let mut rx = oauth.subscribe();
+        let mgr = self.clone();
+        tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(()) => {
+                        if mgr.oauth_bridge_gen.load(Ordering::Relaxed) != expected_gen {
+                            break;
+                        }
+                        mgr.push_management_sync_to_managers();
+                        mgr.notify_changed();
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        if mgr.oauth_bridge_gen.load(Ordering::Relaxed) != expected_gen {
+                            break;
+                        }
+                        mgr.push_management_sync_to_managers();
+                        mgr.notify_changed();
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+    }
+
+    /// Returns `true` if at least one paired peer is authorized as a remote Management Node.
+    pub fn has_trusted_managers(&self) -> bool {
+        self.trusted_workers
+            .read()
+            .expect("trusted workers lock")
+            .values()
+            .any(|w| w.is_manager)
+    }
+
+    /// Returns `true` if this node can accept new node pairing airlocks or new OAuth 2.1 requests
+    /// (either local Management Node capability is enabled, or at least one trusted remote Management Node exists).
+    pub fn can_accept_new_enrollments(&self) -> bool {
+        let local_mgmt = self
+            .config
+            .read()
+            .expect("cluster config lock")
+            .cluster
+            .management_enabled;
+        local_mgmt || self.has_trusted_managers()
+    }
+
+    fn refresh_oauth_enrollment_gate(&self) {
+        let local_mgmt = self
+            .config
+            .read()
+            .expect("cluster config lock")
+            .cluster
+            .management_enabled;
+        let open = local_mgmt || self.has_trusted_managers();
+        if let Some(ref oauth) = *self.oauth.read().expect("cluster oauth lock") {
+            oauth.set_local_management_enabled(local_mgmt);
+            oauth.set_enrollment_open(open);
+        }
+    }
+
+    /// Zero-allocation CIDR whitelist check against pre-compiled `Arc<[IpCidr]>`.
+    #[inline]
+    pub fn is_peer_ip_allowed(&self, remote_ip: Option<IpAddr>) -> bool {
+        let cidrs = self
+            .compiled_allow_cidrs
+            .read()
+            .expect("compiled cidrs lock");
+        cidrs.is_empty()
+            || remote_ip.is_some_and(|ip| ip_allowed_by_compiled_cidrs(ip, &cidrs))
+    }
+
+    pub fn identity(&self) -> &Arc<NodeIdentity> {
+        &self.identity
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<()> {
+        self.notify_tx.subscribe()
+    }
+
+    fn notify_changed(&self) {
+        self.refresh_oauth_enrollment_gate();
+        let _ = self.notify_tx.send(());
+    }
+
+    #[inline]
+    fn now_epoch_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64
+    }
+
+    /// Export trusted workers for atomic `0600` persistence in `secrets.json`.
+    pub fn export_trusted_workers(&self) -> Vec<PersistedTrustedWorker> {
+        let map = self.trusted_workers.read().expect("trusted workers lock");
+        let mut list: Vec<PersistedTrustedWorker> = map.values().cloned().collect();
+        list.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+        list
+    }
+
+    /// Export current per-worker capability ceilings for `waldo.toml`.
+    pub fn export_worker_ceilings(&self) -> BTreeMap<String, SecurityMode> {
+        let map = self.trusted_workers.read().expect("trusted workers lock");
+        map.values()
+            .map(|w| (w.node_id.clone(), w.max_ceiling))
+            .collect()
+    }
+
+    /// Export current upstream configurations (with consumed one-time tokens cleared).
+    pub fn export_upstreams(&self) -> Vec<UpstreamGatewayConfig> {
+        self.config
+            .read()
+            .expect("cluster config lock")
+            .cluster
+            .upstreams
+            .clone()
+    }
+
+    /// Returns `true` if at least one remote worker node is trusted or connected.
+    pub fn has_remote_workers(&self) -> bool {
+        !self
+            .trusted_workers
+            .read()
+            .expect("trusted workers lock")
+            .is_empty()
+            || !self
+                .connected_workers
+                .read()
+                .expect("connected workers lock")
+                .is_empty()
+    }
+
+    pub fn local_node_identifiers(&self) -> (String, String) {
+        let cfg = self.config.read().expect("cluster config lock");
+        (
+            cfg.cluster.node_id.clone(),
+            cfg.cluster.node_alias.clone(),
+        )
+    }
+
+    pub fn matches_local_node(&self, query: &str) -> bool {
+        let q = query.trim();
+        if q.eq_ignore_ascii_case("local") || q.eq_ignore_ascii_case("self") {
+            return true;
+        }
+        let cfg = self.config.read().expect("cluster config lock");
+        (!cfg.cluster.node_id.is_empty() && cfg.cluster.node_id.eq_ignore_ascii_case(q))
+            || (!cfg.cluster.node_alias.is_empty()
+                && cfg.cluster.node_alias.eq_ignore_ascii_case(q))
+    }
+
+    /// Start or refresh background LAN discovery and outbound upstream worker tunnels
+    /// when an active Tokio runtime context is entered.
+    pub fn sync_background_runtime(self: &Arc<Self>) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        if self.oauth_bridge_gen.load(Ordering::Relaxed) == 0
+            && self.oauth.read().expect("cluster oauth lock").is_some()
+        {
+            let next_gen = self.oauth_bridge_gen.fetch_add(1, Ordering::Relaxed) + 1;
+            self.spawn_oauth_sync_bridge(next_gen);
+        }
+        self.refresh_oauth_enrollment_gate();
+        let cfg = self.config.read().expect("cluster config lock").clone();
+        self.sync_lan_discovery(&cfg);
+        self.sync_upstream_connectors(&cfg.cluster);
+    }
+
+    /// Hot-reload configuration changes (workspaces, ceilings, upstreams, LAN discovery toggle)
+    /// and push updated workspace manifests / ceilings to active tunnels.
+    pub fn reload_config(self: &Arc<Self>, next_cfg: &Config) {
+        if let Ok(compiled) = parse_ip_cidrs(&next_cfg.cluster.cluster_allow_cidrs) {
+            *self
+                .compiled_allow_cidrs
+                .write()
+                .expect("compiled cidrs lock") = compiled.into();
+        }
+        {
+            let mut guard = self.config.write().expect("cluster config lock");
+            *guard = next_cfg.clone();
+        }
+        let mut changed_ceilings = Vec::new();
+        {
+            let mut trusted = self.trusted_workers.write().expect("trusted workers lock");
+            for (nid, &ceiling) in &next_cfg.cluster.worker_ceilings {
+                if let Some(w) = trusted.get_mut(nid)
+                    && w.max_ceiling != ceiling
+                {
+                    w.max_ceiling = ceiling;
+                    changed_ceilings.push((nid.clone(), ceiling, w.is_manager));
+                }
+            }
+        }
+        if !changed_ceilings.is_empty() {
+            let conn_guard = self.connected_workers.read().expect("connected workers lock");
+            for (nid, ceiling, is_mgr) in changed_ceilings {
+                if let Some(conn) = conn_guard.get(&nid) {
+                    let _ = conn.frame_tx.try_send(TunnelFrame::CeilingUpdated {
+                        max_ceiling: ceiling,
+                        is_manager: is_mgr,
+                    });
+                }
+            }
+        }
+        self.sync_background_runtime();
+        self.push_management_sync_to_managers();
+        self.notify_changed();
+    }
+
+    pub fn stop_background_tasks(&self) {
+        if let Ok(mut disc) = self.discovery.lock()
+            && let Some(mut svc) = disc.take()
+        {
+            svc.stop();
+        }
+        if let Ok(mut tasks) = self.upstream_tasks.lock() {
+            for (_, mut entry) in tasks.drain() {
+                if let Some(tx) = entry.abort_tx.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+    }
+
+    fn sync_lan_discovery(&self, cfg: &Config) {
+        let mut disc_guard = self.discovery.lock().expect("discovery lock");
+        if !cfg.cluster.enabled || !cfg.cluster.lan_discovery {
+            if let Some(mut existing) = disc_guard.take() {
+                existing.stop();
+            }
+            return;
+        }
+        if disc_guard.is_some() {
+            return;
+        }
+        let bind_for_port = cfg
+            .cluster
+            .cluster_bind
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&cfg.server.bind);
+        let port = extract_port_from_bind(bind_for_port).unwrap_or(8787);
+        let beacon = LocalBeaconInfo {
+            instance_id: self.instance_id.clone(),
+            node_id: cfg.cluster.node_id.clone(),
+            alias: cfg.cluster.node_alias.clone(),
+            http_port: port,
+            identity: self.identity.clone(),
+            accept_workers: cfg.cluster.accept_workers,
+        };
+        *disc_guard = LanDiscoveryService::spawn(beacon, self.notify_tx.clone());
+    }
+
+    pub fn probe_lan_peers(&self) {
+        if let Ok(guard) = self.discovery.lock()
+            && let Some(ref svc) = *guard
+        {
+            svc.trigger_probe();
+        }
+    }
+
+    /// Mint a single-use `waldo://join/<base64url>` enrollment ticket containing the Gateway's
+    /// pinned `Ed25519` public key.
+    pub fn mint_enrollment_ticket(
+        &self,
+        ttl_secs: u64,
+        explicit_gateway_ws_url: Option<&str>,
+        pre_approved_ceiling: Option<SecurityMode>,
+    ) -> Result<ActiveInviteInfo> {
+        self.mint_enrollment_ticket_with_options(
+            ttl_secs,
+            explicit_gateway_ws_url,
+            pre_approved_ceiling,
+            false,
+        )
+    }
+
+    /// Mint a single-use `waldo://join/<base64url>` enrollment ticket, optionally granting
+    /// remote Management Node privileges (`grant_management = true`) to the enrolling peer.
+    pub fn mint_enrollment_ticket_with_options(
+        &self,
+        ttl_secs: u64,
+        explicit_gateway_ws_url: Option<&str>,
+        pre_approved_ceiling: Option<SecurityMode>,
+        grant_management: bool,
+    ) -> Result<ActiveInviteInfo> {
+        let ttl = ttl_secs.clamp(30, 3600);
+        let gw_url = match explicit_gateway_ws_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(u) => normalize_tunnel_ws_url(u),
+            None => self.default_gateway_tunnel_url(),
+        };
+        let gw_alias = self
+            .config
+            .read()
+            .expect("cluster config lock")
+            .cluster
+            .node_alias
+            .clone();
+
+        let token = generate_random_secret(24);
+        let now_inst = Instant::now();
+        let expires_at = now_inst + Duration::from_secs(ttl);
+        let exp_unix = Utc::now().timestamp() + ttl as i64;
+
+        let payload = EnrollmentTicketPayload {
+            gw_url: gw_url.clone(),
+            gw_alias,
+            gw_pubkey_b64: self.identity.pubkey_b64().to_string(),
+            gw_pubkey_fp: self.identity.fingerprint().to_string(),
+            token: token.clone(),
+            exp_unix,
+            grant_management,
+        };
+        let join_uri = payload.encode_uri()?;
+
+        {
+            let mut guard = self.invites.lock().expect("invites lock");
+            guard.records.retain(|inv| inv.expires_at > now_inst);
+            if guard.records.len() >= MAX_ACTIVE_INVITES {
+                guard.records.remove(0);
+            }
+            guard.records.push(InviteRecord {
+                token: token.clone(),
+                expires_at,
+                exp_unix,
+                pre_approved_ceiling,
+                grant_management,
+                claim_state: InviteClaimState::Available,
+            });
+            if pre_approved_ceiling.is_none() {
+                guard.latest_ui_invite = Some((token, join_uri.clone()));
+            }
+        }
+        self.push_management_sync_to_managers();
+        self.notify_changed();
+
+        Ok(ActiveInviteInfo {
+            join_uri,
+            gw_url,
+            pubkey_fp: self.identity.fingerprint().to_string(),
+            remaining_secs: ttl,
+            grant_management,
+        })
+    }
+
+    pub fn default_gateway_tunnel_url(&self) -> String {
+        let cfg = self.config.read().expect("cluster config lock");
+        if let Some(ref c_bind) = cfg.cluster.cluster_bind {
+            let trimmed = c_bind.trim();
+            if !trimmed.is_empty() {
+                let host_port = if let Some(port) = trimmed.strip_prefix("0.0.0.0:") {
+                    format!("127.0.0.1:{port}")
+                } else if let Some(port) = trimmed.strip_prefix("[::]:") {
+                    format!("[::1]:{port}")
+                } else {
+                    trimmed.to_string()
+                };
+                return format!("ws://{host_port}/cluster/tunnel");
+            }
+        }
+        if let Some(ref pub_url) = cfg.oauth.public_url {
+            let trimmed = pub_url.trim().trim_end_matches('/');
+            if !trimmed.is_empty() {
+                return normalize_tunnel_ws_url(trimmed);
+            }
+        }
+        let bind = cfg.server.bind.trim();
+        let host_port = if let Some(port) = bind.strip_prefix("0.0.0.0:") {
+            format!("127.0.0.1:{port}")
+        } else if let Some(port) = bind.strip_prefix("[::]:") {
+            format!("[::1]:{port}")
+        } else {
+            bind.to_string()
+        };
+        format!("ws://{host_port}/cluster/tunnel")
+    }
+
+    /// Claim an enrollment ticket on a per-IP rate-limited basis.
+    /// Returns `(pre_approved_ceiling, grant_management)`.
+    fn claim_enrollment_ticket(
+        &self,
+        candidate_token: &str,
+        worker_pubkey_b64: &str,
+        remote_ip: Option<IpAddr>,
+    ) -> Result<(Option<SecurityMode>, bool)> {
+        let mut guard = self.invites.lock().expect("invites lock");
+        let now = Instant::now();
+        guard.records.retain(|inv| inv.expires_at > now);
+        guard
+            .failed_by_ip
+            .retain(|_, (_, win_start)| now.duration_since(*win_start) < ENROLLMENT_RATE_WINDOW);
+
+        let ip_key = remote_ip
+            .map(canonical_ip)
+            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+
+        if let Some((fails, _)) = guard.failed_by_ip.get(&ip_key)
+            && *fails >= MAX_ENROLLMENT_FAILURES_PER_IP
+        {
+            bail!("Too many invalid enrollment ticket attempts from this IP; try again in 60 seconds");
+        }
+
+        let cand_bytes = candidate_token.trim().as_bytes();
+        let found_idx = guard
+            .records
+            .iter()
+            .position(|inv| constant_time_eq_bytes(inv.token.as_bytes(), cand_bytes));
+
+        if let Some(idx) = found_idx {
+            let can_claim = match &guard.records[idx].claim_state {
+                InviteClaimState::Available => true,
+                InviteClaimState::InAirlock {
+                    worker_pubkey_b64: owner_pk,
+                } => constant_time_eq_bytes(owner_pk.as_bytes(), worker_pubkey_b64.as_bytes()),
+            };
+
+            if can_claim {
+                guard.latest_ui_invite = None;
+                let grant_mgmt = guard.records[idx].grant_management;
+                if let Some(pre) = guard.records[idx].pre_approved_ceiling {
+                    let rec = guard.records.remove(idx);
+                    let _ = rec.exp_unix;
+                    return Ok((Some(pre), grant_mgmt));
+                }
+                guard.records[idx].claim_state = InviteClaimState::InAirlock {
+                    worker_pubkey_b64: worker_pubkey_b64.to_string(),
+                };
+                return Ok((None, grant_mgmt));
+            }
+        }
+
+        if guard.failed_by_ip.len() >= MAX_TRACKED_ENROLLMENT_IPS
+            && !guard.failed_by_ip.contains_key(&ip_key)
+            && let Some(oldest_ip) = guard
+                .failed_by_ip
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| *k)
+        {
+            guard.failed_by_ip.remove(&oldest_ip);
+        }
+        let entry = guard.failed_by_ip.entry(ip_key).or_insert((0, now));
+        entry.0 = entry.0.saturating_add(1);
+        bail!("Invalid, expired, or already-used enrollment ticket")
+    }
+
+    fn finalize_enrollment_ticket(&self, token_opt: Option<&str>) {
+        let Some(tok) = token_opt.map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let mut guard = self.invites.lock().expect("invites lock");
+        guard
+            .records
+            .retain(|inv| !constant_time_eq_bytes(inv.token.as_bytes(), tok.as_bytes()));
+        if guard
+            .latest_ui_invite
+            .as_ref()
+            .is_some_and(|(ui_tok, _)| constant_time_eq_bytes(ui_tok.as_bytes(), tok.as_bytes()))
+        {
+            guard.latest_ui_invite = None;
+        }
+    }
+
+    fn record_handshake_nonce(&self, nonce: [u8; 32]) -> Result<()> {
+        self.seen_nonces
+            .lock()
+            .expect("nonces lock")
+            .record(nonce, "handshake nonce")
+    }
+
+    /// Approve a pending Node Pairing Airlock request (matching either `pairing_id` or 6-digit SAS code).
+    pub fn approve_pending_airlock(
+        &self,
+        id_or_sas: &str,
+        max_ceiling: SecurityMode,
+    ) -> Result<String> {
+        self.approve_pending_airlock_with_role(id_or_sas, max_ceiling, false)
+    }
+
+    /// Approve a pending Node Pairing Airlock request, optionally granting Management Node authority.
+    pub fn approve_pending_airlock_with_role(
+        &self,
+        id_or_sas: &str,
+        max_ceiling: SecurityMode,
+        grant_management: bool,
+    ) -> Result<String> {
+        let normalized_query = normalize_sas_digits(id_or_sas);
+        let mut guard = self.pending_airlocks.lock().expect("airlocks lock");
+        let now = Instant::now();
+        guard.retain(|r| r.expires_at > now);
+
+        let pos = guard
+            .iter()
+            .position(|r| {
+                r.info.pairing_id == id_or_sas.trim()
+                    || (!normalized_query.is_empty()
+                        && normalize_sas_digits(&r.info.sas_code) == normalized_query)
+            })
+            .ok_or_else(|| anyhow!("Pending node pairing request not found or expired"))?;
+
+        let mut rec = guard.remove(pos);
+        let alias = rec.info.alias.clone();
+        let final_grant = grant_management || rec.info.grant_management_requested;
+        if let Some(tx) = rec.decision_tx.take() {
+            let _ = tx.send(AirlockDecision::Approve {
+                max_ceiling,
+                grant_management: final_grant,
+            });
+        }
+        drop(guard);
+        self.push_management_sync_to_managers();
+        self.notify_changed();
+        Ok(alias)
+    }
+
+    /// Reject and block a pending Node Pairing Airlock request.
+    pub fn reject_pending_airlock(&self, id_or_sas: &str) -> bool {
+        let normalized_query = normalize_sas_digits(id_or_sas);
+        let mut guard = self.pending_airlocks.lock().expect("airlocks lock");
+        let now = Instant::now();
+        guard.retain(|r| r.expires_at > now);
+
+        let Some(pos) = guard.iter().position(|r| {
+            r.info.pairing_id == id_or_sas.trim()
+                || (!normalized_query.is_empty()
+                    && normalize_sas_digits(&r.info.sas_code) == normalized_query)
+        }) else {
+            return false;
+        };
+        let mut rec = guard.remove(pos);
+        if let Some(tx) = rec.decision_tx.take() {
+            let _ = tx.send(AirlockDecision::Reject);
+        }
+        drop(guard);
+        self.push_management_sync_to_managers();
+        self.notify_changed();
+        true
+    }
+
+    /// Enqueue a verified local-network pairing knock into `pending_lan_knocks` requiring explicit
+    /// local user approval before initiating any outbound WebSocket connection or writing `waldo.toml`.
+    pub fn enqueue_lan_knock(&self, sender_ip: IpAddr, req: &LanKnockRequest) -> Result<String> {
+        let ticket = EnrollmentTicketPayload::decode_uri(&req.join_uri)?;
+        if ticket.gw_pubkey_b64 == self.identity.pubkey_b64() {
+            bail!("Cannot pair this Waldo instance with itself");
+        }
+
+        // Strict anti-SSRF reflection check: the ticket's `gw_url` must target the exact knocking LAN peer IP!
+        validate_lan_knock_target_url(&ticket.gw_url, sender_ip)?;
+
+        let gw_pub = crypto::decode_fixed_32_b64(&ticket.gw_pubkey_b64, "Gateway Ed25519 key")?;
+        let computed_fp = compute_pubkey_fingerprint(&gw_pub);
+        let alias = {
+            let trimmed = req.gateway_alias.trim();
+            if trimmed.is_empty() {
+                ticket.gw_alias.clone()
+            } else {
+                trimmed.to_string()
+            }
+        };
+
+        let now = Instant::now();
+        let knock_id = Uuid::new_v4().to_string();
+        let sender_str = canonical_ip(sender_ip).to_string();
+
+        {
+            let mut guard = self.pending_lan_knocks.lock().expect("lan knocks lock");
+            guard.retain(|k| k.expires_at > now && k.info.gw_pubkey_b64 != ticket.gw_pubkey_b64);
+            if guard.len() >= MAX_PENDING_LAN_KNOCKS {
+                bail!("Too many pending LAN pairing invitations");
+            }
+            guard.push(PendingLanKnockRecord {
+                info: PendingLanKnockInfo {
+                    knock_id: knock_id.clone(),
+                    gateway_alias: alias,
+                    gw_url: normalize_tunnel_ws_url(&ticket.gw_url),
+                    gw_pubkey_b64: ticket.gw_pubkey_b64,
+                    gw_pubkey_fp: computed_fp,
+                    join_uri: req.join_uri.trim().to_string(),
+                    sender_ip: sender_str,
+                    remaining_secs: LAN_KNOCK_DECISION_TIMEOUT.as_secs(),
+                },
+                expires_at: now + LAN_KNOCK_DECISION_TIMEOUT,
+            });
+        }
+        self.notify_changed();
+        Ok(knock_id)
+    }
+
+    /// Locally approve a pending incoming LAN knock and connect to that Gateway as a Worker Node.
+    pub fn accept_lan_knock(
+        self: &Arc<Self>,
+        knock_id_or_fp: &str,
+        expose_workspaces: Vec<String>,
+    ) -> Result<UpstreamGatewayConfig> {
+        let q = knock_id_or_fp.trim();
+        let rec = {
+            let mut guard = self.pending_lan_knocks.lock().expect("lan knocks lock");
+            let now = Instant::now();
+            guard.retain(|k| k.expires_at > now);
+            let pos = guard
+                .iter()
+                .position(|k| {
+                    k.info.knock_id == q || k.info.gw_pubkey_fp.eq_ignore_ascii_case(q)
+                })
+                .ok_or_else(|| anyhow!("Pending LAN pairing invitation not found or expired"))?;
+            guard.remove(pos)
+        };
+        self.add_upstream_from_ticket(
+            &rec.info.join_uri,
+            Some(&rec.info.gateway_alias),
+            expose_workspaces,
+        )
+    }
+
+    pub fn dismiss_lan_knock(&self, knock_id_or_fp: &str) -> bool {
+        let q = knock_id_or_fp.trim();
+        let mut guard = self.pending_lan_knocks.lock().expect("lan knocks lock");
+        let now = Instant::now();
+        guard.retain(|k| k.expires_at > now);
+        let before = guard.len();
+        guard.retain(|k| k.info.knock_id != q && !k.info.gw_pubkey_fp.eq_ignore_ascii_case(q));
+        let removed = guard.len() != before;
+        drop(guard);
+        if removed {
+            self.notify_changed();
+        }
+        removed
+    }
+
+    /// Update the Gateway-side capability ceiling for an already-paired worker node and immediately
+    /// push `TunnelFrame::CeilingUpdated` over the encrypted tunnel so the Worker enforces it locally too.
+    pub fn set_worker_ceiling(&self, node_id: &str, ceiling: SecurityMode) -> bool {
+        let mut is_mgr = false;
+        let mut updated = false;
+        if let Ok(mut trusted) = self.trusted_workers.write()
+            && let Some(w) = trusted.get_mut(node_id)
+        {
+            w.max_ceiling = ceiling;
+            is_mgr = w.is_manager;
+            updated = true;
+        }
+        if updated {
+            if let Ok(mut cfg) = self.config.write() {
+                cfg.cluster
+                    .worker_ceilings
+                    .insert(node_id.to_string(), ceiling);
+            }
+            if let Ok(conn_guard) = self.connected_workers.read()
+                && let Some(conn) = conn_guard.get(node_id)
+            {
+                let _ = conn.frame_tx.try_send(TunnelFrame::CeilingUpdated {
+                    max_ceiling: ceiling,
+                    is_manager: is_mgr,
+                });
+            }
+            self.push_management_sync_to_managers();
+            self.notify_changed();
+        }
+        updated
+    }
+
+    /// Grant or revoke remote Management Node privileges on an already-paired peer node live.
+    pub fn set_worker_manager_role(&self, node_id: &str, is_manager: bool) -> bool {
+        let mut ceiling = SecurityMode::ReadOnly;
+        let mut updated = false;
+        if let Ok(mut trusted) = self.trusted_workers.write()
+            && let Some(w) = trusted.get_mut(node_id)
+        {
+            w.is_manager = is_manager;
+            ceiling = w.max_ceiling;
+            updated = true;
+        }
+        if updated {
+            if let Ok(conn_guard) = self.connected_workers.read()
+                && let Some(conn) = conn_guard.get(node_id)
+            {
+                conn.is_manager.store(is_manager, Ordering::Relaxed);
+                let _ = conn.frame_tx.try_send(TunnelFrame::CeilingUpdated {
+                    max_ceiling: ceiling,
+                    is_manager,
+                });
+            }
+            self.push_management_sync_to_managers();
+            self.notify_changed();
+        }
+        updated
+    }
+
+    /// Immediately revoke trust for a worker node, send an encrypted `Revoke` frame, and tear down its tunnel.
+    pub fn revoke_worker(&self, node_id: &str) -> bool {
+        let removed_trust = self
+            .trusted_workers
+            .write()
+            .expect("trusted workers lock")
+            .remove(node_id)
+            .is_some();
+        if let Ok(mut cfg) = self.config.write() {
+            cfg.cluster.worker_ceilings.remove(node_id);
+        }
+        self.last_known_workspaces
+            .write()
+            .expect("last workspaces lock")
+            .remove(node_id);
+        if let Some(conn) = self
+            .connected_workers
+            .write()
+            .expect("connected workers lock")
+            .remove(node_id)
+        {
+            conn.in_flight.lock().expect("in_flight lock").clear();
+            let _ = conn.frame_tx.try_send(TunnelFrame::Revoke {
+                reason: "Trust revoked by Gateway administrator".to_string(),
+            });
+            self.push_management_sync_to_managers();
+            self.notify_changed();
+            return true;
+        }
+        if removed_trust {
+            self.push_management_sync_to_managers();
+            self.notify_changed();
+        }
+        removed_trust
+    }
+
+    /// Register and connect to a new upstream Gateway using a `waldo://join/...` ticket URI.
+    pub fn add_upstream_from_ticket(
+        self: &Arc<Self>,
+        join_uri: &str,
+        custom_alias: Option<&str>,
+        expose_workspaces: Vec<String>,
+    ) -> Result<UpstreamGatewayConfig> {
+        let ticket = EnrollmentTicketPayload::decode_uri(join_uri)?;
+        if ticket.gw_pubkey_b64 == self.identity.pubkey_b64() {
+            bail!("Cannot join this Waldo instance to itself");
+        }
+        let gw_pub = crypto::decode_fixed_32_b64(&ticket.gw_pubkey_b64, "Gateway Ed25519 key")?;
+        let verified_fp = compute_pubkey_fingerprint(&gw_pub);
+
+        let alias = custom_alias
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&ticket.gw_alias)
+            .to_string();
+
+        let upstream = {
+            let mut cfg = self.config.write().expect("cluster config lock");
+            if let Some(existing) = cfg
+                .cluster
+                .upstreams
+                .iter_mut()
+                .find(|u| u.gateway_pubkey_b64 == ticket.gw_pubkey_b64 || u.url == ticket.gw_url)
+            {
+                existing.alias = alias;
+                existing.url = ticket.gw_url;
+                existing.gateway_pubkey_b64 = ticket.gw_pubkey_b64;
+                existing.gateway_pubkey_fp = verified_fp;
+                existing.enrollment_token = Some(ticket.token);
+                existing.expose_workspaces = expose_workspaces;
+                existing.enabled = true;
+                existing.clone()
+            } else {
+                let mut used: HashSet<String> =
+                    cfg.cluster.upstreams.iter().map(|u| u.id.clone()).collect();
+                let id = make_unique_workspace_id(&alias, &mut used);
+                let created = UpstreamGatewayConfig {
+                    id,
+                    alias,
+                    url: ticket.gw_url,
+                    gateway_pubkey_b64: ticket.gw_pubkey_b64,
+                    gateway_pubkey_fp: verified_fp,
+                    enrollment_token: Some(ticket.token),
+                    expose_workspaces,
+                    enabled: true,
+                };
+                cfg.cluster.upstreams.push(created.clone());
+                created
+            }
+        };
+
+        // Reset any prior terminal halt for this upstream ID before syncing connectors
+        if let Ok(mut tasks) = self.upstream_tasks.lock()
+            && let Some(mut prev) = tasks.remove(&upstream.id)
+            && let Some(tx) = prev.abort_tx.take()
+        {
+            let _ = tx.send(());
+        }
+
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let cluster_cfg = self
+                .config
+                .read()
+                .expect("cluster config lock")
+                .cluster
+                .clone();
+            self.sync_upstream_connectors(&cluster_cfg);
+        }
+        self.notify_changed();
+        Ok(upstream)
+    }
+
+    pub fn remove_upstream(self: &Arc<Self>, upstream_id: &str) -> bool {
+        let removed = {
+            let mut cfg = self.config.write().expect("cluster config lock");
+            let before = cfg.cluster.upstreams.len();
+            cfg.cluster.upstreams.retain(|u| u.id != upstream_id);
+            cfg.cluster.upstreams.len() != before
+        };
+        if removed {
+            if let Ok(mut tasks) = self.upstream_tasks.lock()
+                && let Some(mut entry) = tasks.remove(upstream_id)
+                && let Some(tx) = entry.abort_tx.take()
+            {
+                let _ = tx.send(());
+            }
+            if let Ok(mut st) = self.upstream_statuses.write() {
+                st.remove(upstream_id);
+            }
+            self.notify_changed();
+        }
+        removed
+    }
+
+    /// Initiate LAN SAS Airlock pairing with a discovered peer by delivering a 120-second
+    /// single-use pinned enrollment ticket to `POST http://<peer_ip>:<peer_port>/cluster/lan-knock`.
+    pub async fn request_lan_peer_pairing(self: &Arc<Self>, peer_pubkey_b64: &str) -> Result<()> {
+        let peer = {
+            let guard = self.discovery.lock().expect("discovery lock");
+            let svc = guard
+                .as_ref()
+                .ok_or_else(|| anyhow!("LAN discovery is currently disabled"))?;
+            svc.snapshot()
+                .into_iter()
+                .find(|p| p.pubkey_b64 == peer_pubkey_b64)
+                .ok_or_else(|| anyhow!("Discovered LAN peer is no longer online"))?
+        };
+
+        let (local_port, explicit_bind_ip, gw_alias) = {
+            let cfg = self.config.read().expect("cluster config lock");
+            let bind_src = cfg
+                .cluster
+                .cluster_bind
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&cfg.server.bind);
+            let port = extract_port_from_bind(bind_src).unwrap_or(8787);
+            let bind_host = bind_src
+                .rsplit_once(':')
+                .map(|(h, _)| h.trim().trim_start_matches('[').trim_end_matches(']'))
+                .and_then(|h| h.parse::<IpAddr>().ok())
+                .filter(|ip| !ip.is_unspecified() && !ip.is_loopback());
+            (port, bind_host, cfg.cluster.node_alias.clone())
+        };
+        let local_ip = explicit_bind_ip
+            .map(|ip| {
+                if ip.is_ipv6() {
+                    format!("[{ip}]")
+                } else {
+                    ip.to_string()
+                }
+            })
+            .or_else(|| probe_local_ip_toward(&peer.ip, peer.http_port))
+            .unwrap_or_else(|| "127.0.0.1".to_string());
+        let ws_url = format!("ws://{local_ip}:{local_port}/cluster/tunnel");
+        let invite = self.mint_enrollment_ticket(120, Some(&ws_url), None)?;
+
+        let knock_url = peer.knock_http_url();
+        let body = serde_json::to_vec(&LanKnockRequest {
+            join_uri: invite.join_uri,
+            gateway_alias: gw_alias,
+        })?;
+
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let client = lan_knock_http_client()?;
+            let resp = client
+                .post(&knock_url)
+                .header("content-type", "application/json")
+                .body(body)
+                .send()
+                .with_context(|| format!("Failed to reach LAN peer at {knock_url}"))?;
+            if !resp.status().is_success() {
+                bail!("LAN peer declined pairing knock ({})", resp.status());
+            }
+            Ok(())
+        })
+        .await
+        .context("LAN pairing task panicked")??;
+
+        Ok(())
+    }
+
+    fn active_invite_snapshot(&self, now_inst: Instant) -> Option<ActiveInviteInfo> {
+        let mut inv = self.invites.lock().expect("invites lock");
+        inv.records.retain(|r| r.expires_at > now_inst);
+        let (tok, uri) = inv.latest_ui_invite.as_ref()?;
+        let matched = inv.records.iter().find(|r| {
+            matches!(r.claim_state, InviteClaimState::Available)
+                && constant_time_eq_bytes(r.token.as_bytes(), tok.as_bytes())
+        });
+        if let Some(rec) = matched {
+            let rem = rec.expires_at.saturating_duration_since(now_inst).as_secs();
+            let gm = rec.grant_management;
+            let uri_cloned = uri.clone();
+            drop(inv);
+            Some(ActiveInviteInfo {
+                join_uri: uri_cloned,
+                gw_url: self.default_gateway_tunnel_url(),
+                pubkey_fp: self.identity.fingerprint().to_string(),
+                remaining_secs: rem,
+                grant_management: gm,
+            })
+        } else {
+            inv.latest_ui_invite = None;
+            None
+        }
+    }
+
+    /// Lightweight snapshot of paired worker nodes & their live/cached workspaces for MCP hot-path
+    /// tool discovery and routing (skips cloning `Config`, scanning LAN beacons, or cloning remote Hubs).
+    pub fn workers_snapshot(&self) -> Vec<ManagedWorkerNodeSnapshot> {
+        let trusted_map = self.trusted_workers.read().expect("trusted workers lock");
+        if trusted_map.is_empty() {
+            return Vec::new();
+        }
+        let connected_map = self.connected_workers.read().expect("connected lock");
+        let last_ws_map = self
+            .last_known_workspaces
+            .read()
+            .expect("last workspaces lock");
+
+        let mut workers = Vec::with_capacity(trusted_map.len());
+        for tw in trusted_map.values() {
+            if let Some(conn) = connected_map.get(&tw.node_id) {
+                let ws_list = conn.workspaces.read().expect("worker ws lock").clone();
+                let raw_rtt = conn.rtt_ms.load(Ordering::Relaxed);
+                let rtt_opt = (raw_rtt != RTT_UNMEASURED).then_some(raw_rtt);
+                workers.push(ManagedWorkerNodeSnapshot {
+                    node_id: tw.node_id.clone(),
+                    alias: tw.alias.clone(),
+                    online: true,
+                    remote_addr: Some(conn.remote_addr.clone()),
+                    os: tw.os.clone(),
+                    arch: tw.arch.clone(),
+                    version: conn.version.clone(),
+                    pubkey_fp: tw.pubkey_fp.clone(),
+                    rtt_ms: rtt_opt,
+                    max_ceiling: tw.max_ceiling,
+                    is_manager: tw.is_manager,
+                    paired_at: tw.paired_at,
+                    last_seen: Some(Utc::now()),
+                    workspaces: ws_list,
+                });
+            } else {
+                let (cached_ws, last_seen) = last_ws_map
+                    .get(&tw.node_id)
+                    .map(|(w, ts)| (w.clone(), Some(*ts)))
+                    .unwrap_or_else(|| (Vec::new(), None));
+                workers.push(ManagedWorkerNodeSnapshot {
+                    node_id: tw.node_id.clone(),
+                    alias: tw.alias.clone(),
+                    online: false,
+                    remote_addr: None,
+                    os: tw.os.clone(),
+                    arch: tw.arch.clone(),
+                    version: "-".to_string(),
+                    pubkey_fp: tw.pubkey_fp.clone(),
+                    rtt_ms: None,
+                    max_ceiling: tw.max_ceiling,
+                    is_manager: tw.is_manager,
+                    paired_at: tw.paired_at,
+                    last_seen,
+                    workspaces: cached_ws,
+                });
+            }
+        }
+        workers.sort_by(|a, b| b.online.cmp(&a.online).then_with(|| a.node_id.cmp(&b.node_id)));
+        workers
+    }
+
+    /// Fast remote workspace count without allocating full cluster or config snapshots.
+    pub fn remote_workspace_count(&self) -> usize {
+        let trusted_map = self.trusted_workers.read().expect("trusted workers lock");
+        if trusted_map.is_empty() {
+            return 0;
+        }
+        let connected_map = self.connected_workers.read().expect("connected lock");
+        let last_ws_map = self
+            .last_known_workspaces
+            .read()
+            .expect("last workspaces lock");
+        trusted_map
+            .keys()
+            .map(|nid| {
+                if let Some(conn) = connected_map.get(nid) {
+                    conn.workspaces.read().expect("worker ws lock").len()
+                } else {
+                    last_ws_map.get(nid).map(|(w, _)| w.len()).unwrap_or(0)
+                }
+            })
+            .sum()
+    }
+
+    /// Fast maximum effective `SecurityMode` across paired remote workers.
+    pub fn max_remote_effective_mode(&self) -> Option<SecurityMode> {
+        let trusted_map = self.trusted_workers.read().expect("trusted workers lock");
+        if trusted_map.is_empty() {
+            return None;
+        }
+        let connected_map = self.connected_workers.read().expect("connected lock");
+        let last_ws_map = self
+            .last_known_workspaces
+            .read()
+            .expect("last workspaces lock");
+        let mut best: Option<SecurityMode> = None;
+        for tw in trusted_map.values() {
+            let mode_opt = if let Some(conn) = connected_map.get(&tw.node_id) {
+                conn.workspaces
+                    .read()
+                    .expect("worker ws lock")
+                    .iter()
+                    .map(|w| w.mode.min(tw.max_ceiling))
+                    .max()
+            } else {
+                last_ws_map
+                    .get(&tw.node_id)
+                    .and_then(|(ws, _)| ws.iter().map(|w| w.mode.min(tw.max_ceiling)).max())
+            };
+            if let Some(m) = mode_opt {
+                best = Some(best.map_or(m, |cur| cur.max(m)));
+            }
+        }
+        best
+    }
+
+    /// Build an atomic snapshot of all cluster state for GPUI 120fps rendering and CLI inspection.
+    pub fn snapshot(&self) -> ClusterSnapshot {
+        let cfg = self.config.read().expect("cluster config lock").clone();
+        let now_inst = Instant::now();
+        let active_invite = self.active_invite_snapshot(now_inst);
+
+        let pending_airlocks = {
+            let mut guard = self.pending_airlocks.lock().expect("airlocks lock");
+            guard.retain(|r| r.expires_at > now_inst);
+            guard
+                .iter()
+                .map(|r| {
+                    let mut info = r.info.clone();
+                    info.remaining_secs =
+                        r.expires_at.saturating_duration_since(now_inst).as_secs();
+                    info
+                })
+                .collect()
+        };
+
+        let pending_lan_knocks = {
+            let mut guard = self.pending_lan_knocks.lock().expect("lan knocks lock");
+            guard.retain(|k| k.expires_at > now_inst);
+            guard
+                .iter()
+                .map(|k| {
+                    let mut info = k.info.clone();
+                    info.remaining_secs =
+                        k.expires_at.saturating_duration_since(now_inst).as_secs();
+                    info
+                })
+                .collect()
+        };
+
+        let workers = self.workers_snapshot();
+        let trusted_map = self
+            .trusted_workers
+            .read()
+            .expect("trusted workers lock")
+            .clone();
+
+        let up_statuses = self
+            .upstream_statuses
+            .read()
+            .expect("upstream statuses lock");
+        let upstreams = cfg
+            .cluster
+            .upstreams
+            .iter()
+            .map(|u| {
+                let (phase, rtt_ms) = if !u.enabled {
+                    (UpstreamPhase::Disabled, None)
+                } else {
+                    up_statuses
+                        .get(&u.id)
+                        .cloned()
+                        .unwrap_or((UpstreamPhase::Connecting, None))
+                };
+                let fp = if !u.gateway_pubkey_fp.is_empty() {
+                    u.gateway_pubkey_fp.clone()
+                } else {
+                    crypto::decode_fixed_32_b64(&u.gateway_pubkey_b64, "gw")
+                        .map(|b| compute_pubkey_fingerprint(&b))
+                        .unwrap_or_default()
+                };
+                UpstreamGatewaySnapshot {
+                    id: u.id.clone(),
+                    alias: u.alias.clone(),
+                    url: u.url.clone(),
+                    gateway_pubkey_fp: fp,
+                    expose_workspaces: u.expose_workspaces.clone(),
+                    enabled: u.enabled,
+                    phase,
+                    rtt_ms,
+                }
+            })
+            .collect();
+        drop(up_statuses);
+
+        let trusted_pubkeys: HashSet<&str> =
+            trusted_map.values().map(|w| w.pubkey_b64.as_str()).collect();
+        let upstream_pubkeys: HashSet<&str> = cfg
+            .cluster
+            .upstreams
+            .iter()
+            .map(|u| u.gateway_pubkey_b64.as_str())
+            .collect();
+        let lan_peers = self
+            .discovery
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|svc| svc.snapshot()))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| {
+                !trusted_pubkeys.contains(p.pubkey_b64.as_str())
+                    && !upstream_pubkeys.contains(p.pubkey_b64.as_str())
+            })
+            .collect();
+
+        let mut managed_hubs: Vec<RemoteHubManagementSnapshot> = if cfg.cluster.management_enabled {
+            self.remote_hub_states
+                .read()
+                .expect("remote hub states lock")
+                .values()
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        managed_hubs.sort_by(|a, b| a.upstream_id.cmp(&b.upstream_id));
+
+        ClusterSnapshot {
+            enabled: cfg.cluster.enabled,
+            mcp_enabled: cfg.server.mcp_enabled,
+            expose_local_workspaces: cfg.server.expose_local_workspaces,
+            management_enabled: cfg.cluster.management_enabled,
+            local_node_id: cfg.cluster.node_id,
+            local_node_alias: cfg.cluster.node_alias,
+            local_pubkey_b64: self.identity.pubkey_b64().to_string(),
+            local_pubkey_fp: self.identity.fingerprint().to_string(),
+            accept_workers: cfg.cluster.accept_workers,
+            cluster_bind: cfg.cluster.cluster_bind,
+            lan_discovery: cfg.cluster.lan_discovery,
+            active_invite,
+            pending_airlocks,
+            pending_lan_knocks,
+            workers,
+            upstreams,
+            lan_peers,
+            managed_hubs,
+        }
+    }
+
+    /// Construct a point-in-time `RemoteHubManagementSnapshot` of this node's Peer Directory,
+    /// pending SAS node airlocks, and pending/active OAuth 2.1 authorizations for connected Managers.
+    pub fn build_local_hub_management_snapshot(&self) -> RemoteHubManagementSnapshot {
+        let now_inst = Instant::now();
+        let (hub_node_id, hub_alias, mcp_enabled) = {
+            let cfg = self.config.read().expect("cluster config lock");
+            (
+                cfg.cluster.node_id.clone(),
+                cfg.cluster.node_alias.clone(),
+                cfg.server.mcp_enabled,
+            )
+        };
+        let active_invite = self.active_invite_snapshot(now_inst);
+        let peers = self
+            .workers_snapshot()
+            .into_iter()
+            .map(|w| RemotePeerNodeDto {
+                node_id: w.node_id,
+                alias: w.alias,
+                online: w.online,
+                remote_addr: w.remote_addr,
+                os: w.os,
+                arch: w.arch,
+                version: w.version,
+                pubkey_fp: w.pubkey_fp,
+                rtt_ms: w.rtt_ms,
+                max_ceiling: w.max_ceiling,
+                is_manager: w.is_manager,
+                workspaces: w.workspaces,
+            })
+            .collect();
+
+        let pending_airlocks = {
+            let mut guard = self.pending_airlocks.lock().expect("airlocks lock");
+            guard.retain(|r| r.expires_at > now_inst);
+            guard
+                .iter()
+                .map(|r| RemotePendingAirlockDto {
+                    pairing_id: r.info.pairing_id.clone(),
+                    requested_node_id: r.info.requested_node_id.clone(),
+                    alias: r.info.alias.clone(),
+                    remote_addr: r.info.remote_addr.clone(),
+                    os: r.info.os.clone(),
+                    arch: r.info.arch.clone(),
+                    version: r.info.version.clone(),
+                    pubkey_fp: r.info.pubkey_fp.clone(),
+                    sas_code: r.info.sas_code.clone(),
+                    remaining_secs: r.expires_at.saturating_duration_since(now_inst).as_secs(),
+                    grant_management_requested: r.info.grant_management_requested,
+                    candidate_workspaces: r.info.candidate_workspaces.clone(),
+                })
+                .collect()
+        };
+
+        let oauth_opt = self.oauth.read().expect("cluster oauth lock").clone();
+        let (oauth_enabled, pending_oauth_consents, oauth_clients) = if let Some(oauth) = oauth_opt
+        {
+            let (raw_pending, raw_clients) = oauth.management_summary();
+            let pending = raw_pending
+                .into_iter()
+                .map(|p| RemoteOAuthPendingDto {
+                    nonce: p.nonce,
+                    pairing_code: p.pairing_code,
+                    client_id: p.client_id,
+                    client_name: p.client_name,
+                    redirect_uri: p.redirect_uri,
+                    scope: p.scope,
+                    remaining_secs: p.remaining_secs,
+                })
+                .collect();
+            let clients = raw_clients
+                .into_iter()
+                .map(|(c, active_a, active_r)| RemoteOAuthClientDto {
+                    client_id: c.client_id,
+                    client_name: c.client_name,
+                    is_dynamic: c.is_dynamic,
+                    active_access_tokens: active_a,
+                    active_refresh_tokens: active_r,
+                })
+                .collect();
+            (true, pending, clients)
+        } else {
+            (false, Vec::new(), Vec::new())
+        };
+
+        RemoteHubManagementSnapshot {
+            upstream_id: String::new(),
+            hub_node_id,
+            hub_alias,
+            hub_pubkey_fp: self.identity.fingerprint().to_string(),
+            mcp_enabled,
+            oauth_enabled,
+            active_invite_uri: active_invite.as_ref().map(|i| i.join_uri.clone()),
+            active_invite_remaining_secs: active_invite
+                .as_ref()
+                .map(|i| i.remaining_secs)
+                .unwrap_or(0),
+            peers,
+            pending_airlocks,
+            pending_oauth_consents,
+            oauth_clients,
+        }
+    }
+
+    /// Push the latest `ManagementStateSync` snapshot losslessly to all connected `is_manager == true` peers
+    /// via per-connection `tokio::sync::watch` coalescing channels (`O(N)` fast-path when zero managers online).
+    pub fn push_management_sync_to_managers(&self) {
+        let manager_txs: Vec<watch::Sender<Option<Arc<RemoteHubManagementSnapshot>>>> = {
+            let guard = self.connected_workers.read().expect("connected lock");
+            guard
+                .values()
+                .filter(|h| h.is_manager.load(Ordering::Relaxed))
+                .map(|h| h.mgmt_sync_tx.clone())
+                .collect()
+        };
+        if manager_txs.is_empty() {
+            return;
+        }
+        let state = Arc::new(self.build_local_hub_management_snapshot());
+        for tx in manager_txs {
+            let _ = tx.send(Some(state.clone()));
+        }
+    }
+
+    fn record_admin_request_id(&self, req_id: &str) -> Result<()> {
+        self.seen_admin_requests
+            .lock()
+            .expect("seen admin reqs lock")
+            .record(req_id.to_string(), "remote admin request_id")
+    }
+
+    fn execute_remote_admin_action(
+        &self,
+        manager_node_id: &str,
+        action: RemoteAdminAction,
+    ) -> TunnelFrame {
+        let mk_resp = |ok: bool,
+                       msg: String,
+                       invite_uri: Option<String>,
+                       invite_gw_url: Option<String>| {
+            TunnelFrame::RemoteAdminResponse {
+                request_id: String::new(),
+                ok,
+                message: msg,
+                invite_uri,
+                invite_gw_url,
+            }
+        };
+
+        match action {
+            RemoteAdminAction::ApproveNodeAirlock {
+                target,
+                max_ceiling,
+                grant_management,
+            } => match self.approve_pending_airlock_with_role(&target, max_ceiling, grant_management)
+            {
+                Ok(alias) => mk_resp(
+                    true,
+                    format!("Approved node '{alias}' (by manager '{manager_node_id}')"),
+                    None,
+                    None,
+                ),
+                Err(err) => mk_resp(false, err.to_string(), None, None),
+            },
+            RemoteAdminAction::RejectNodeAirlock { target } => {
+                if self.reject_pending_airlock(&target) {
+                    mk_resp(true, format!("Rejected pairing '{target}'"), None, None)
+                } else {
+                    mk_resp(
+                        false,
+                        "Pending node pairing request not found or expired".to_string(),
+                        None,
+                        None,
+                    )
+                }
+            }
+            RemoteAdminAction::SetWorkerCeiling {
+                node_id,
+                max_ceiling,
+            } => {
+                if self.set_worker_ceiling(&node_id, max_ceiling) {
+                    mk_resp(
+                        true,
+                        format!("Updated ceiling for '{node_id}' to {max_ceiling:?}"),
+                        None,
+                        None,
+                    )
+                } else {
+                    mk_resp(false, format!("Unknown worker node '{node_id}'"), None, None)
+                }
+            }
+            RemoteAdminAction::SetWorkerManagerRole {
+                node_id,
+                is_manager,
+            } => {
+                if node_id == manager_node_id && !is_manager {
+                    return mk_resp(
+                        false,
+                        "Cannot demote own active Management Node session remotely".to_string(),
+                        None,
+                        None,
+                    );
+                }
+                if self.set_worker_manager_role(&node_id, is_manager) {
+                    mk_resp(
+                        true,
+                        format!("Updated manager role for '{node_id}' -> {is_manager}"),
+                        None,
+                        None,
+                    )
+                } else {
+                    mk_resp(false, format!("Unknown worker node '{node_id}'"), None, None)
+                }
+            }
+            RemoteAdminAction::RevokeWorker { node_id } => {
+                if node_id == manager_node_id {
+                    return mk_resp(
+                        false,
+                        "Cannot self-revoke own active Management Node tunnel".to_string(),
+                        None,
+                        None,
+                    );
+                }
+                let ok = self.revoke_worker(&node_id);
+                if ok {
+                    self.local_registry.clear_bindings_for_node(&node_id);
+                    mk_resp(true, format!("Revoked worker node '{node_id}'"), None, None)
+                } else {
+                    mk_resp(false, format!("Unknown worker node '{node_id}'"), None, None)
+                }
+            }
+            RemoteAdminAction::MintEnrollmentTicket {
+                ttl_secs,
+                grant_management,
+            } => match self.mint_enrollment_ticket_with_options(
+                ttl_secs,
+                None,
+                None,
+                grant_management,
+            ) {
+                Ok(inv) => mk_resp(
+                    true,
+                    "Minted single-use enrollment ticket".to_string(),
+                    Some(inv.join_uri),
+                    Some(inv.gw_url),
+                ),
+                Err(err) => mk_resp(false, err.to_string(), None, None),
+            },
+            RemoteAdminAction::ApproveOAuthConsent { target } => {
+                let Some(oauth) = self.oauth.read().expect("cluster oauth lock").clone() else {
+                    return mk_resp(false, "OAuth 2.1 is not enabled on this Hub".to_string(), None, None);
+                };
+                if oauth.approve_pending_consent(&target) {
+                    tracing::info!(
+                        approved_by = %manager_node_id,
+                        target = %target,
+                        "OAuth 2.1 consent approved remotely by Management Node"
+                    );
+                    mk_resp(true, "Approved OAuth 2.1 authorization request".to_string(), None, None)
+                } else {
+                    mk_resp(
+                        false,
+                        "Pending OAuth 2.1 request not found or already resolved".to_string(),
+                        None,
+                        None,
+                    )
+                }
+            }
+            RemoteAdminAction::RejectOAuthConsent { target } => {
+                let Some(oauth) = self.oauth.read().expect("cluster oauth lock").clone() else {
+                    return mk_resp(false, "OAuth 2.1 is not enabled on this Hub".to_string(), None, None);
+                };
+                if oauth.reject_pending_consent(&target) {
+                    mk_resp(true, "Rejected OAuth 2.1 authorization request".to_string(), None, None)
+                } else {
+                    mk_resp(
+                        false,
+                        "Pending OAuth 2.1 request not found or already resolved".to_string(),
+                        None,
+                        None,
+                    )
+                }
+            }
+            RemoteAdminAction::RevokeOAuthClientTokens { client_id } => {
+                let Some(oauth) = self.oauth.read().expect("cluster oauth lock").clone() else {
+                    return mk_resp(false, "OAuth 2.1 is not enabled on this Hub".to_string(), None, None);
+                };
+                let (a, r) = oauth.revoke_client_tokens(&client_id);
+                mk_resp(
+                    true,
+                    format!("Revoked {a} access + {r} refresh token(s) for '{client_id}'"),
+                    None,
+                    None,
+                )
+            }
+        }
+    }
+
+    /// Dispatch an `Ed25519`-signed `RemoteAdminAction` from this Management Node to a connected Hub
+    /// over the existing outbound E2EE reverse tunnel.
+    pub async fn send_remote_admin_action(
+        &self,
+        upstream_query: &str,
+        action: RemoteAdminAction,
+    ) -> Result<(String, Option<String>, Option<String>)> {
+        if !self
+            .config
+            .read()
+            .expect("cluster config lock")
+            .cluster
+            .management_enabled
+        {
+            bail!("Management Node feature (`cluster.management_enabled`) is disabled on this instance");
+        }
+
+        let q = upstream_query.trim();
+        let resolved_up_id = {
+            let handles = self
+                .upstream_admin_handles
+                .read()
+                .expect("upstream admin handles lock");
+            if handles.contains_key(q) {
+                Some(q.to_string())
+            } else {
+                let hubs = self
+                    .remote_hub_states
+                    .read()
+                    .expect("remote hub states lock");
+                let cfg = self.config.read().expect("cluster config lock");
+                cfg.cluster
+                    .upstreams
+                    .iter()
+                    .find(|u| {
+                        u.id.eq_ignore_ascii_case(q)
+                            || u.alias.eq_ignore_ascii_case(q)
+                            || hubs.get(&u.id).is_some_and(|h| {
+                                h.hub_node_id.eq_ignore_ascii_case(q)
+                                    || h.hub_alias.eq_ignore_ascii_case(q)
+                            })
+                    })
+                    .map(|u| u.id.clone())
+                    .or_else(|| (q.is_empty() && handles.len() == 1).then(|| handles.keys().next().cloned()).flatten())
+            }
+        }
+        .ok_or_else(|| anyhow!("No connected managed Hub matching '{q}'"))?;
+
+        let handle = self
+            .upstream_admin_handles
+            .read()
+            .expect("upstream admin handles lock")
+            .get(&resolved_up_id)
+            .cloned()
+            .ok_or_else(|| {
+                anyhow!("This node does not hold active Management Node privileges on '{resolved_up_id}'")
+            })?;
+
+        let request_id = Uuid::new_v4().to_string();
+        let timestamp_unix = Utc::now().timestamp();
+        let action_json = serde_json::to_string(&action)?;
+        let signature_b64 = sign_remote_admin_cmd(
+            &self.identity,
+            &handle.gw_pubkey,
+            &request_id,
+            timestamp_unix,
+            &action_json,
+        );
+
+        let (resp_tx, resp_rx) = oneshot::channel();
+        handle
+            .pending_rpcs
+            .lock()
+            .expect("pending admin rpcs lock")
+            .insert(request_id.clone(), resp_tx);
+
+        if handle
+            .frame_tx
+            .send(TunnelFrame::RemoteAdminRequest {
+                request_id: request_id.clone(),
+                timestamp_unix,
+                action_json,
+                signature_b64,
+            })
+            .await
+            .is_err()
+        {
+            handle
+                .pending_rpcs
+                .lock()
+                .expect("pending admin rpcs lock")
+                .remove(&request_id);
+            bail!("Tunnel to Hub '{resolved_up_id}' closed before sending admin action");
+        }
+
+        match tokio::time::timeout(Duration::from_secs(10), resp_rx).await {
+            Ok(Ok(TunnelFrame::RemoteAdminResponse {
+                ok,
+                message,
+                invite_uri,
+                invite_gw_url,
+                ..
+            })) => {
+                if ok {
+                    Ok((message, invite_uri, invite_gw_url))
+                } else {
+                    bail!("{message}")
+                }
+            }
+            Ok(_) => bail!("Hub '{resolved_up_id}' disconnected before replying"),
+            Err(_) => {
+                handle
+                    .pending_rpcs
+                    .lock()
+                    .expect("pending admin rpcs lock")
+                    .remove(&request_id);
+                bail!("Remote admin command to Hub '{resolved_up_id}' timed out");
+            }
+        }
+    }
+
+    /// Resolve a remote worker snapshot by `node_id` or `alias`.
+    pub fn find_remote_worker(&self, query: &str) -> Option<ManagedWorkerNodeSnapshot> {
+        let q = query.trim();
+        if q.is_empty() {
+            return None;
+        }
+        self.workers_snapshot()
+            .into_iter()
+            .find(|w| w.node_id.eq_ignore_ascii_case(q) || w.alias.eq_ignore_ascii_case(q))
+    }
+
+    /// Forward an MCP tool call over the authenticated E2EE tunnel to a connected remote Worker Node.
+    pub async fn call_remote_tool(
+        &self,
+        node_id: &str,
+        tool: &str,
+        mut arguments: Value,
+        session_id: Option<&str>,
+        client_id: Option<&str>,
+        timeout: Duration,
+    ) -> Result<(ToolCallOutcome, u64)> {
+        let (frame_tx, in_flight, rtt_cached) = {
+            let guard = self.connected_workers.read().expect("connected lock");
+            let Some(conn) = guard.get(node_id) else {
+                bail!("NODE_OFFLINE: Worker node '{node_id}' is currently offline");
+            };
+            (
+                conn.frame_tx.clone(),
+                conn.in_flight.clone(),
+                conn.rtt_ms.load(Ordering::Relaxed),
+            )
+        };
+
+        // Strip `node` before sending so the remote Worker resolves `workspace` on its own local registry.
+        if let Value::Object(ref mut map) = arguments {
+            map.remove("node");
+        }
+
+        let request_id = Uuid::new_v4().to_string();
+        let (resp_tx, resp_rx) = oneshot::channel();
+        {
+            in_flight
+                .lock()
+                .expect("in_flight lock")
+                .insert(request_id.clone(), resp_tx);
+        }
+
+        let send_res = frame_tx
+            .send(TunnelFrame::ToolCallRequest {
+                request_id: request_id.clone(),
+                tool: tool.to_string(),
+                arguments,
+                session_id: session_id.map(String::from),
+                client_id: client_id.map(String::from),
+            })
+            .await;
+
+        if send_res.is_err() {
+            in_flight.lock().expect("in_flight lock").remove(&request_id);
+            bail!("Worker node '{node_id}' tunnel closed while dispatching '{tool}'");
+        }
+
+        let started = Instant::now();
+        let recv_res = tokio::time::timeout(timeout, resp_rx).await;
+        let roundtrip_ms = started.elapsed().as_millis() as u64;
+
+        match recv_res {
+            Ok(Ok(TunnelFrame::ToolCallResponse {
+                output,
+                audit_status,
+                audit_error,
+                workspace_alias,
+                exec_ms,
+                ..
+            })) => {
+                let measured_rtt = if rtt_cached != RTT_UNMEASURED {
+                    rtt_cached
+                } else {
+                    roundtrip_ms.saturating_sub(exec_ms)
+                };
+                let static_status: &'static str = match audit_status.as_str() {
+                    "ok" => "ok",
+                    "denied" => "denied",
+                    "internal_error" => "internal_error",
+                    _ => "error",
+                };
+                Ok((
+                    ToolCallOutcome {
+                        output,
+                        audit_status: static_status,
+                        audit_error,
+                        workspace_alias,
+                        node_id: Some(node_id.to_string()),
+                        tunnel_rtt_ms: Some(measured_rtt),
+                    },
+                    measured_rtt,
+                ))
+            }
+            Ok(_) => bail!("Worker node '{node_id}' disconnected before completing '{tool}'"),
+            Err(_) => {
+                in_flight.lock().expect("in_flight lock").remove(&request_id);
+                bail!(
+                    "Remote tool '{tool}' on worker node '{node_id}' timed out after {}s",
+                    timeout.as_secs()
+                );
+            }
+        }
+    }
+
+    // =========================================================================
+    // Inbound Gateway WebSocket Tunnel Handler (`/cluster/tunnel`)
+    // =========================================================================
+
+    pub async fn handle_inbound_ws(
+        self: Arc<Self>,
+        socket: WebSocket,
+        remote_addr: String,
+        remote_ip: Option<IpAddr>,
+    ) {
+        if let Err(err) = self
+            .run_inbound_worker_session(socket, remote_addr.clone(), remote_ip)
+            .await
+        {
+            tracing::debug!(remote = %remote_addr, error = %err, "Worker tunnel closed");
+        }
+    }
+
+    async fn run_inbound_worker_session(
+        self: &Arc<Self>,
+        mut socket: WebSocket,
+        remote_addr: String,
+        remote_ip: Option<IpAddr>,
+    ) -> Result<()> {
+        let (cluster_enabled, accept_workers, gw_alias, hb_interval, hb_timeout) = {
+            let cfg = self.config.read().expect("cluster config lock");
+            (
+                cfg.cluster.enabled,
+                cfg.cluster.accept_workers,
+                cfg.cluster.node_alias.clone(),
+                Duration::from_secs(cfg.cluster.heartbeat_interval_secs.max(5)),
+                Duration::from_secs(cfg.cluster.heartbeat_timeout_secs.max(15)),
+            )
+        };
+        if !self.is_peer_ip_allowed(remote_ip) {
+            let _ = socket
+                .send(AxumWsMessage::Text(
+                    serde_json::to_string(&GatewayHelloWire::err(
+                        "Peer IP is not permitted by cluster.cluster_allow_cidrs",
+                    ))?
+                    .into(),
+                ))
+                .await;
+            bail!("Worker IP blocked by cluster_allow_cidrs");
+        }
+        if !cluster_enabled || !accept_workers {
+            let _ = socket
+                .send(AxumWsMessage::Text(
+                    serde_json::to_string(&GatewayHelloWire::err(
+                        "Gateway does not accept worker node connections",
+                    ))?
+                    .into(),
+                ))
+                .await;
+            bail!("Worker connections disabled");
+        }
+
+        // Step 1: Receive signed `WorkerHelloWire` (zero cleartext workspace paths!)
+        let raw_hello = tokio::time::timeout(HANDSHAKE_IO_TIMEOUT, socket.next())
+            .await
+            .context("Worker handshake hello timed out")?
+            .ok_or_else(|| anyhow!("Socket closed before worker hello"))??;
+
+        let hello_text = match raw_hello {
+            AxumWsMessage::Text(t) if t.len() <= 16 * 1024 => t.to_string(),
+            AxumWsMessage::Binary(b) if b.len() <= 16 * 1024 => String::from_utf8(b.to_vec())?,
+            AxumWsMessage::Text(_) | AxumWsMessage::Binary(_) => {
+                bail!("Oversized WorkerHelloWire frame rejected (>16 KiB)")
+            }
+            _ => bail!("Expected WorkerHelloWire JSON frame"),
+        };
+        let hello: WorkerHelloWire =
+            serde_json::from_str(&hello_text).context("Invalid WorkerHelloWire payload")?;
+
+        if hello.protocol != CLUSTER_PROTOCOL_VERSION {
+            let _ = socket
+                .send(AxumWsMessage::Text(
+                    serde_json::to_string(&GatewayHelloWire::err(format!(
+                        "Unsupported cluster protocol '{}'",
+                        hello.protocol
+                    )))?
+                    .into(),
+                ))
+                .await;
+            bail!("Protocol mismatch");
+        }
+
+        let auth_tag = hello.auth.signing_tag();
+        let meta = WorkerInitMeta {
+            protocol: &hello.protocol,
+            node_id: &hello.node_id,
+            alias: &hello.alias,
+            os: &hello.os,
+            arch: &hello.arch,
+            version: &hello.version,
+            auth_binding: &auth_tag,
+        };
+        let verified = match verify_worker_init(
+            &meta,
+            &hello.worker_pubkey_b64,
+            &hello.worker_eph_b64,
+            &hello.worker_nonce_b64,
+            hello.timestamp_unix,
+            &hello.signature_b64,
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = socket
+                    .send(AxumWsMessage::Text(
+                        serde_json::to_string(&GatewayHelloWire::err(err.to_string()))?.into(),
+                    ))
+                    .await;
+                return Err(err);
+            }
+        };
+
+        // Check existing trust or claim single-use enrollment ticket BEFORE committing resources
+        // or recording in `seen_nonces` (preventing unauthenticated strangers from evicting nonces).
+        enum AuthOutcome {
+            AlreadyTrusted(PersistedTrustedWorker),
+            NeedsAirlock {
+                pre_approved: Option<SecurityMode>,
+                grant_management: bool,
+                claimed_token: String,
+                existing_node_id: Option<String>,
+            },
+        }
+
+        let existing_trust = self
+            .trusted_workers
+            .read()
+            .expect("trusted workers lock")
+            .values()
+            .find(|w| w.pubkey_b64 == hello.worker_pubkey_b64)
+            .cloned();
+
+        let auth_outcome = match (&hello.auth, existing_trust) {
+            (_, Some(mut trusted)) => {
+                if let Err(err) = self.record_handshake_nonce(verified.worker_nonce) {
+                    let _ = socket
+                        .send(AxumWsMessage::Text(
+                            serde_json::to_string(&GatewayHelloWire::err(err.to_string()))?.into(),
+                        ))
+                        .await;
+                    return Err(err);
+                }
+                if let HandshakeAuthMode::Enrollment { ticket_token } = &hello.auth
+                    && let Ok((pre_approved, grant_mgmt)) = self.claim_enrollment_ticket(
+                        ticket_token,
+                        &hello.worker_pubkey_b64,
+                        remote_ip,
+                    )
+                {
+                    if grant_mgmt && !trusted.is_manager && pre_approved.is_none() {
+                        // SECURITY: An already-paired non-manager worker presenting a non-pre-approved
+                        // `grant_management` invite MUST pass through the 6-digit SAS Airlock so a
+                        // human manager explicitly approves the privilege elevation.
+                        AuthOutcome::NeedsAirlock {
+                            pre_approved: None,
+                            grant_management: true,
+                            claimed_token: ticket_token.clone(),
+                            existing_node_id: Some(trusted.node_id),
+                        }
+                    } else {
+                        if pre_approved.is_some() && grant_mgmt {
+                            trusted.is_manager = true;
+                        }
+                        self.finalize_enrollment_ticket(Some(ticket_token));
+                        AuthOutcome::AlreadyTrusted(trusted)
+                    }
+                } else {
+                    AuthOutcome::AlreadyTrusted(trusted)
+                }
+            }
+            (HandshakeAuthMode::KnownTrust, None) => {
+                let _ = socket
+                    .send(AxumWsMessage::Text(
+                        serde_json::to_string(&GatewayHelloWire::err(
+                            "Worker public key is not trusted by this Gateway (revoked or unpaired)",
+                        ))?
+                        .into(),
+                    ))
+                    .await;
+                bail!("Untrusted worker public key");
+            }
+            (HandshakeAuthMode::Enrollment { ticket_token }, None) => {
+                match self.claim_enrollment_ticket(
+                    ticket_token,
+                    &hello.worker_pubkey_b64,
+                    remote_ip,
+                ) {
+                    Ok((pre_approved, grant_management)) => {
+                        if let Err(err) = self.record_handshake_nonce(verified.worker_nonce) {
+                            let _ = socket
+                                .send(AxumWsMessage::Text(
+                                    serde_json::to_string(&GatewayHelloWire::err(err.to_string()))?
+                                        .into(),
+                                ))
+                                .await;
+                            return Err(err);
+                        }
+                        AuthOutcome::NeedsAirlock {
+                            pre_approved,
+                            grant_management,
+                            claimed_token: ticket_token.clone(),
+                            existing_node_id: None,
+                        }
+                    }
+                    Err(err) => {
+                        let _ = socket
+                            .send(AxumWsMessage::Text(
+                                serde_json::to_string(&GatewayHelloWire::err(err.to_string()))?
+                                    .into(),
+                            ))
+                            .await;
+                        return Err(err);
+                    }
+                }
+            }
+        };
+
+        // Step 2: Complete mutual ECDHE + Ed25519 response & derive ChaCha20-Poly1305 ciphers + 6-digit SAS
+        let (gw_eph_sk, gw_eph_pk, gw_nonce) = generate_ephemeral_x25519()?;
+        let transcript = compute_transcript_hash(
+            &verified.init_payload,
+            &gw_alias,
+            self.identity.pubkey_bytes(),
+            &gw_eph_pk,
+            &gw_nonce,
+        );
+        let resp_sig = sign_gateway_resp(&self.identity, &transcript);
+        let gw_hello = GatewayHelloWire {
+            ok: true,
+            error: None,
+            gateway_alias: gw_alias.clone(),
+            gw_pubkey_b64: self.identity.pubkey_b64().to_string(),
+            gw_eph_b64: URL_SAFE_NO_PAD.encode(gw_eph_pk),
+            gw_nonce_b64: URL_SAFE_NO_PAD.encode(gw_nonce),
+            signature_b64: resp_sig,
+        };
+        socket
+            .send(AxumWsMessage::Text(serde_json::to_string(&gw_hello)?.into()))
+            .await?;
+
+        let (mut send_cipher, mut recv_cipher, sas_code) =
+            derive_tunnel_ciphers(gw_eph_sk, &verified.worker_eph, &transcript, false)?;
+
+        // Step 2b: Receive initial encrypted `WorkspacesManifest` frame inside ChaCha20-Poly1305!
+        let initial_workspaces = loop {
+            let raw_manifest = tokio::time::timeout(HANDSHAKE_IO_TIMEOUT, socket.next())
+                .await
+                .context("Timed out waiting for encrypted WorkspacesManifest frame")?
+                .ok_or_else(|| anyhow!("Socket closed before encrypted WorkspacesManifest"))??;
+            match raw_manifest {
+                AxumWsMessage::Binary(cipher_bytes) => {
+                    let plain = recv_cipher.open(&cipher_bytes)?;
+                    match serde_json::from_slice::<TunnelFrame>(&plain)? {
+                        TunnelFrame::WorkspacesManifest { workspaces } => break workspaces,
+                        _ => bail!("Expected initial TunnelFrame::WorkspacesManifest"),
+                    }
+                }
+                AxumWsMessage::Close(_) => bail!("Worker closed socket during manifest exchange"),
+                _ => continue,
+            }
+        };
+
+        // Step 3: Resolve SAS Pairing Airlock if newly enrolling
+        let worker_fp = compute_pubkey_fingerprint(&verified.worker_pub);
+        let trusted_record = match auth_outcome {
+            AuthOutcome::AlreadyTrusted(mut rec) => {
+                if !hello.alias.trim().is_empty() {
+                    rec.alias = hello.alias.trim().to_string();
+                }
+                rec.os = hello.os.clone();
+                rec.arch = hello.arch.clone();
+                self.trusted_workers
+                    .write()
+                    .expect("trusted workers lock")
+                    .insert(rec.node_id.clone(), rec.clone());
+                rec
+            }
+            AuthOutcome::NeedsAirlock {
+                pre_approved,
+                grant_management,
+                claimed_token,
+                existing_node_id,
+            } => {
+                let (approved_ceiling, approved_is_manager) = if let Some(ceiling) = pre_approved {
+                    self.finalize_enrollment_ticket(Some(&claimed_token));
+                    (ceiling, grant_management)
+                } else {
+                    if !self.can_accept_new_enrollments() {
+                        self.finalize_enrollment_ticket(Some(&claimed_token));
+                        let rej = serde_json::to_vec(&TunnelFrame::PairRejected {
+                            reason: "New node enrollment is locked on this node (Management Node capability is disabled and no remote Management Node is paired)".to_string(),
+                        })?;
+                        let _ = socket
+                            .send(AxumWsMessage::Binary(send_cipher.seal(&rej)?.into()))
+                            .await;
+                        bail!("Node enrollment locked");
+                    }
+
+                    let pairing_id = Uuid::new_v4().to_string();
+                    let pending_frame = serde_json::to_vec(&TunnelFrame::PairPending {
+                        pairing_id: pairing_id.clone(),
+                        sas_code: sas_code.clone(),
+                        expires_in_secs: AIRLOCK_DECISION_TIMEOUT.as_secs(),
+                    })?;
+                    socket
+                        .send(AxumWsMessage::Binary(
+                            send_cipher.seal(&pending_frame)?.into(),
+                        ))
+                        .await?;
+
+                    let (dec_tx, dec_rx) = oneshot::channel();
+                    let airlocks_full = {
+                        let mut airlocks = self.pending_airlocks.lock().expect("airlocks lock");
+                        let now = Instant::now();
+                        // Remove expired entries AND any superseded pending entry from the same public key
+                        airlocks.retain(|r| {
+                            r.expires_at > now && r.info.pubkey_b64 != hello.worker_pubkey_b64
+                        });
+                        if airlocks.len() >= MAX_PENDING_AIRLOCKS {
+                            true
+                        } else {
+                            airlocks.push(PendingAirlockRecord {
+                                info: PendingNodeAirlockInfo {
+                                    pairing_id: pairing_id.clone(),
+                                    requested_node_id: hello.node_id.clone(),
+                                    alias: hello.alias.clone(),
+                                    remote_addr: remote_addr.clone(),
+                                    os: hello.os.clone(),
+                                    arch: hello.arch.clone(),
+                                    version: hello.version.clone(),
+                                    pubkey_b64: hello.worker_pubkey_b64.clone(),
+                                    pubkey_fp: worker_fp.clone(),
+                                    sas_code: sas_code.clone(),
+                                    grant_management_requested: grant_management,
+                                    candidate_workspaces: initial_workspaces.clone(),
+                                    remaining_secs: AIRLOCK_DECISION_TIMEOUT.as_secs(),
+                                },
+                                expires_at: now + AIRLOCK_DECISION_TIMEOUT,
+                                decision_tx: Some(dec_tx),
+                            });
+                            false
+                        }
+                    };
+                    if airlocks_full {
+                        let rej = serde_json::to_vec(&TunnelFrame::PairRejected {
+                            reason: "Too many pending pairing requests on Gateway".to_string(),
+                        })?;
+                        let _ = socket
+                            .send(AxumWsMessage::Binary(send_cipher.seal(&rej)?.into()))
+                            .await;
+                        bail!("Pending airlocks full");
+                    }
+                    self.push_management_sync_to_managers();
+                    self.notify_changed();
+
+                    tracing::info!(
+                        alias = %hello.alias,
+                        sas = %sas_code,
+                        fp = %worker_fp,
+                        grant_management = grant_management,
+                        "New peer node awaiting SAS Airlock approval"
+                    );
+
+                    let mut dec_rx = dec_rx;
+                    let airlock_deadline = tokio::time::sleep(AIRLOCK_DECISION_TIMEOUT);
+                    tokio::pin!(airlock_deadline);
+
+                    loop {
+                        tokio::select! {
+                            dec = &mut dec_rx => {
+                                match dec {
+                                    Ok(AirlockDecision::Approve { max_ceiling, grant_management: gm }) => {
+                                        self.finalize_enrollment_ticket(Some(&claimed_token));
+                                        break (max_ceiling, gm || grant_management);
+                                    }
+                                    Ok(AirlockDecision::Reject) => {
+                                        self.finalize_enrollment_ticket(Some(&claimed_token));
+                                        let rej = serde_json::to_vec(&TunnelFrame::PairRejected {
+                                            reason: "Pairing rejected in Gateway SAS Airlock".to_string(),
+                                        })?;
+                                        let _ = socket
+                                            .send(AxumWsMessage::Binary(send_cipher.seal(&rej)?.into()))
+                                            .await;
+                                        bail!("Worker pairing rejected");
+                                    }
+                                    Err(_) => {
+                                        self.pending_airlocks
+                                            .lock()
+                                            .expect("airlocks lock")
+                                            .retain(|r| r.info.pairing_id != pairing_id);
+                                        self.push_management_sync_to_managers();
+                                        self.notify_changed();
+                                        bail!("SAS Airlock channel dropped");
+                                    }
+                                }
+                            }
+                            _ = &mut airlock_deadline => {
+                                self.finalize_enrollment_ticket(Some(&claimed_token));
+                                self.pending_airlocks
+                                    .lock()
+                                    .expect("airlocks lock")
+                                    .retain(|r| r.info.pairing_id != pairing_id);
+                                self.push_management_sync_to_managers();
+                                self.notify_changed();
+                                let rej = serde_json::to_vec(&TunnelFrame::PairRejected {
+                                    reason: "SAS Airlock approval timed out".to_string(),
+                                })?;
+                                let _ = socket
+                                    .send(AxumWsMessage::Binary(send_cipher.seal(&rej)?.into()))
+                                    .await;
+                                bail!("Worker pairing timed out");
+                            }
+                            ws_ev = socket.next() => {
+                                match ws_ev {
+                                    None | Some(Err(_)) | Some(Ok(AxumWsMessage::Close(_))) => {
+                                        self.pending_airlocks
+                                            .lock()
+                                            .expect("airlocks lock")
+                                            .retain(|r| r.info.pairing_id != pairing_id);
+                                        self.push_management_sync_to_managers();
+                                        self.notify_changed();
+                                        bail!("Worker disconnected while awaiting SAS Airlock approval");
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                };
+
+                // Reuse existing `node_id` on privilege upgrade, or assign unique collision-free `node_id`
+                let mut trusted_guard =
+                    self.trusted_workers.write().expect("trusted workers lock");
+                let assigned_id = if let Some(existing_id) = existing_node_id {
+                    existing_id
+                } else {
+                    let mut used_ids: HashSet<String> = trusted_guard.keys().cloned().collect();
+                    used_ids.insert("local".to_string());
+                    used_ids.insert("self".to_string());
+                    let (local_nid, _) = self.local_node_identifiers();
+                    if !local_nid.is_empty() {
+                        used_ids.insert(local_nid);
+                    }
+                    let seed = if !hello.node_id.trim().is_empty()
+                        && !hello.node_id.eq_ignore_ascii_case("local")
+                    {
+                        &hello.node_id
+                    } else {
+                        &hello.alias
+                    };
+                    make_unique_workspace_id(seed, &mut used_ids)
+                };
+                let alias = if hello.alias.trim().is_empty() {
+                    assigned_id.clone()
+                } else {
+                    hello.alias.trim().to_string()
+                };
+                let rec = PersistedTrustedWorker {
+                    node_id: assigned_id.clone(),
+                    alias,
+                    pubkey_b64: hello.worker_pubkey_b64.clone(),
+                    pubkey_fp: worker_fp,
+                    os: hello.os.clone(),
+                    arch: hello.arch.clone(),
+                    max_ceiling: approved_ceiling,
+                    paired_at: Utc::now(),
+                    is_manager: approved_is_manager,
+                };
+                trusted_guard.insert(assigned_id.clone(), rec.clone());
+                drop(trusted_guard);
+                if let Ok(mut cfg) = self.config.write() {
+                    cfg.cluster
+                        .worker_ceilings
+                        .insert(assigned_id, approved_ceiling);
+                }
+                rec
+            }
+        };
+
+        let node_id = trusted_record.node_id.clone();
+        let worker_pubkey_b64 = trusted_record.pubkey_b64.clone();
+        let is_manager_flag = Arc::new(AtomicBool::new(trusted_record.is_manager));
+        let approved_bytes = serde_json::to_vec(&TunnelFrame::PairApproved {
+            assigned_node_id: node_id.clone(),
+            gateway_alias: gw_alias,
+            max_ceiling: trusted_record.max_ceiling,
+            is_manager: trusted_record.is_manager,
+        })?;
+        socket
+            .send(AxumWsMessage::Binary(
+                send_cipher.seal(&approved_bytes)?.into(),
+            ))
+            .await?;
+
+        // Step 4: Register active worker tunnel (superseding & immediately aborting any zombie stale session)
+        let conn_gen = self.next_conn_gen.fetch_add(1, Ordering::Relaxed);
+        let rtt_ms = Arc::new(AtomicU64::new(RTT_UNMEASURED));
+        let workspaces = Arc::new(RwLock::new(initial_workspaces.clone()));
+        let in_flight: Arc<Mutex<HashMap<String, oneshot::Sender<TunnelFrame>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (frame_tx, mut frame_rx) = mpsc::channel::<TunnelFrame>(128);
+        let (mgmt_sync_tx, mut mgmt_sync_rx) =
+            watch::channel::<Option<Arc<RemoteHubManagementSnapshot>>>(None);
+        let (close_tx, mut close_rx) = oneshot::channel::<()>();
+
+        self.last_known_workspaces
+            .write()
+            .expect("last workspaces lock")
+            .insert(node_id.clone(), (initial_workspaces, Utc::now()));
+
+        if let Some(superseded) = self
+            .connected_workers
+            .write()
+            .expect("connected workers lock")
+            .insert(
+                node_id.clone(),
+                ConnectedWorkerHandle {
+                    connection_gen: conn_gen,
+                    remote_addr: remote_addr.clone(),
+                    version: hello.version,
+                    is_manager: is_manager_flag.clone(),
+                    rtt_ms: rtt_ms.clone(),
+                    workspaces: workspaces.clone(),
+                    frame_tx: frame_tx.clone(),
+                    mgmt_sync_tx,
+                    in_flight: in_flight.clone(),
+                    close_tx: Mutex::new(Some(close_tx)),
+                },
+            )
+        {
+            superseded.in_flight.lock().expect("in_flight lock").clear();
+            if let Ok(mut g) = superseded.close_tx.lock()
+                && let Some(tx) = g.take()
+            {
+                let _ = tx.send(());
+            }
+        }
+        self.push_management_sync_to_managers();
+        self.notify_changed();
+
+        // Initial ping for immediate RTT measurement
+        let _ = frame_tx.try_send(TunnelFrame::Ping {
+            seq: 1,
+            sent_epoch_ms: self.now_epoch_ms(),
+        });
+
+        let mut hb_ticker = tokio::time::interval(hb_interval);
+        hb_ticker.tick().await;
+        let mut ping_seq = 2u64;
+        let mut last_inbound_at = Instant::now();
+
+        loop {
+            tokio::select! {
+                _ = &mut close_rx => {
+                    break;
+                }
+                _ = hb_ticker.tick() => {
+                    if last_inbound_at.elapsed() > hb_timeout {
+                        tracing::warn!(node_id = %node_id, "Worker heartbeat timed out");
+                        break;
+                    }
+                    let _ = frame_tx.try_send(TunnelFrame::Ping {
+                        seq: ping_seq,
+                        sent_epoch_ms: self.now_epoch_ms(),
+                    });
+                    ping_seq = ping_seq.wrapping_add(1);
+                }
+                Ok(()) = mgmt_sync_rx.changed() => {
+                    let latest_opt = mgmt_sync_rx.borrow_and_update().clone();
+                    if let Some(arc_state) = latest_opt
+                        && is_manager_flag.load(Ordering::Relaxed)
+                    {
+                        let frame = TunnelFrame::ManagementStateSync {
+                            state: Box::new((*arc_state).clone()),
+                        };
+                        let plain = serde_json::to_vec(&frame)?;
+                        let sealed = send_cipher.seal(&plain)?;
+                        if socket.send(AxumWsMessage::Binary(sealed.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                Some(out_frame) = frame_rx.recv() => {
+                    let is_revoke = matches!(out_frame, TunnelFrame::Revoke { .. });
+                    let plain = serde_json::to_vec(&out_frame)?;
+                    let sealed = send_cipher.seal(&plain)?;
+                    if socket.send(AxumWsMessage::Binary(sealed.into())).await.is_err() || is_revoke {
+                        break;
+                    }
+                }
+                ws_msg = socket.next() => {
+                    let Some(Ok(msg)) = ws_msg else {
+                        break;
+                    };
+                    last_inbound_at = Instant::now();
+                    match msg {
+                        AxumWsMessage::Binary(cipher_bytes) => {
+                            let plain = recv_cipher.open(&cipher_bytes)?;
+                            let frame: TunnelFrame = serde_json::from_slice(&plain)?;
+                            match frame {
+                                TunnelFrame::Ping { seq, sent_epoch_ms } => {
+                                    let _ = frame_tx.try_send(TunnelFrame::Pong { seq, sent_epoch_ms });
+                                }
+                                TunnelFrame::Pong { sent_epoch_ms, .. } => {
+                                    let sample = self.now_epoch_ms().saturating_sub(sent_epoch_ms);
+                                    rtt_ms.store(sample, Ordering::Relaxed);
+                                }
+                                TunnelFrame::WorkspacesManifest { workspaces: next_ws } => {
+                                    *workspaces.write().expect("worker ws lock") = next_ws.clone();
+                                    self.last_known_workspaces
+                                        .write()
+                                        .expect("last workspaces lock")
+                                        .insert(node_id.clone(), (next_ws, Utc::now()));
+                                    self.push_management_sync_to_managers();
+                                    self.notify_changed();
+                                }
+                                TunnelFrame::RemoteAdminRequest {
+                                    request_id,
+                                    timestamp_unix,
+                                    action_json,
+                                    signature_b64,
+                                } => {
+                                    let is_trusted_mgr = is_manager_flag.load(Ordering::Relaxed)
+                                        && self
+                                            .trusted_workers
+                                            .read()
+                                            .expect("trusted workers lock")
+                                            .get(&node_id)
+                                            .is_some_and(|w| w.is_manager);
+
+                                    let resp_frame = if !is_trusted_mgr {
+                                        TunnelFrame::RemoteAdminResponse {
+                                            request_id,
+                                            ok: false,
+                                            message: "Denied: caller is not an authorized Management Node on this Hub".to_string(),
+                                            invite_uri: None,
+                                            invite_gw_url: None,
+                                        }
+                                    } else if let Err(sig_err) = verify_remote_admin_cmd(
+                                        &worker_pubkey_b64,
+                                        self.identity.pubkey_bytes(),
+                                        &request_id,
+                                        timestamp_unix,
+                                        &action_json,
+                                        &signature_b64,
+                                    ) {
+                                        TunnelFrame::RemoteAdminResponse {
+                                            request_id,
+                                            ok: false,
+                                            message: format!("Invalid management signature: {sig_err}"),
+                                            invite_uri: None,
+                                            invite_gw_url: None,
+                                        }
+                                    } else if let Err(rep_err) =
+                                        self.record_admin_request_id(&request_id)
+                                    {
+                                        TunnelFrame::RemoteAdminResponse {
+                                            request_id,
+                                            ok: false,
+                                            message: rep_err.to_string(),
+                                            invite_uri: None,
+                                            invite_gw_url: None,
+                                        }
+                                    } else {
+                                        match serde_json::from_str::<RemoteAdminAction>(&action_json)
+                                        {
+                                            Ok(action) => {
+                                                let mut res = self
+                                                    .execute_remote_admin_action(&node_id, action);
+                                                if let TunnelFrame::RemoteAdminResponse {
+                                                    request_id: ref mut rid,
+                                                    ..
+                                                } = res
+                                                {
+                                                    *rid = request_id;
+                                                }
+                                                res
+                                            }
+                                            Err(e) => TunnelFrame::RemoteAdminResponse {
+                                                request_id,
+                                                ok: false,
+                                                message: format!("Malformed RemoteAdminAction: {e}"),
+                                                invite_uri: None,
+                                                invite_gw_url: None,
+                                            },
+                                        }
+                                    };
+                                    let _ = frame_tx.try_send(resp_frame);
+                                    self.push_management_sync_to_managers();
+                                }
+                                resp @ TunnelFrame::ToolCallResponse { .. } => {
+                                    if let TunnelFrame::ToolCallResponse { ref request_id, .. } = resp
+                                        && let Some(tx) = in_flight.lock().expect("in_flight lock").remove(request_id)
+                                    {
+                                        let _ = tx.send(resp);
+                                    }
+                                }
+                                TunnelFrame::Revoke { .. } => {
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        AxumWsMessage::Close(_) => break,
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // Cleanup on disconnect
+        {
+            let mut connected = self.connected_workers.write().expect("connected lock");
+            if connected
+                .get(&node_id)
+                .is_some_and(|c| c.connection_gen == conn_gen)
+            {
+                let latest_ws = workspaces.read().expect("worker ws lock").clone();
+                self.last_known_workspaces
+                    .write()
+                    .expect("last workspaces lock")
+                    .insert(node_id.clone(), (latest_ws, Utc::now()));
+                connected.remove(&node_id);
+            }
+        }
+        in_flight.lock().expect("in_flight lock").clear();
+        self.push_management_sync_to_managers();
+        self.notify_changed();
+        Ok(())
+    }
+
+    // =========================================================================
+    // Outbound Worker Tunnel Connectors (`Worker -> Upstream Gateway`)
+    // =========================================================================
+
+    fn sync_upstream_connectors(self: &Arc<Self>, cluster_cfg: &ClusterConfig) {
+        let mut tasks = self.upstream_tasks.lock().expect("upstream tasks lock");
+        if !cluster_cfg.enabled {
+            for (_, mut entry) in tasks.drain() {
+                if let Some(tx) = entry.abort_tx.take() {
+                    let _ = tx.send(());
+                }
+            }
+            return;
+        }
+
+        let desired_ids: HashSet<&str> = cluster_cfg
+            .upstreams
+            .iter()
+            .filter(|u| u.enabled)
+            .map(|u| u.id.as_str())
+            .collect();
+
+        tasks.retain(|id, entry| {
+            if !desired_ids.contains(id.as_str()) {
+                if let Some(tx) = entry.abort_tx.take() {
+                    let _ = tx.send(());
+                }
+                false
+            } else {
+                true
+            }
+        });
+
+        for up in &cluster_cfg.upstreams {
+            if !up.enabled {
+                continue;
+            }
+            let needs_spawn = match tasks.get(&up.id) {
+                None => true,
+                Some(existing) if existing.halted => up.enrollment_token.is_some(),
+                Some(_) => up.enrollment_token.is_some(),
+            };
+            if needs_spawn {
+                if let Some(mut old) = tasks.remove(&up.id)
+                    && let Some(tx) = old.abort_tx.take()
+                {
+                    let _ = tx.send(());
+                }
+                let task_gen = self.upstream_gen.fetch_add(1, Ordering::Relaxed);
+                let (abort_tx, abort_rx) = oneshot::channel();
+                tasks.insert(
+                    up.id.clone(),
+                    UpstreamTaskEntry {
+                        generation: task_gen,
+                        halted: false,
+                        abort_tx: Some(abort_tx),
+                    },
+                );
+                let mgr = self.clone();
+                let up_id = up.id.clone();
+                tokio::spawn(async move {
+                    mgr.run_upstream_loop(up_id, task_gen, abort_rx).await;
+                });
+            }
+        }
+    }
+
+    async fn run_upstream_loop(
+        self: Arc<Self>,
+        upstream_id: String,
+        generation: u64,
+        mut abort_rx: oneshot::Receiver<()>,
+    ) {
+        let mut backoff_ms = 1_000u64;
+        while let Some(upstream) = {
+            let cfg = self.config.read().expect("cluster config lock");
+            cfg.cluster
+                .upstreams
+                .iter()
+                .find(|u| u.id == upstream_id && u.enabled)
+                .cloned()
+        } {
+            self.set_upstream_status(&upstream_id, UpstreamPhase::Connecting, None);
+
+            let session_res = tokio::select! {
+                _ = &mut abort_rx => {
+                    self.clear_upstream_admin_state(&upstream_id);
+                    return;
+                }
+                res = self.run_single_upstream_session(&upstream) => res,
+            };
+            self.clear_upstream_admin_state(&upstream_id);
+
+            match session_res {
+                Ok(()) => {
+                    backoff_ms = 1_000;
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    self.set_upstream_status(
+                        &upstream_id,
+                        UpstreamPhase::Disconnected { error: msg.clone() },
+                        None,
+                    );
+
+                    // Terminal security, trust, or invalid-ticket errors MUST NOT spin in an infinite
+                    // retry loop hammering the Gateway! Clear dead one-time tokens and halt cleanly.
+                    if is_terminal_upstream_error(&msg) {
+                        {
+                            let mut cfg = self.config.write().expect("cluster config lock");
+                            if let Some(u) = cfg
+                                .cluster
+                                .upstreams
+                                .iter_mut()
+                                .find(|u| u.id == upstream_id)
+                            {
+                                u.enrollment_token = None;
+                            }
+                        }
+                        if let Ok(mut tasks) = self.upstream_tasks.lock()
+                            && let Some(entry) = tasks.get_mut(&upstream_id)
+                            && entry.generation == generation
+                        {
+                            entry.halted = true;
+                            entry.abort_tx = None;
+                        }
+                        self.notify_changed();
+                        return;
+                    }
+                }
+            }
+
+            tokio::select! {
+                _ = &mut abort_rx => return,
+                _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+            }
+            backoff_ms = (backoff_ms * 2).min(20_000);
+        }
+    }
+
+    fn set_upstream_status(&self, upstream_id: &str, phase: UpstreamPhase, rtt: Option<u64>) {
+        if let Ok(mut guard) = self.upstream_statuses.write() {
+            guard.insert(upstream_id.to_string(), (phase, rtt));
+        }
+        self.notify_changed();
+    }
+
+    fn clear_upstream_admin_state(&self, upstream_id: &str) {
+        if let Ok(mut handles) = self.upstream_admin_handles.write()
+            && let Some(old) = handles.remove(upstream_id)
+        {
+            old.pending_rpcs.lock().expect("pending admin rpcs").clear();
+        }
+        if let Ok(mut hubs) = self.remote_hub_states.write()
+            && hubs.remove(upstream_id).is_some()
+        {
+            self.notify_changed();
+        }
+    }
+
+    fn build_exposed_workspaces_for(&self, expose_filter: &[String]) -> Vec<RemoteWorkspaceInfo> {
+        let cfg = self.config.read().expect("cluster config lock");
+        let profiles = cfg.effective_workspaces();
+        profiles
+            .iter()
+            .filter(|ws| is_workspace_profile_exposed(ws, expose_filter))
+            .map(RemoteWorkspaceInfo::from_profile)
+            .collect()
+    }
+
+    async fn run_single_upstream_session(&self, upstream: &UpstreamGatewayConfig) -> Result<()> {
+        let ws_url = normalize_tunnel_ws_url(&upstream.url);
+        let (mut ws_stream, _) = tokio::time::timeout(
+            HANDSHAKE_IO_TIMEOUT,
+            tokio_tungstenite::connect_async(&ws_url),
+        )
+        .await
+        .with_context(|| format!("Timed out connecting to Gateway {ws_url}"))?
+        .with_context(|| format!("WebSocket connection failed for {ws_url}"))?;
+
+        let (local_node_id, local_alias, hb_interval) = {
+            let cfg = self.config.read().expect("cluster config lock");
+            (
+                cfg.cluster.node_id.clone(),
+                cfg.cluster.node_alias.clone(),
+                Duration::from_secs(cfg.cluster.heartbeat_interval_secs.max(5)),
+            )
+        };
+        let exposed_ws = self.build_exposed_workspaces_for(&upstream.expose_workspaces);
+
+        let auth = match &upstream.enrollment_token {
+            Some(tok) if !tok.trim().is_empty() => HandshakeAuthMode::Enrollment {
+                ticket_token: tok.trim().to_string(),
+            },
+            _ => HandshakeAuthMode::KnownTrust,
+        };
+
+        let (wk_eph_sk, wk_eph_pk, wk_nonce) = generate_ephemeral_x25519()?;
+        let ts = Utc::now().timestamp();
+        let os_str = std::env::consts::OS;
+        let arch_str = std::env::consts::ARCH;
+        let ver_str = env!("CARGO_PKG_VERSION");
+        let auth_tag = auth.signing_tag();
+        let meta = WorkerInitMeta {
+            protocol: CLUSTER_PROTOCOL_VERSION,
+            node_id: &local_node_id,
+            alias: &local_alias,
+            os: os_str,
+            arch: arch_str,
+            version: ver_str,
+            auth_binding: &auth_tag,
+        };
+        let (sig, wk_init_payload) =
+            sign_worker_init(&self.identity, &meta, &wk_eph_pk, &wk_nonce, ts);
+        let hello = WorkerHelloWire {
+            protocol: CLUSTER_PROTOCOL_VERSION.to_string(),
+            node_id: local_node_id,
+            alias: local_alias,
+            os: os_str.to_string(),
+            arch: arch_str.to_string(),
+            version: ver_str.to_string(),
+            worker_pubkey_b64: self.identity.pubkey_b64().to_string(),
+            worker_eph_b64: URL_SAFE_NO_PAD.encode(wk_eph_pk),
+            worker_nonce_b64: URL_SAFE_NO_PAD.encode(wk_nonce),
+            timestamp_unix: ts,
+            auth,
+            signature_b64: sig,
+        };
+
+        ws_stream
+            .send(TungMessage::Text(serde_json::to_string(&hello)?.into()))
+            .await?;
+
+        let raw_resp = tokio::time::timeout(HANDSHAKE_IO_TIMEOUT, ws_stream.next())
+            .await
+            .context("Gateway handshake response timed out")?
+            .ok_or_else(|| anyhow!("Gateway closed socket during handshake"))??;
+
+        let resp_text = match raw_resp {
+            TungMessage::Text(t) => t.to_string(),
+            TungMessage::Binary(b) => String::from_utf8(b.to_vec())?,
+            _ => bail!("Unexpected frame from Gateway during handshake"),
+        };
+        let gw_hello: GatewayHelloWire = serde_json::from_str(&resp_text)?;
+        if !gw_hello.ok {
+            bail!(
+                "{}",
+                gw_hello
+                    .error
+                    .unwrap_or_else(|| "Gateway rejected handshake".to_string())
+            );
+        }
+
+        // Verify pinned Gateway Ed25519 public key & full transcript signature (MITM defense!)
+        let (gw_eph_pk, transcript) = verify_gateway_resp(
+            &upstream.gateway_pubkey_b64,
+            &gw_hello.gw_pubkey_b64,
+            &gw_hello.gateway_alias,
+            &gw_hello.gw_eph_b64,
+            &gw_hello.gw_nonce_b64,
+            &wk_init_payload,
+            &gw_hello.signature_b64,
+        )?;
+
+        let (mut send_cipher, mut recv_cipher, derived_sas) =
+            derive_tunnel_ciphers(wk_eph_sk, &gw_eph_pk, &transcript, true)?;
+
+        // Immediately transmit initial `WorkspacesManifest` encrypted under ChaCha20-Poly1305!
+        let init_manifest_bytes = serde_json::to_vec(&TunnelFrame::WorkspacesManifest {
+            workspaces: exposed_ws.clone(),
+        })?;
+        ws_stream
+            .send(TungMessage::Binary(
+                send_cipher.seal(&init_manifest_bytes)?.into(),
+            ))
+            .await?;
+
+        // Consume initial pairing decision frame (`PairPending` -> `PairApproved`, or direct `PairApproved`)
+        let (assigned_node_id, gw_alias, initial_ceiling, initial_is_manager) = loop {
+            let msg = tokio::time::timeout(AIRLOCK_DECISION_TIMEOUT, ws_stream.next())
+                .await
+                .context("Timed out waiting for Gateway SAS Airlock approval")?
+                .ok_or_else(|| anyhow!("Gateway closed socket during pairing"))??;
+            let TungMessage::Binary(cipher_bytes) = msg else {
+                continue;
+            };
+            let plain = recv_cipher.open(&cipher_bytes)?;
+            match serde_json::from_slice::<TunnelFrame>(&plain)? {
+                TunnelFrame::PairPending { sas_code, .. } => {
+                    if sas_code != derived_sas {
+                        bail!("Cryptographic SAS mismatch during pairing — aborting!");
+                    }
+                    self.set_upstream_status(
+                        &upstream.id,
+                        UpstreamPhase::WaitingSasApproval { sas_code },
+                        None,
+                    );
+                }
+                TunnelFrame::PairApproved {
+                    assigned_node_id,
+                    gateway_alias,
+                    max_ceiling,
+                    is_manager,
+                } => {
+                    break (assigned_node_id, gateway_alias, max_ceiling, is_manager);
+                }
+                TunnelFrame::PairRejected { reason } => {
+                    bail!("Pairing rejected by Gateway: {reason}");
+                }
+                _ => {}
+            }
+        };
+
+        // Clear one-time enrollment token now that our static Ed25519 key is trusted!
+        {
+            let mut cfg = self.config.write().expect("cluster config lock");
+            if let Some(u) = cfg
+                .cluster
+                .upstreams
+                .iter_mut()
+                .find(|u| u.id == upstream.id)
+            {
+                u.enrollment_token = None;
+            }
+        }
+
+        let gw_pubkey_fixed =
+            crypto::decode_fixed_32_b64(&upstream.gateway_pubkey_b64, "Gateway Ed25519 key")?;
+        let negotiated_ceiling = Arc::new(RwLock::new(initial_ceiling));
+        let mut connected_phase = UpstreamPhase::Connected {
+            assigned_node_id: assigned_node_id.clone(),
+            max_ceiling: initial_ceiling,
+            is_manager: initial_is_manager,
+        };
+        self.set_upstream_status(&upstream.id, connected_phase.clone(), None);
+
+        let (reply_tx, mut reply_rx) = mpsc::channel::<TunnelFrame>(128);
+        let pending_admin_rpcs: Arc<Mutex<HashMap<String, oneshot::Sender<TunnelFrame>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        if initial_is_manager {
+            self.upstream_admin_handles
+                .write()
+                .expect("upstream admin handles lock")
+                .insert(
+                    upstream.id.clone(),
+                    UpstreamAdminHandle {
+                        gw_pubkey: gw_pubkey_fixed,
+                        frame_tx: reply_tx.clone(),
+                        pending_rpcs: pending_admin_rpcs.clone(),
+                    },
+                );
+        }
+        let mut notify_rx = self.subscribe();
+        let mut hb_ticker = tokio::time::interval(hb_interval);
+        hb_ticker.tick().await;
+        let mut ping_seq = 1u64;
+        let mut last_pushed_manifest = exposed_ws;
+        let mut last_rtt_opt: Option<u64> = None;
+
+        // Immediate initial ping
+        let _ = reply_tx.try_send(TunnelFrame::Ping {
+            seq: 0,
+            sent_epoch_ms: self.now_epoch_ms(),
+        });
+
+        loop {
+            tokio::select! {
+                _ = hb_ticker.tick() => {
+                    let _ = reply_tx.try_send(TunnelFrame::Ping {
+                        seq: ping_seq,
+                        sent_epoch_ms: self.now_epoch_ms(),
+                    });
+                    ping_seq = ping_seq.wrapping_add(1);
+                }
+                Ok(()) = notify_rx.recv() => {
+                    let expose_filter = {
+                        let cfg = self.config.read().expect("cluster config lock");
+                        cfg.cluster
+                            .upstreams
+                            .iter()
+                            .find(|u| u.id == upstream.id)
+                            .map(|u| u.expose_workspaces.clone())
+                            .unwrap_or_default()
+                    };
+                    let current_manifest = self.build_exposed_workspaces_for(&expose_filter);
+                    if current_manifest != last_pushed_manifest {
+                        last_pushed_manifest = current_manifest.clone();
+                        let _ = reply_tx.try_send(TunnelFrame::WorkspacesManifest {
+                            workspaces: current_manifest,
+                        });
+                    }
+                }
+                Some(out_frame) = reply_rx.recv() => {
+                    let plain = serde_json::to_vec(&out_frame)?;
+                    let sealed = send_cipher.seal(&plain)?;
+                    ws_stream.send(TungMessage::Binary(sealed.into())).await?;
+                }
+                ws_in = ws_stream.next() => {
+                    let Some(Ok(msg)) = ws_in else {
+                        bail!("Upstream tunnel closed");
+                    };
+                    match msg {
+                        TungMessage::Binary(cipher_bytes) => {
+                            let plain = recv_cipher.open(&cipher_bytes)?;
+                            match serde_json::from_slice::<TunnelFrame>(&plain)? {
+                                TunnelFrame::Ping { seq, sent_epoch_ms } => {
+                                    let _ = reply_tx.try_send(TunnelFrame::Pong { seq, sent_epoch_ms });
+                                }
+                                TunnelFrame::Pong { sent_epoch_ms, .. } => {
+                                    let rtt = self.now_epoch_ms().saturating_sub(sent_epoch_ms);
+                                    last_rtt_opt = Some(rtt);
+                                    self.set_upstream_status(&upstream.id, connected_phase.clone(), last_rtt_opt);
+                                }
+                                TunnelFrame::CeilingUpdated {
+                                    max_ceiling: next_ceiling,
+                                    is_manager: next_is_mgr,
+                                } => {
+                                    *negotiated_ceiling.write().expect("ceiling lock") = next_ceiling;
+                                    if next_is_mgr {
+                                        self.upstream_admin_handles
+                                            .write()
+                                            .expect("upstream admin handles lock")
+                                            .insert(
+                                                upstream.id.clone(),
+                                                UpstreamAdminHandle {
+                                                    gw_pubkey: gw_pubkey_fixed,
+                                                    frame_tx: reply_tx.clone(),
+                                                    pending_rpcs: pending_admin_rpcs.clone(),
+                                                },
+                                            );
+                                    } else {
+                                        self.clear_upstream_admin_state(&upstream.id);
+                                    }
+                                    connected_phase = UpstreamPhase::Connected {
+                                        assigned_node_id: assigned_node_id.clone(),
+                                        max_ceiling: next_ceiling,
+                                        is_manager: next_is_mgr,
+                                    };
+                                    self.set_upstream_status(&upstream.id, connected_phase.clone(), last_rtt_opt);
+                                }
+                                TunnelFrame::ManagementStateSync { mut state } => {
+                                    state.upstream_id = upstream.id.clone();
+                                    self.remote_hub_states
+                                        .write()
+                                        .expect("remote hub states lock")
+                                        .insert(upstream.id.clone(), *state);
+                                    self.notify_changed();
+                                }
+                                resp @ TunnelFrame::RemoteAdminResponse { .. } => {
+                                    if let TunnelFrame::RemoteAdminResponse { ref request_id, .. } = resp
+                                        && let Some(tx) = pending_admin_rpcs
+                                            .lock()
+                                            .expect("pending admin rpcs lock")
+                                            .remove(request_id)
+                                    {
+                                        let _ = tx.send(resp);
+                                    }
+                                }
+                                TunnelFrame::Revoke { reason } => {
+                                    bail!("Trust revoked by upstream Gateway: {reason}");
+                                }
+                                TunnelFrame::ToolCallRequest {
+                                    request_id,
+                                    tool,
+                                    mut arguments,
+                                    session_id,
+                                    client_id,
+                                } => {
+                                    let reg = self.local_registry.clone();
+                                    let audit = self.local_audit.clone();
+                                    let tx = reply_tx.clone();
+                                    let gw_tag = match client_id {
+                                        Some(ref c) if !c.is_empty() => format!("{c}@gw:{gw_alias}"),
+                                        _ => format!("gw:{gw_alias}"),
+                                    };
+                                    let cur_ceiling = *negotiated_ceiling.read().expect("ceiling lock");
+                                    let (profiles, expose_filter, cfg_snapshot) = {
+                                        let cfg = self.config.read().expect("cluster config lock");
+                                        let filter = cfg
+                                            .cluster
+                                            .upstreams
+                                            .iter()
+                                            .find(|u| u.id == upstream.id)
+                                            .map(|u| u.expose_workspaces.clone())
+                                            .unwrap_or_default();
+                                        (cfg.effective_workspaces(), filter, cfg.clone())
+                                    };
+
+                                    tokio::spawn(async move {
+                                        let started = Instant::now();
+
+                                        // 1. Block session/discovery control tools over worker tunnel
+                                        if matches!(
+                                            tool.as_str(),
+                                            "list_nodes" | "list_workspaces" | "select_workspace"
+                                        ) {
+                                            let msg = format!(
+                                                "Worker sovereignty denied: session control tool '{tool}' cannot be executed over worker tunnel"
+                                            );
+                                            let audit_args = audit.prepare_arguments(&arguments);
+                                            audit
+                                                .record_compacted_with_node(
+                                                    session_id.as_deref(),
+                                                    Some(&gw_tag),
+                                                    Some("local"),
+                                                    None,
+                                                    &tool,
+                                                    audit_args,
+                                                    "denied",
+                                                    0,
+                                                    Some(&msg),
+                                                )
+                                                .await;
+                                            let _ = tx
+                                                .send(TunnelFrame::ToolCallResponse {
+                                                    request_id,
+                                                    output: ToolOutput::error(format!("Error: {msg}")),
+                                                    audit_status: "denied".to_string(),
+                                                    audit_error: Some(msg),
+                                                    workspace_alias: None,
+                                                    exec_ms: 0,
+                                                })
+                                                .await;
+                                            return;
+                                        }
+
+                                        // 2. Resolve target local workspace & enforce symmetric `expose_workspaces` (by ID or alias!)
+                                        let req_ws = arguments
+                                            .get("workspace")
+                                            .and_then(Value::as_str)
+                                            .map(str::trim)
+                                            .unwrap_or("")
+                                            .to_string();
+
+                                        let resolved_ws: std::result::Result<&WorkspaceProfile, (&'static str, String)> =
+                                            if !req_ws.is_empty() {
+                                                match profiles.iter().find(|w| {
+                                                    w.id.eq_ignore_ascii_case(&req_ws)
+                                                        || w.alias.eq_ignore_ascii_case(&req_ws)
+                                                        || w.path.display().to_string() == req_ws
+                                                }) {
+                                                    Some(ws) if is_workspace_profile_exposed(ws, &expose_filter) => Ok(ws),
+                                                    Some(_) => Err((
+                                                        "denied",
+                                                        format!(
+                                                            "Worker sovereignty denied: workspace '{req_ws}' is not exposed to upstream Gateway"
+                                                        ),
+                                                    )),
+                                                    None => Err((
+                                                        "error",
+                                                        format!("Unknown workspace '{req_ws}' on worker node"),
+                                                    )),
+                                                }
+                                            } else {
+                                                let exposed_only: Vec<&WorkspaceProfile> = profiles
+                                                    .iter()
+                                                    .filter(|w| is_workspace_profile_exposed(w, &expose_filter))
+                                                    .collect();
+                                                if exposed_only.len() == 1 {
+                                                    Ok(exposed_only[0])
+                                                } else {
+                                                    Err((
+                                                        "denied",
+                                                        "Worker sovereignty denied: explicit exposed `workspace` is required".to_string(),
+                                                    ))
+                                                }
+                                            };
+
+                                        let target_ws = match resolved_ws {
+                                            Ok(ws) => ws,
+                                            Err((status, msg)) => {
+                                                let audit_args = audit.prepare_arguments(&arguments);
+                                                audit
+                                                    .record_compacted_with_node(
+                                                        session_id.as_deref(),
+                                                        Some(&gw_tag),
+                                                        Some("local"),
+                                                        None,
+                                                        &tool,
+                                                        audit_args,
+                                                        status,
+                                                        0,
+                                                        Some(&msg),
+                                                    )
+                                                    .await;
+                                                let _ = tx
+                                                    .send(TunnelFrame::ToolCallResponse {
+                                                        request_id,
+                                                        output: ToolOutput::error(format!("Error: {msg}")),
+                                                        audit_status: status.to_string(),
+                                                        audit_error: Some(msg),
+                                                        workspace_alias: None,
+                                                        exec_ms: 0,
+                                                    })
+                                                    .await;
+                                                return;
+                                            }
+                                        };
+
+                                        // 3. Enforce `min(negotiated_ceiling, target_ws.mode)` locally on Worker!
+                                        let effective_mode = target_ws.mode.min(cur_ceiling);
+                                        let allowed_tools = cfg_snapshot
+                                            .effective_enabled_tools_for_mode(effective_mode);
+                                        if !allowed_tools.iter().any(|t| t == &tool) {
+                                            let msg = format!(
+                                                "Worker sovereignty denied: tool '{tool}' is not permitted in workspace '{}' under effective mode '{:?}'",
+                                                target_ws.alias, effective_mode
+                                            );
+                                            let audit_args = audit.prepare_arguments(&arguments);
+                                            audit
+                                                .record_compacted_with_node(
+                                                    session_id.as_deref(),
+                                                    Some(&gw_tag),
+                                                    Some("local"),
+                                                    None,
+                                                    &tool,
+                                                    audit_args,
+                                                    "denied",
+                                                    0,
+                                                    Some(&msg),
+                                                )
+                                                .await;
+                                            let _ = tx
+                                                .send(TunnelFrame::ToolCallResponse {
+                                                    request_id,
+                                                    output: ToolOutput::error(format!("Error: {msg}")),
+                                                    audit_status: "denied".to_string(),
+                                                    audit_error: Some(msg),
+                                                    workspace_alias: Some(target_ws.alias.clone()),
+                                                    exec_ms: 0,
+                                                })
+                                                .await;
+                                            return;
+                                        }
+
+                                        // 4. Pin canonical `workspace.id` and execute statelessly (`session_id: None`)
+                                        if let Value::Object(ref mut m) = arguments {
+                                            m.remove("node");
+                                            m.insert(
+                                                "workspace".to_string(),
+                                                Value::String(target_ws.id.clone()),
+                                            );
+                                        }
+
+                                        let mut audit_args = audit.prepare_arguments(&arguments);
+                                        match reg
+                                            .call_local_only_with_context(&tool, arguments, None, None)
+                                            .await
+                                        {
+                                            Ok(outcome) => {
+                                                let exec_ms = started.elapsed().as_millis();
+                                                if let Some(ref ws_alias) = outcome.workspace_alias
+                                                    && let Value::Object(ref mut m) = audit_args
+                                                {
+                                                    m.insert(
+                                                        "workspace".to_string(),
+                                                        Value::String(ws_alias.clone()),
+                                                    );
+                                                }
+                                                audit
+                                                    .record_compacted_with_node(
+                                                        session_id.as_deref(),
+                                                        Some(&gw_tag),
+                                                        Some("local"),
+                                                        None,
+                                                        &tool,
+                                                        audit_args,
+                                                        outcome.audit_status,
+                                                        exec_ms,
+                                                        outcome.audit_error.as_deref(),
+                                                    )
+                                                    .await;
+                                                let _ = tx
+                                                    .send(TunnelFrame::ToolCallResponse {
+                                                        request_id,
+                                                        output: outcome.output,
+                                                        audit_status: outcome.audit_status.to_string(),
+                                                        audit_error: outcome.audit_error,
+                                                        workspace_alias: outcome.workspace_alias,
+                                                        exec_ms: exec_ms as u64,
+                                                    })
+                                                    .await;
+                                            }
+                                            Err(err) => {
+                                                let exec_ms = started.elapsed().as_millis();
+                                                let msg = err.to_string();
+                                                audit
+                                                    .record_compacted_with_node(
+                                                        session_id.as_deref(),
+                                                        Some(&gw_tag),
+                                                        Some("local"),
+                                                        None,
+                                                        &tool,
+                                                        audit_args,
+                                                        "internal_error",
+                                                        exec_ms,
+                                                        Some(&msg),
+                                                    )
+                                                    .await;
+                                                let _ = tx
+                                                    .send(TunnelFrame::ToolCallResponse {
+                                                        request_id,
+                                                        output: ToolOutput::error(format!("Error: {msg}")),
+                                                        audit_status: "internal_error".to_string(),
+                                                        audit_error: Some(msg),
+                                                        workspace_alias: None,
+                                                        exec_ms: exec_ms as u64,
+                                                    })
+                                                    .await;
+                                            }
+                                        }
+                                    });
+                                }
+                                _ => {}
+                            }
+                        }
+                        TungMessage::Close(_) => bail!("Gateway closed tunnel"),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+// =========================================================================
+// Axum HTTP / WebSocket Route Handlers & Unified CIDR / Local-Admin Guards
+// =========================================================================
+
+pub async fn cluster_cidr_guard_middleware(
+    State(cluster): State<Arc<ClusterManager>>,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let remote_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| addr.ip());
+    if !cluster.is_peer_ip_allowed(remote_ip) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "cluster_ip_not_allowed_by_cidr" })),
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
+pub async fn cluster_tunnel_ws_handler(
+    State(cluster): State<Arc<ClusterManager>>,
+    req: axum::extract::Request,
+) -> Response {
+    let (mut parts, _body) = req.into_parts();
+    let conn_addr = parts
+        .extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| *addr);
+    let remote_ip = conn_addr.map(|a| a.ip());
+    if !cluster.is_peer_ip_allowed(remote_ip) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "cluster_ip_not_allowed_by_cidr" })),
+        )
+            .into_response();
+    }
+    let ws = match WebSocketUpgrade::from_request_parts(&mut parts, &cluster).await {
+        Ok(ws) => ws,
+        Err(rejection) => return rejection.into_response(),
+    };
+    let remote_str = conn_addr
+        .map(|a| a.to_string())
+        .unwrap_or_else(|| "tunnel-peer".to_string());
+    ws.max_message_size(16 * 1024 * 1024)
+        .on_upgrade(move |socket| cluster.handle_inbound_ws(socket, remote_str, remote_ip))
+}
+
+pub async fn cluster_lan_knock_handler(
+    State(cluster): State<Arc<ClusterManager>>,
+    headers: HeaderMap,
+    req: axum::extract::Request,
+) -> Response {
+    let allowed = {
+        let cfg = cluster.config.read().expect("cluster config lock");
+        cfg.cluster.enabled && cfg.cluster.lan_discovery
+    };
+    if !allowed {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "lan_discovery_disabled" })),
+        )
+            .into_response();
+    }
+
+    // 1. Block any request forwarded through a reverse proxy / Cloudflare Tunnel
+    if has_reverse_proxy_headers(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "lan_knock_rejects_proxied_requests" })),
+        )
+            .into_response();
+    }
+
+    // 2. Enforce direct local LAN / loopback TCP origin + pre-compiled CIDR whitelist
+    let Some(ConnectInfo(peer_sock)) = req.extensions().get::<ConnectInfo<SocketAddr>>().copied()
+    else {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "lan_knock_requires_direct_lan_socket" })),
+        )
+            .into_response();
+    };
+    if !is_private_lan_or_loopback_ip(peer_sock.ip())
+        || !cluster.is_peer_ip_allowed(Some(peer_sock.ip()))
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "lan_knock_forbidden_outside_local_network" })),
+        )
+            .into_response();
+    }
+
+    let Ok(body_bytes) = axum::body::to_bytes(req.into_body(), 16 * 1024).await else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid_lan_knock_body" })),
+        )
+            .into_response();
+    };
+    let Ok(knock) = serde_json::from_slice::<LanKnockRequest>(&body_bytes) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "malformed_lan_knock_json" })),
+        )
+            .into_response();
+    };
+
+    // 3. Queue into Incoming LAN Knock Airlock (never auto-connects or writes waldo.toml without local user consent!)
+    match cluster.enqueue_lan_knock(peer_sock.ip(), &knock) {
+        Ok(knock_id) => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "accepted": true,
+                "knock_id": knock_id,
+                "requires_local_approval": true,
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+// =========================================================================
+// Loopback-Only `0600`-Authenticated Local CLI Admin Handlers
+// =========================================================================
+
+fn verify_local_admin_auth(
+    cluster: &ClusterManager,
+    headers: &HeaderMap,
+    conn_opt: Option<SocketAddr>,
+) -> std::result::Result<(), (StatusCode, &'static str)> {
+    if has_reverse_proxy_headers(headers) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "local_admin_rejects_proxied_requests",
+        ));
+    }
+    let Some(sock) = conn_opt else {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "local_admin_requires_loopback_socket",
+        ));
+    };
+    if !canonical_ip(sock.ip()).is_loopback() {
+        return Err((StatusCode::FORBIDDEN, "local_admin_loopback_only"));
+    }
+    let Some(auth_val) = headers.get("authorization").and_then(|v| v.to_str().ok()) else {
+        return Err((StatusCode::UNAUTHORIZED, "missing_local_admin_token"));
+    };
+    let Some(token) = auth_val.trim().strip_prefix("Bearer ").map(str::trim) else {
+        return Err((StatusCode::UNAUTHORIZED, "invalid_authorization_scheme"));
+    };
+    if !constant_time_eq_bytes(
+        token.as_bytes(),
+        cluster.identity().local_admin_token().as_bytes(),
+    ) {
+        return Err((StatusCode::UNAUTHORIZED, "invalid_local_admin_token"));
+    }
+    Ok(())
+}
+
+async fn parse_authed_local_admin_json<T: DeserializeOwned>(
+    cluster: &ClusterManager,
+    headers: &HeaderMap,
+    req: axum::extract::Request,
+) -> std::result::Result<T, Response> {
+    let conn = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(a)| *a);
+    if let Err((code, msg)) = verify_local_admin_auth(cluster, headers, conn) {
+        return Err((code, Json(json!({ "error": msg }))).into_response());
+    }
+    let bytes = axum::body::to_bytes(req.into_body(), 16 * 1024)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "invalid_body" })),
+            )
+                .into_response()
+        })?;
+    serde_json::from_slice::<T>(&bytes).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "malformed_json" })),
+        )
+            .into_response()
+    })
+}
+
+pub async fn cluster_local_admin_status_handler(
+    State(cluster): State<Arc<ClusterManager>>,
+    headers: HeaderMap,
+    req: axum::extract::Request,
+) -> Response {
+    let conn = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(a)| *a);
+    if let Err((code, msg)) = verify_local_admin_auth(&cluster, &headers, conn) {
+        return (code, Json(json!({ "error": msg }))).into_response();
+    }
+    let snap = cluster.snapshot();
+    let local_hub = cluster.build_local_hub_management_snapshot();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "local_node_id": snap.local_node_id,
+            "local_node_alias": snap.local_node_alias,
+            "local_pubkey_fp": snap.local_pubkey_fp,
+            "mcp_enabled": snap.mcp_enabled,
+            "management_enabled": snap.management_enabled,
+            "expose_local_workspaces": snap.expose_local_workspaces,
+            "active_invite": snap.active_invite,
+            "pending_airlocks": snap.pending_airlocks,
+            "pending_lan_knocks": snap.pending_lan_knocks,
+            "workers": snap.workers,
+            "upstreams": snap.upstreams,
+            "managed_hubs": snap.managed_hubs,
+            "oauth_enabled": local_hub.oauth_enabled,
+            "pending_oauth_consents": local_hub.pending_oauth_consents,
+            "oauth_clients": local_hub.oauth_clients,
+        })),
+    )
+        .into_response()
+}
+
+pub async fn cluster_local_admin_invite_handler(
+    State(cluster): State<Arc<ClusterManager>>,
+    headers: HeaderMap,
+    req: axum::extract::Request,
+) -> Response {
+    let payload: LocalAdminInviteRequest =
+        match parse_authed_local_admin_json(&cluster, &headers, req).await {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
+    let pre_ceiling = if payload.pre_approve {
+        Some(
+            payload
+                .pre_approved_ceiling
+                .unwrap_or(SecurityMode::WorkspaceWrite),
+        )
+    } else {
+        payload.pre_approved_ceiling
+    };
+    match cluster.mint_enrollment_ticket_with_options(
+        payload.ttl_secs,
+        payload.gateway_ws_url.as_deref(),
+        pre_ceiling,
+        payload.grant_management,
+    ) {
+        Ok(invite) => (StatusCode::OK, Json(json!(invite))).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn cluster_local_admin_airlock_handler(
+    State(cluster): State<Arc<ClusterManager>>,
+    headers: HeaderMap,
+    req: axum::extract::Request,
+) -> Response {
+    let payload: LocalAdminAirlockDecisionRequest =
+        match parse_authed_local_admin_json(&cluster, &headers, req).await {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
+    if payload.approve {
+        let ceiling = payload.max_ceiling.unwrap_or(SecurityMode::WorkspaceWrite);
+        match cluster.approve_pending_airlock_with_role(
+            &payload.target,
+            ceiling,
+            payload.grant_management,
+        ) {
+            Ok(alias) => (
+                StatusCode::OK,
+                Json(json!({
+                    "approved": true,
+                    "alias": alias,
+                    "ceiling": ceiling,
+                    "grant_management": payload.grant_management,
+                })),
+            )
+                .into_response(),
+            Err(err) => (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response(),
+        }
+    } else if cluster.reject_pending_airlock(&payload.target) {
+        (StatusCode::OK, Json(json!({ "rejected": true }))).into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Pending node pairing request not found or expired" })),
+        )
+            .into_response()
+    }
+}
+
+pub async fn cluster_local_admin_oauth_decision_handler(
+    State(cluster): State<Arc<ClusterManager>>,
+    headers: HeaderMap,
+    req: axum::extract::Request,
+) -> Response {
+    let payload: LocalAdminOAuthDecisionRequest =
+        match parse_authed_local_admin_json(&cluster, &headers, req).await {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
+    let Some(oauth) = cluster.oauth.read().expect("cluster oauth lock").clone() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "OAuth 2.1 is not enabled on this Waldo instance" })),
+        )
+            .into_response();
+    };
+    let ok = if payload.approve {
+        oauth.approve_pending_consent(&payload.target)
+    } else {
+        oauth.reject_pending_consent(&payload.target)
+    };
+    if ok {
+        (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "approved": payload.approve })),
+        )
+            .into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Pending OAuth 2.1 authorization request not found or expired" })),
+        )
+            .into_response()
+    }
+}
+
+pub async fn cluster_local_admin_oauth_revoke_handler(
+    State(cluster): State<Arc<ClusterManager>>,
+    headers: HeaderMap,
+    req: axum::extract::Request,
+) -> Response {
+    let payload: LocalAdminOAuthRevokeRequest =
+        match parse_authed_local_admin_json(&cluster, &headers, req).await {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
+    let Some(oauth) = cluster.oauth.read().expect("cluster oauth lock").clone() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "OAuth 2.1 is not enabled on this Waldo instance" })),
+        )
+            .into_response();
+    };
+    let (a, r) = if payload.all {
+        oauth.revoke_all_tokens()
+    } else if let Some(ref cid) = payload.client_id {
+        oauth.revoke_client_tokens(cid.trim())
+    } else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Specify client_id or all=true" })),
+        )
+            .into_response();
+    };
+    (
+        StatusCode::OK,
+        Json(json!({ "revoked_access": a, "revoked_refresh": r })),
+    )
+        .into_response()
+}
+
+pub async fn cluster_local_admin_remote_hub_handler(
+    State(cluster): State<Arc<ClusterManager>>,
+    headers: HeaderMap,
+    req: axum::extract::Request,
+) -> Response {
+    let payload: LocalAdminRemoteHubCommandRequest =
+        match parse_authed_local_admin_json(&cluster, &headers, req).await {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
+    match cluster
+        .send_remote_admin_action(&payload.upstream_id, payload.action)
+        .await
+    {
+        Ok((message, invite_uri, invite_gw_url)) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "message": message,
+                "invite_uri": invite_uri,
+                "invite_gw_url": invite_gw_url,
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn cluster_local_admin_knock_handler(
+    State(cluster): State<Arc<ClusterManager>>,
+    headers: HeaderMap,
+    req: axum::extract::Request,
+) -> Response {
+    let payload: LocalAdminKnockDecisionRequest =
+        match parse_authed_local_admin_json(&cluster, &headers, req).await {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
+    if payload.accept {
+        match cluster.accept_lan_knock(&payload.knock_id, payload.expose_workspaces) {
+            Ok(up) => (
+                StatusCode::OK,
+                Json(json!({ "accepted": true, "upstream_id": up.id, "alias": up.alias })),
+            )
+                .into_response(),
+            Err(err) => (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response(),
+        }
+    } else if cluster.dismiss_lan_knock(&payload.knock_id) {
+        (StatusCode::OK, Json(json!({ "dismissed": true }))).into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Pending LAN pairing invitation not found or expired" })),
+        )
+            .into_response()
+    }
+}
+
+pub async fn cluster_local_admin_revoke_handler(
+    State(cluster): State<Arc<ClusterManager>>,
+    headers: HeaderMap,
+    req: axum::extract::Request,
+) -> Response {
+    let payload: LocalAdminRevokeRequest =
+        match parse_authed_local_admin_json(&cluster, &headers, req).await {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
+    let target = payload.target.trim();
+    let matched_worker_id = cluster
+        .export_trusted_workers()
+        .into_iter()
+        .find(|w| w.node_id.eq_ignore_ascii_case(target) || w.alias.eq_ignore_ascii_case(target))
+        .map(|w| w.node_id);
+    let mut revoked_any = false;
+    if let Some(ref nid) = matched_worker_id {
+        revoked_any |= cluster.revoke_worker(nid);
+        cluster.local_registry.clear_bindings_for_node(nid);
+    }
+    let matched_up_id = cluster
+        .export_upstreams()
+        .into_iter()
+        .find(|u| u.id.eq_ignore_ascii_case(target) || u.alias.eq_ignore_ascii_case(target))
+        .map(|u| u.id);
+    if let Some(ref uid) = matched_up_id {
+        revoked_any |= cluster.remove_upstream(uid);
+    }
+    if revoked_any {
+        (StatusCode::OK, Json(json!({ "revoked": true }))).into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("No trusted worker or upstream gateway matching '{target}'") })),
+        )
+            .into_response()
+    }
+}
+
+// =========================================================================
+// Pure Security & Routing Helpers
+// =========================================================================
+
+pub fn is_workspace_profile_exposed(ws: &WorkspaceProfile, expose_filter: &[String]) -> bool {
+    expose_filter.is_empty()
+        || expose_filter
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(&ws.id) || f.eq_ignore_ascii_case(&ws.alias))
+}
+
+fn is_terminal_upstream_error(msg: &str) -> bool {
+    msg.contains("pinning mismatch")
+        || msg.contains("Pairing rejected by Gateway")
+        || msg.contains("Invalid, expired, or already-used enrollment ticket")
+        || msg.contains("Trust revoked by upstream Gateway")
+        || msg.contains("Worker public key is not trusted by this Gateway")
+        || msg.contains("Cryptographic SAS mismatch")
+        || msg.contains("Cannot join this Waldo instance to itself")
+}
+
+pub fn has_reverse_proxy_headers(headers: &HeaderMap) -> bool {
+    const PROXY_HEADERS: [&str; 7] = [
+        "forwarded",
+        "x-forwarded-for",
+        "x-real-ip",
+        "cf-connecting-ip",
+        "true-client-ip",
+        "x-client-ip",
+        "via",
+    ];
+    PROXY_HEADERS
+        .iter()
+        .any(|name| headers.contains_key(*name))
+}
+
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        v4 @ IpAddr::V4(_) => v4,
+    }
+}
+
+pub fn is_private_lan_or_loopback_ip(ip: IpAddr) -> bool {
+    match canonical_ip(ip) {
+        IpAddr::V4(v4) => {
+            // Explicitly exclude cloud instance metadata service 169.254.169.254
+            if v4 == Ipv4Addr::new(169, 254, 169, 254) {
+                return false;
+            }
+            v4.is_loopback() || v4.is_private() || v4.is_link_local()
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local()
+        }
+    }
+}
+
+pub fn validate_lan_knock_target_url(raw_gw_url: &str, sender_ip: IpAddr) -> Result<()> {
+    let normalized = normalize_tunnel_ws_url(raw_gw_url);
+    let parsed = Url::parse(&normalized).context("Invalid Gateway tunnel URL in LAN knock")?;
+    if parsed.scheme() != "ws" && parsed.scheme() != "wss" {
+        bail!("Gateway tunnel URL must use ws:// or wss://");
+    }
+    let Some(host_str) = parsed.host_str() else {
+        bail!("Gateway tunnel URL missing host");
+    };
+    let clean_host = host_str.trim_start_matches('[').trim_end_matches(']');
+    let sender_canon = canonical_ip(sender_ip);
+
+    if sender_canon.is_loopback() && clean_host.eq_ignore_ascii_case("localhost") {
+        return Ok(());
+    }
+
+    let target_ip: IpAddr = clean_host
+        .parse()
+        .map(canonical_ip)
+        .map_err(|_| anyhow!("LAN knock Gateway URL must specify the sender's direct IP address"))?;
+
+    if !is_private_lan_or_loopback_ip(target_ip) {
+        bail!("LAN knock Gateway URL must point to a private LAN or loopback IP");
+    }
+    if target_ip != sender_canon {
+        bail!(
+            "LAN knock Gateway host ({target_ip}) does not match knocking peer IP ({sender_canon})"
+        );
+    }
+    Ok(())
+}
+
+pub fn normalize_tunnel_ws_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let with_scheme = if let Some(rest) = trimmed.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else if trimmed.starts_with("ws://") || trimmed.starts_with("wss://") {
+        trimmed.to_string()
+    } else {
+        format!("ws://{trimmed}")
+    };
+    if with_scheme.ends_with("/cluster/tunnel") {
+        with_scheme
+    } else {
+        format!("{with_scheme}/cluster/tunnel")
+    }
+}
+
+fn normalize_sas_digits(s: &str) -> String {
+    s.chars().filter(|c| c.is_ascii_digit()).collect()
+}
+
+pub fn extract_port_from_bind(bind: &str) -> Option<u16> {
+    bind.trim()
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+}
+
+fn probe_local_ip_toward(peer_ip: &str, peer_port: u16) -> Option<String> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect(format!("{peer_ip}:{}", peer_port.max(1))).ok()?;
+    let ip = sock.local_addr().ok()?.ip();
+    (!ip.is_unspecified()).then(|| ip.to_string())
+}

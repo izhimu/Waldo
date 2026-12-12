@@ -14,20 +14,22 @@ use crate::gui::components::{
     surface_card_stretch, text_tooltip, waldo_button, window_corner_radii,
 };
 use crate::gui::icons::{IconName, svg_icon};
-use crate::gui::input::{InputChanged, InputSubmitted, TextInput};
 use crate::gui::{
     ActiveDialog, COMPACT_MAX_WIDTH, CONTENT_MAX_WIDTH, CommandPalette, FocusNext, FocusPrev,
-    NavTab, SIDEBAR_WIDTH, ServerStatus, TabLogs, TabOAuth, TabSettings, TabStatus, TabWorkspaces,
-    ToggleLanguage, ToggleTheme, WIDE_LAYOUT_BREAKPOINT, WINDOW_CORNER_RADIUS, WaldoGuiApp,
+    NavTab, SIDEBAR_WIDTH, ServerStatus, TabLogs, TabNodes, TabOAuth, TabSettings, TabStatus,
+    TabWorkspaces, Theme, ToggleLanguage, ToggleTheme, WIDE_LAYOUT_BREAKPOINT, WINDOW_CORNER_RADIUS, WaldoGuiApp,
     client_brand_name, client_monogram_char, expand_tilde_path, format_enabled_tools_two_lines,
-    mod_shortcut_prefix, waldo_dark_theme, waldo_light_theme,
+    mod_shortcut_prefix, theme_color, waldo_dark_theme,
 };
 use crate::i18n::Language;
-use crate::motion::{
-    ActiveWaldoTheme, COPY_FEEDBACK_HOLD, Color, DURATION_AIRLOCK, DURATION_FAST,
-    DURATION_STANDARD, KeyedEntrance, Theme, ThemeCrossfade, ambient_pulse_window, animated_bool,
-    animated_float, blend_themes, ease_out_cubic, lerp, motion_enabled_for_theme, spinning_icon,
-    theme_color,
+use perch_ui::{
+    Color, InputChanged, InputSubmitted, TextInput, ThemeId,
+    motion::{
+        COPY_FEEDBACK_HOLD, DURATION_ACCORDION, DURATION_AIRLOCK, DURATION_FAST,
+        DURATION_STANDARD, KeyedEntrance, PaletteCrossfade, ambient_pulse_window, animated_bool,
+        animated_transition, ease_out_cubic, is_reduced, lerp, spinning_icon,
+        track_focus_visibility,
+    },
 };
 use crate::update::{
     UpdateBadgeState, UpdatePhase, open_releases_page, update_prompt_content,
@@ -50,7 +52,8 @@ pub struct WaldoGuiView {
     pub(crate) explicit_quit: Arc<AtomicBool>,
     pub(crate) tray_available: bool,
     pub(crate) pulse_origin: Instant,
-    pub(crate) theme_fade: ThemeCrossfade,
+    pub(crate) theme_fade: PaletteCrossfade,
+    pub(crate) theme_was_animating: bool,
     pub(crate) last_modal_dialog: Option<ActiveDialog>,
     pub(crate) last_modal_target_label: String,
     pub(crate) was_in_airlock: bool,
@@ -67,8 +70,13 @@ pub struct WaldoGuiView {
     pub(crate) settings_bind_input: Entity<TextInput>,
     pub(crate) settings_bearer_input: Entity<TextInput>,
     pub(crate) command_query_input: Entity<TextInput>,
+    pub(crate) join_uri_input: Entity<TextInput>,
+    pub(crate) join_alias_input: Entity<TextInput>,
 
     _subscriptions: Vec<Subscription>,
+    poller_task: Option<gpui::Task<()>>,
+    picker_task: Option<gpui::Task<()>>,
+    copy_feedback_task: Option<gpui::Task<()>>,
     syncing_inputs: bool,
 }
 
@@ -99,6 +107,8 @@ impl WaldoGuiView {
             st_bind,
             st_bearer,
             cmd_q,
+            jn_uri,
+            jn_alias,
         ) = {
             let guard = app.lock().expect("app mutex poisoned");
             (
@@ -114,15 +124,19 @@ impl WaldoGuiView {
                 guard.settings_draft.bind.clone(),
                 guard.settings_draft.auth_token.clone(),
                 guard.command_query.clone(),
+                guard.join_upstream_form.uri_input.clone(),
+                guard.join_upstream_form.alias_input.clone(),
             )
         };
 
-        let initial_theme = if is_dark {
-            waldo_dark_theme()
+        let initial_theme_id = if is_dark {
+            ThemeId::WaldoDark
         } else {
-            waldo_light_theme()
+            ThemeId::WaldoLight
         };
-        cx.set_global(ActiveWaldoTheme(initial_theme));
+        if perch_ui::theme::active_theme_id(cx) != initial_theme_id {
+            perch_ui::theme::set_theme(cx, initial_theme_id);
+        }
 
         let tr = lang.tr();
         let ws_path_input =
@@ -160,6 +174,11 @@ impl WaldoGuiView {
                 .with_leading_icon(IconName::Search)
                 .with_clearable(true)
         });
+        let join_uri_input = cx.new(|cx| {
+            TextInput::new(cx, jn_uri, tr.nodes_join_uri_placeholder).with_monospace(true)
+        });
+        let join_alias_input =
+            cx.new(|cx| TextInput::new(cx, jn_alias, tr.nodes_join_alias_placeholder));
 
         let root_focus = cx.focus_handle();
         window.focus(&root_focus);
@@ -285,6 +304,31 @@ impl WaldoGuiView {
             },
         ));
         subs.push(cx.subscribe(
+            &join_uri_input,
+            |this, input, _: &InputChanged, cx| {
+                if !this.syncing_inputs {
+                    let mut g = this.app.lock().expect("app lock");
+                    g.join_upstream_form.uri_input = input.read(cx).text();
+                    g.join_upstream_form.error = None;
+                    drop(g);
+                    cx.notify();
+                }
+            },
+        ));
+        subs.push(cx.subscribe(
+            &join_alias_input,
+            |this, input, _: &InputChanged, cx| {
+                if !this.syncing_inputs {
+                    this.app
+                        .lock()
+                        .expect("app lock")
+                        .join_upstream_form
+                        .alias_input = input.read(cx).text();
+                    cx.notify();
+                }
+            },
+        ));
+        subs.push(cx.subscribe(
             &command_query_input,
             |this, input, _: &InputSubmitted, cx| {
                 let q = input.read(cx).text().trim().to_string();
@@ -309,6 +353,7 @@ impl WaldoGuiView {
             };
             let explicit = view.read(cx).explicit_quit.load(Ordering::SeqCst);
             if explicit {
+                view.update(cx, |this, cx| this.cancel_window_tasks(window, cx));
                 return true;
             }
             window.defer(cx, move |window, cx| {
@@ -323,7 +368,8 @@ impl WaldoGuiView {
             explicit_quit,
             tray_available,
             pulse_origin: Instant::now(),
-            theme_fade: ThemeCrossfade::new(is_dark),
+            theme_fade: PaletteCrossfade::new(initial_theme_id.palette()),
+            theme_was_animating: false,
             last_modal_dialog: None,
             last_modal_target_label: String::new(),
             was_in_airlock: false,
@@ -338,37 +384,57 @@ impl WaldoGuiView {
             settings_bind_input,
             settings_bearer_input,
             command_query_input,
+            join_uri_input,
+            join_alias_input,
             _subscriptions: subs,
+            poller_task: None,
+            picker_task: None,
+            copy_feedback_task: None,
             syncing_inputs: false,
         };
         view.spawn_background_poller(window, cx);
         view
     }
 
+    fn cancel_window_tasks(&mut self, window: &Window, cx: &App) {
+        self.poller_task = None;
+        self.picker_task = None;
+        self.copy_feedback_task = None;
+        perch_ui::motion::cancel_throttled_refreshes_for_window(window, cx);
+        if let Ok(g) = self.app.lock() {
+            g.wake_signal.wake();
+        }
+    }
+
     fn spawn_background_poller(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut last_wake_seq = self
-            .app
-            .lock()
-            .expect("app lock")
-            .wake_signal
-            .current_seq();
-        cx.spawn_in(window, async move |view, cx| {
+        let (wake_signal, mut last_wake_seq, mut next_wait) = {
+            let g = self.app.lock().expect("app lock");
+            (
+                g.wake_signal.clone(),
+                g.wake_signal.current_seq(),
+                g.next_housekeeping_delay(),
+            )
+        };
+        self.poller_task = Some(cx.spawn_in(window, async move |view, cx| {
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(45))
+                let signal = wake_signal.clone();
+                let seen = last_wake_seq;
+                let wait_for = next_wait;
+                let _ = cx
+                    .background_executor()
+                    .spawn(async move { signal.wait_timeout(seen, wait_for) })
                     .await;
                 let keep_going = cx.update(|window, cx| {
                     view.update(cx, |this, cx| {
-                        this.poll_background_tick(&mut last_wake_seq, window, cx);
+                        this.poll_background_tick(&mut last_wake_seq, window, cx)
                     })
-                    .is_ok()
                 });
-                if keep_going.is_err() {
-                    break;
+                match keep_going {
+                    Ok(Ok(Some(delay))) => next_wait = delay,
+                    _ => break,
                 }
             }
-        })
-        .detach();
+        }));
     }
 
     fn poll_background_tick(
@@ -376,10 +442,12 @@ impl WaldoGuiView {
         last_wake_seq: &mut u64,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<Duration> {
         let mut should_activate = false;
         let mut should_quit = false;
+        let pending_clip: Option<String>;
         let mut changed = false;
+        let next_delay;
 
         {
             let mut g = self.app.lock().expect("app lock");
@@ -396,6 +464,7 @@ impl WaldoGuiView {
                 should_activate = true;
                 changed = true;
             }
+            pending_clip = g.pending_clipboard_text.take();
             if tray_quit || std::mem::take(&mut g.update_ui.quit_for_restart) {
                 should_quit = true;
             }
@@ -406,11 +475,15 @@ impl WaldoGuiView {
             if g.tick_housekeeping() {
                 changed = true;
             }
+            next_delay = g.next_housekeeping_delay();
         }
 
+        if let Some(clip) = pending_clip {
+            cx.write_to_clipboard(ClipboardItem::new_string(clip));
+        }
         if should_quit {
             self.trigger_process_quit(window, cx);
-            return;
+            return None;
         }
         if should_activate {
             window.activate_window();
@@ -418,6 +491,7 @@ impl WaldoGuiView {
         if changed {
             cx.notify();
         }
+        Some(next_delay)
     }
 
     pub(crate) fn handle_window_close_request(
@@ -425,6 +499,7 @@ impl WaldoGuiView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_window_tasks(window, cx);
         {
             let mut g = self.app.lock().expect("app lock");
             g.maybe_flush_debounced_secrets(true);
@@ -441,6 +516,7 @@ impl WaldoGuiView {
 
     pub(crate) fn trigger_process_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.explicit_quit.store(true, Ordering::SeqCst);
+        self.cancel_window_tasks(window, cx);
         {
             let mut g = self.app.lock().expect("app lock");
             g.shutdown_all();
@@ -462,6 +538,8 @@ impl WaldoGuiView {
             st_bind,
             st_bearer,
             cmd_q,
+            jn_uri,
+            jn_alias,
         ) = {
             let g = self.app.lock().expect("app lock");
             (
@@ -476,6 +554,8 @@ impl WaldoGuiView {
                 g.settings_draft.bind.clone(),
                 g.settings_draft.auth_token.clone(),
                 g.command_query.clone(),
+                g.join_upstream_form.uri_input.clone(),
+                g.join_upstream_form.alias_input.clone(),
             )
         };
         let tr = lang.tr();
@@ -529,6 +609,14 @@ impl WaldoGuiView {
             inp.set_text(&cmd_q, cx);
             inp.set_placeholder(tr.palette_placeholder, cx);
         });
+        self.join_uri_input.update(cx, |inp, cx| {
+            inp.set_text(&jn_uri, cx);
+            inp.set_placeholder(tr.nodes_join_uri_placeholder, cx);
+        });
+        self.join_alias_input.update(cx, |inp, cx| {
+            inp.set_text(&jn_alias, cx);
+            inp.set_placeholder(tr.nodes_join_alias_placeholder, cx);
+        });
         self.syncing_inputs = false;
     }
 
@@ -547,15 +635,14 @@ impl WaldoGuiView {
             multiple: !for_modal,
             prompt: Some(prompt_title.into()),
         });
-        cx.spawn(async move |view, cx| {
+        self.picker_task = Some(cx.spawn(async move |view, cx| {
             let Ok(Ok(Some(paths))) = rx.await else {
                 return;
             };
             let _ = view.update(cx, |this, cx| {
                 this.handle_picked_workspace_paths(paths, for_modal, cx);
             });
-        })
-        .detach();
+        }));
     }
 
     fn handle_picked_workspace_paths(
@@ -612,10 +699,19 @@ impl WaldoGuiView {
     }
 
     pub(crate) fn toggle_appearance(&mut self, cx: &mut Context<Self>) {
-        {
+        let is_dark = {
             let mut g = self.app.lock().expect("app lock");
             g.toggle_appearance_internal();
-        }
+            g.is_dark
+        };
+        perch_ui::theme::set_theme(
+            cx,
+            if is_dark {
+                ThemeId::WaldoDark
+            } else {
+                ThemeId::WaldoLight
+            },
+        );
         cx.notify();
     }
 
@@ -628,7 +724,7 @@ impl WaldoGuiView {
             g.show_toast(msg);
         }
         cx.notify();
-        cx.spawn(async move |view, cx| {
+        self.copy_feedback_task = Some(cx.spawn(async move |view, cx| {
             cx.background_executor()
                 .timer(COPY_FEEDBACK_HOLD + Duration::from_millis(12))
                 .await;
@@ -638,8 +734,7 @@ impl WaldoGuiView {
                 drop(g);
                 cx.notify();
             });
-        })
-        .detach();
+        }));
     }
 
     pub(crate) fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -684,7 +779,7 @@ impl WaldoGuiView {
                     .step(None, DURATION_AIRLOCK, false, false);
                 return None;
             };
-            let animate_airlock = motion_enabled_for_theme(&waldo_dark_theme());
+            let animate_airlock = !is_reduced(cx);
             let (airlock_t, airlock_animating) = g.airlock_entrance.step(
                 Some(&pending.nonce),
                 DURATION_AIRLOCK,
@@ -1284,7 +1379,7 @@ impl WaldoGuiView {
                 return None;
             }
             let first_nonce = snap.pending_consents[0].nonce.clone();
-            let anim_on = motion_enabled_for_theme(t);
+            let anim_on = !is_reduced(cx);
             let (bt, ba) =
                 g.banner_entrance
                     .step(Some(&first_nonce), DURATION_STANDARD, anim_on, true);
@@ -1368,7 +1463,7 @@ impl WaldoGuiView {
                                                     div()
                                                         .text_size(px(14.0))
                                                         .font_weight(FontWeight::BOLD)
-                                                        .text_color(t.foreground.to_hsla())
+                                                        .text_color(t.text.to_hsla())
                                                         .child(
                                                             lang.fmt_pending_banner_title(&brand),
                                                         ),
@@ -1457,7 +1552,7 @@ impl WaldoGuiView {
                                     t.accent,
                                     t.accent_hover,
                                     None,
-                                    t.accent_foreground,
+                                    t.on_accent,
                                     12.5,
                                     true,
                                     false,
@@ -1518,7 +1613,7 @@ impl WaldoGuiView {
                                                     div()
                                                         .text_size(px(13.5))
                                                         .font_weight(FontWeight::BOLD)
-                                                        .text_color(t.foreground.to_hsla())
+                                                        .text_color(t.text.to_hsla())
                                                         .child(
                                                             lang.fmt_pending_banner_title(&brand),
                                                         ),
@@ -1588,7 +1683,7 @@ impl WaldoGuiView {
                                     t.accent,
                                     t.accent_hover,
                                     None,
-                                    t.accent_foreground,
+                                    t.on_accent,
                                     12.0,
                                     true,
                                     false,
@@ -1651,7 +1746,7 @@ impl WaldoGuiView {
                     "avail"
                 }
             );
-            let anim_on = motion_enabled_for_theme(t);
+            let anim_on = !is_reduced(cx);
             let (bt, ba) =
                 g.update_banner_entrance
                     .step(Some(&key), DURATION_STANDARD, anim_on, true);
@@ -1757,7 +1852,7 @@ impl WaldoGuiView {
                     t.accent,
                     t.accent_hover,
                     None,
-                    t.accent_foreground,
+                    t.on_accent,
                     btn_fs,
                     true,
                     restarting,
@@ -1780,7 +1875,7 @@ impl WaldoGuiView {
                     t.accent,
                     t.accent_hover,
                     None,
-                    t.accent_foreground,
+                    t.on_accent,
                     btn_fs,
                     true,
                     false,
@@ -1809,7 +1904,7 @@ impl WaldoGuiView {
                     t.accent,
                     t.accent_hover,
                     None,
-                    t.accent_foreground,
+                    t.on_accent,
                     btn_fs,
                     true,
                     false,
@@ -1861,7 +1956,7 @@ impl WaldoGuiView {
                                     div()
                                         .text_size(px(13.5))
                                         .font_weight(FontWeight::BOLD)
-                                        .text_color(t.foreground.to_hsla())
+                                        .text_color(t.text.to_hsla())
                                         .child(title),
                                 )
                                 .child(
@@ -1910,7 +2005,7 @@ impl WaldoGuiView {
                                     div()
                                         .text_size(px(13.0))
                                         .font_weight(FontWeight::BOLD)
-                                        .text_color(t.foreground.to_hsla())
+                                        .text_color(t.text.to_hsla())
                                         .child(title),
                                 )
                                 .child(
@@ -2035,17 +2130,19 @@ impl WaldoGuiView {
         inner_corners: Corners<Pixels>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (lang, active_tab, pending_count, settings_badge, server_status, bind) = {
+        let (lang, active_tab, pending_count, nodes_airlock_count, settings_badge, server_status, bind) = {
             let g = self.app.lock().expect("app lock");
             let pending = g
                 .oauth_snapshot
                 .as_ref()
                 .map(|s| s.pending_consents.len())
                 .unwrap_or(0);
+            let node_airlocks = g.total_nodes_tab_pending_count();
             (
                 g.language,
                 g.active_tab,
                 pending,
+                node_airlocks,
                 g.settings_update_nav_badge(),
                 g.server_status.clone(),
                 g.config.server.bind.clone(),
@@ -2061,9 +2158,10 @@ impl WaldoGuiView {
         let active_nav_idx = match active_tab {
             NavTab::Status => 0,
             NavTab::Workspaces => 1,
-            NavTab::Logs => 2,
-            NavTab::OAuth => 3,
-            NavTab::Settings => 4,
+            NavTab::Nodes => 2,
+            NavTab::Logs => 3,
+            NavTab::OAuth => 4,
+            NavTab::Settings => 5,
         };
 
         let nav_items = vec![
@@ -2088,6 +2186,18 @@ impl WaldoGuiView {
                 None,
                 cx.listener(|this, _, _, cx| {
                     this.app.lock().expect("app lock").active_tab = NavTab::Workspaces;
+                    cx.notify();
+                }),
+            ),
+            render_sidebar_nav_item(
+                t,
+                "nav_nodes",
+                tr.nav_nodes,
+                IconName::Flow,
+                active_tab == NavTab::Nodes,
+                (nodes_airlock_count > 0).then_some(nodes_airlock_count),
+                cx.listener(|this, _, _, cx| {
+                    this.app.lock().expect("app lock").active_tab = NavTab::Nodes;
                     cx.notify();
                 }),
             ),
@@ -2137,7 +2247,7 @@ impl WaldoGuiView {
         let dot_color = match server_status {
             ServerStatus::Running { .. } => t.success,
             ServerStatus::Error(_) => t.warning,
-            ServerStatus::Stopped => t.muted_foreground,
+            ServerStatus::Stopped => t.muted,
         };
         let status_label = match server_status {
             ServerStatus::Running { .. } => tr.sidebar_running,
@@ -2192,7 +2302,7 @@ impl WaldoGuiView {
                                         div()
                                             .text_size(px(16.5))
                                             .font_weight(FontWeight::BOLD)
-                                            .text_color(t.foreground.to_hsla())
+                                            .text_color(t.text.to_hsla())
                                             .whitespace_nowrap()
                                             .child("Waldo"),
                                     )
@@ -2200,7 +2310,7 @@ impl WaldoGuiView {
                                         div()
                                             .font_family("monospace")
                                             .text_size(px(9.5))
-                                            .text_color(t.muted_foreground.to_hsla())
+                                            .text_color(t.muted.to_hsla())
                                             .whitespace_nowrap()
                                             .child("LOCAL MCP GATEWAY"),
                                     ),
@@ -2248,7 +2358,7 @@ impl WaldoGuiView {
                                         div()
                                             .text_size(px(12.5))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(t.foreground.to_hsla())
+                                            .text_color(t.text.to_hsla())
                                             .truncate()
                                             .child(status_label),
                                     ),
@@ -2259,7 +2369,7 @@ impl WaldoGuiView {
                                     .pl(px(16.0))
                                     .font_family("monospace")
                                     .text_size(px(11.5))
-                                    .text_color(t.muted_foreground.to_hsla())
+                                    .text_color(t.muted.to_hsla())
                                     .truncate()
                                     .child(bind),
                             ),
@@ -2311,7 +2421,7 @@ impl WaldoGuiView {
         let dot_color = match server_status {
             ServerStatus::Running { .. } => t.success,
             ServerStatus::Error(_) => t.warning,
-            ServerStatus::Stopped => t.muted_foreground,
+            ServerStatus::Stopped => t.muted,
         };
         let hairline = theme_color(t, Color::hex(0xe3e8de), Color::hex(0x202a32));
         let divider_c = theme_color(t, Color::hex(0xd4dcd0), Color::hex(0x28353e));
@@ -2320,7 +2430,7 @@ impl WaldoGuiView {
         let ctrl_border = theme_color(t, Color::hex(0xd3dcd0), Color::hex(0x2a3740));
         let kbd_bg = theme_color(t, Color::hex(0xe1e6dc), Color::hex(0x222d36));
         let kbd_border = theme_color(t, Color::hex(0xc5cec0), Color::hex(0x33424d));
-        let muted = t.muted;
+        let muted = t.secondary;
         let focused = window.is_window_active();
         let maximized = window.is_maximized() || window.is_fullscreen();
 
@@ -2357,20 +2467,20 @@ impl WaldoGuiView {
                                 div()
                                     .font_family("monospace")
                                     .text_size(px(11.5))
-                                    .text_color(t.muted_foreground.to_hsla())
+                                    .text_color(t.muted.to_hsla())
                                     .child(bind_label),
                             )
                             .child(
                                 div()
                                     .text_size(px(12.0))
-                                    .text_color(t.muted_foreground.alpha(0.55).to_hsla())
+                                    .text_color(t.muted.alpha(0.55).to_hsla())
                                     .child("·"),
                             )
                             .child(
                                 div()
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.foreground.alpha(0.82).to_hsla())
+                                    .text_color(t.text.alpha(0.82).to_hsla())
                                     .child(mode_label),
                             ),
                     )
@@ -2413,12 +2523,12 @@ impl WaldoGuiView {
                                             .child(svg_icon(
                                                 IconName::Search,
                                                 13.0,
-                                                t.muted_foreground,
+                                                t.muted,
                                             ))
                                             .child(
                                                 div()
                                                     .text_size(px(12.0))
-                                                    .text_color(t.muted_foreground.to_hsla())
+                                                    .text_color(t.muted.to_hsla())
                                                     .child(tr.top_search_placeholder),
                                             ),
                                     )
@@ -2436,14 +2546,14 @@ impl WaldoGuiView {
                                             .child(svg_icon(
                                                 IconName::CmdClover,
                                                 9.0,
-                                                t.muted_foreground,
+                                                t.muted,
                                             ))
                                             .child(
                                                 div()
                                                     .font_family("monospace")
                                                     .text_size(px(9.5))
                                                     .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(t.muted_foreground.to_hsla())
+                                                    .text_color(t.muted.to_hsla())
                                                     .child("K"),
                                             ),
                                     ),
@@ -2476,7 +2586,7 @@ impl WaldoGuiView {
                                             .font_family("monospace")
                                             .text_size(px(11.0))
                                             .font_weight(FontWeight::BOLD)
-                                            .text_color(t.muted_foreground.to_hsla())
+                                            .text_color(t.muted.to_hsla())
                                             .child(lang.topbar_badge()),
                                     ),
                             )
@@ -2509,7 +2619,7 @@ impl WaldoGuiView {
                                             IconName::Moon
                                         },
                                         14.0,
-                                        t.muted_foreground,
+                                        t.muted,
                                     )),
                             )
                             .child(
@@ -2548,6 +2658,7 @@ impl WaldoGuiView {
                     tr.nav_workspaces.to_string(),
                     lang.fmt_workspaces_page_subtitle(g.config.workspaces.len().max(1)),
                 ),
+                NavTab::Nodes => (tr.nav_nodes.to_string(), tr.header_nodes_sub.to_string()),
                 NavTab::Logs => (
                     tr.nav_logs.to_string(),
                     lang.fmt_logs_page_subtitle(g.logs.len(), g.blocked_log_count),
@@ -2569,13 +2680,13 @@ impl WaldoGuiView {
                 div()
                     .text_size(px(22.0))
                     .font_weight(FontWeight::BOLD)
-                    .text_color(t.foreground.to_hsla())
+                    .text_color(t.text.to_hsla())
                     .child(title),
             )
             .child(
                 div()
                     .text_size(px(12.5))
-                    .text_color(t.muted_foreground.to_hsla())
+                    .text_color(t.muted.to_hsla())
                     .child(subtitle),
             )
     }
@@ -2597,7 +2708,7 @@ impl WaldoGuiView {
         let lang_bg = theme_color(t, Color::hex(0xe8ece3), Color::hex(0x19232a));
         let lang_hover = theme_color(t, Color::hex(0xdfe5d8), Color::hex(0x223039));
         let lang_border = theme_color(t, Color::hex(0xcfd8ca), Color::hex(0x2b3b45));
-        let muted = t.muted;
+        let muted = t.secondary;
         let focused = window.is_window_active();
         let maximized = window.is_maximized() || window.is_fullscreen();
 
@@ -2651,14 +2762,14 @@ impl WaldoGuiView {
                                         div()
                                             .text_size(px(15.5))
                                             .font_weight(FontWeight::BOLD)
-                                            .text_color(t.foreground.to_hsla())
+                                            .text_color(t.text.to_hsla())
                                             .child("Waldo"),
                                     )
                                     .child(
                                         div()
                                             .font_family("monospace")
                                             .text_size(px(9.0))
-                                            .text_color(t.muted_foreground.to_hsla())
+                                            .text_color(t.muted.to_hsla())
                                             .child("LOCAL GATEWAY"),
                                     ),
                             ),
@@ -2701,7 +2812,7 @@ impl WaldoGuiView {
                                             .font_family("monospace")
                                             .text_size(px(11.0))
                                             .font_weight(FontWeight::BOLD)
-                                            .text_color(t.foreground.alpha(0.85).to_hsla())
+                                            .text_color(t.text.alpha(0.85).to_hsla())
                                             .child(lang.topbar_badge()),
                                     ),
                             )
@@ -2761,16 +2872,18 @@ impl WaldoGuiView {
     }
 
     fn render_compact_subnav(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let (lang, active_tab, oauth_badge, settings_badge) = {
+        let (lang, active_tab, nodes_badge, oauth_badge, settings_badge) = {
             let g = self.app.lock().expect("app lock");
             let pending = g
                 .oauth_snapshot
                 .as_ref()
                 .map(|s| s.pending_consents.len())
                 .unwrap_or(0);
+            let node_airlocks = g.total_nodes_tab_pending_count();
             (
                 g.language,
                 g.active_tab,
+                (node_airlocks > 0).then_some(node_airlocks),
                 (pending > 0).then_some(pending),
                 g.settings_update_nav_badge(),
             )
@@ -2779,9 +2892,10 @@ impl WaldoGuiView {
         let active_idx = match active_tab {
             NavTab::Status => 0,
             NavTab::Workspaces => 1,
-            NavTab::Logs => 2,
-            NavTab::OAuth => 3,
-            NavTab::Settings => 4,
+            NavTab::Nodes => 2,
+            NavTab::Logs => 3,
+            NavTab::OAuth => 4,
+            NavTab::Settings => 5,
         };
 
         let items = vec![
@@ -2810,6 +2924,20 @@ impl WaldoGuiView {
                 12.0,
                 cx.listener(|this, _, _, cx| {
                     this.app.lock().expect("app lock").active_tab = NavTab::Workspaces;
+                    cx.notify();
+                }),
+            ),
+            render_pill_item(
+                t,
+                "subnav_nodes",
+                tr.nav_nodes_short,
+                active_tab == NavTab::Nodes,
+                nodes_badge,
+                8.0,
+                7.0,
+                12.0,
+                cx.listener(|this, _, _, cx| {
+                    this.app.lock().expect("app lock").active_tab = NavTab::Nodes;
                     cx.notify();
                 }),
             ),
@@ -2931,7 +3059,7 @@ impl WaldoGuiView {
                     Color::hex(0x356940)
                 },
             ),
-            ServerStatus::Stopped => ("SERVICE PAUSED", t.muted_foreground),
+            ServerStatus::Stopped => ("SERVICE PAUSED", t.muted),
             ServerStatus::Error(_) => ("ATTENTION REQUIRED", t.warning),
         };
         let hero_title = match server_status {
@@ -2960,7 +3088,7 @@ impl WaldoGuiView {
         let copy_accent = t.accent;
         let copy_accent_hov = t.accent_hover;
         let copy_success = t.success;
-        let copy_fg = t.accent_foreground;
+        let copy_fg = t.on_accent;
         let copy_label = if copied_active {
             tr.btn_copied
         } else {
@@ -3023,13 +3151,13 @@ impl WaldoGuiView {
                                 div()
                                     .text_size(px(22.0))
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(t.foreground.to_hsla())
+                                    .text_color(t.text.to_hsla())
                                     .child(hero_title),
                             )
                             .child(
                                 div()
                                     .text_size(px(12.5))
-                                    .text_color(t.muted_foreground.to_hsla())
+                                    .text_color(t.muted.to_hsla())
                                     .child(hero_sub),
                             ),
                     )
@@ -3045,7 +3173,7 @@ impl WaldoGuiView {
                         pause_bg,
                         pause_hover,
                         Some(pause_border),
-                        t.foreground,
+                        t.text,
                         12.5,
                         false,
                         false,
@@ -3200,8 +3328,8 @@ impl WaldoGuiView {
                                         .into_any_element(),
                                 );
                             }
-                            let num_color = if warn_hi { t.warning } else { t.foreground };
-                            let muted_fg = t.muted_foreground;
+                            let num_color = if warn_hi { t.warning } else { t.text };
+                            let muted_fg = t.muted;
                             els.push(
                                 div()
                                     .flex_1()
@@ -3209,7 +3337,7 @@ impl WaldoGuiView {
                                     .gap(px(4.0))
                                     .flex()
                                     .flex_col()
-                                    .child(animated_float(
+                                    .child(animated_transition(
                                         ("hero_metric", idx),
                                         val as f32,
                                         DURATION_STANDARD,
@@ -3281,9 +3409,7 @@ impl WaldoGuiView {
                 SecurityMode::WorkspaceWrite => 1,
                 SecurityMode::Full => 2,
             };
-            let (ma, mdx, manim) =
-                g.mode_motion
-                    .step(mode_idx, motion_enabled_for_theme(t));
+            let (ma, mdx, manim) = g.mode_motion.step(mode_idx, !is_reduced(cx));
             let scope_line = if g.config.workspaces.len() > 1 {
                 lang.fmt_overview_multi_workspace_scope(
                     g.config.workspaces.len(),
@@ -3380,7 +3506,7 @@ impl WaldoGuiView {
                             div()
                                 .text_size(px(15.0))
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(t.foreground.to_hsla())
+                                .text_color(t.text.to_hsla())
                                 .child(tr.card_security_boundary),
                         )
                         .child(render_inline_link(
@@ -3396,7 +3522,7 @@ impl WaldoGuiView {
                 .child(
                     div()
                         .text_size(px(12.5))
-                        .text_color(t.muted_foreground.to_hsla())
+                        .text_color(t.muted.to_hsla())
                         .child(lang.mode_wide_subtitle(current_mode)),
                 )
                 .child(render_sliding_pill_group(
@@ -3426,7 +3552,7 @@ impl WaldoGuiView {
                                     div()
                                         .flex_1()
                                         .text_size(px(12.5))
-                                        .text_color(t.foreground.to_hsla())
+                                        .text_color(t.text.to_hsla())
                                         .truncate()
                                         .child(scope_line),
                                 ),
@@ -3452,12 +3578,12 @@ impl WaldoGuiView {
                                 .gap(px(9.0))
                                 .flex()
                                 .items_center()
-                                .child(svg_icon(IconName::Lock, 14.0, t.muted_foreground))
+                                .child(svg_icon(IconName::Lock, 14.0, t.muted))
                                 .child(
                                     div()
                                         .flex_1()
                                         .text_size(px(12.5))
-                                        .text_color(t.muted_foreground.to_hsla())
+                                        .text_color(t.muted.to_hsla())
                                         .truncate()
                                         .child(guardrail_line),
                                 )
@@ -3489,13 +3615,13 @@ impl WaldoGuiView {
                     div()
                         .text_size(px(13.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.foreground.to_hsla())
+                        .text_color(t.text.to_hsla())
                         .child(tr.oauth_not_enabled_title),
                 )
                 .child(
                     div()
                         .text_size(px(12.0))
-                        .text_color(t.muted_foreground.to_hsla())
+                        .text_color(t.muted.to_hsla())
                         .child(tr.oauth_not_enabled_desc),
                 )
                 .into_any_element(),
@@ -3509,13 +3635,13 @@ impl WaldoGuiView {
                     div()
                         .text_size(px(13.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.foreground.to_hsla())
+                        .text_color(t.text.to_hsla())
                         .child(tr.no_clients_title),
                 )
                 .child(
                     div()
                         .text_size(px(12.0))
-                        .text_color(t.muted_foreground.to_hsla())
+                        .text_color(t.muted.to_hsla())
                         .child(tr.no_clients_desc),
                 )
                 .into_any_element(),
@@ -3554,7 +3680,7 @@ impl WaldoGuiView {
                             let (dot_c, label, text_c) = if active > 0 {
                                 (t.success, tr.status_connected, link_color)
                             } else {
-                                (t.muted_foreground, tr.status_idle, t.muted_foreground)
+                                (t.muted, tr.status_idle, t.muted)
                             };
 
                             els.push(
@@ -3585,7 +3711,7 @@ impl WaldoGuiView {
                                                     .justify_center()
                                                     .text_size(px(13.5))
                                                     .font_weight(FontWeight::BOLD)
-                                                    .text_color(t.foreground.to_hsla())
+                                                    .text_color(t.text.to_hsla())
                                                     .child(monogram),
                                             )
                                             .child(
@@ -3599,7 +3725,7 @@ impl WaldoGuiView {
                                                         div()
                                                             .text_size(px(13.5))
                                                             .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(t.foreground.to_hsla())
+                                                            .text_color(t.text.to_hsla())
                                                             .truncate()
                                                             .child(client.client_id.clone()),
                                                     )
@@ -3607,7 +3733,7 @@ impl WaldoGuiView {
                                                         div()
                                                             .text_size(px(11.5))
                                                             .text_color(
-                                                                t.muted_foreground.to_hsla(),
+                                                                t.muted.to_hsla(),
                                                             )
                                                             .truncate()
                                                             .child(detail),
@@ -3666,7 +3792,7 @@ impl WaldoGuiView {
                             div()
                                 .text_size(px(15.0))
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(t.foreground.to_hsla())
+                                .text_color(t.text.to_hsla())
                                 .child(tr.card_connected_clients),
                         )
                         .child(render_inline_link(
@@ -3726,7 +3852,7 @@ impl WaldoGuiView {
                             div()
                                 .text_size(px(15.0))
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(t.foreground.to_hsla())
+                                .text_color(t.text.to_hsla())
                                 .child(tr.card_realtime_activity),
                         )
                         .child(render_inline_link(
@@ -3752,13 +3878,13 @@ impl WaldoGuiView {
                             div()
                                 .text_size(px(13.0))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.foreground.to_hsla())
+                                .text_color(t.text.to_hsla())
                                 .child(tr.empty_realtime_title),
                         )
                         .child(
                             div()
                                 .text_size(px(12.0))
-                                .text_color(t.muted_foreground.to_hsla())
+                                .text_color(t.muted.to_hsla())
                                 .child(tr.empty_realtime_desc),
                         )
                         .into_any_element()
@@ -3872,7 +3998,7 @@ impl WaldoGuiView {
         let copy_accent = t.accent;
         let copy_accent_hov = t.accent_hover;
         let copy_success = t.success;
-        let copy_fg = t.accent_foreground;
+        let copy_fg = t.on_accent;
         let copy_label = if copied_active {
             tr.btn_copied
         } else {
@@ -3952,7 +4078,7 @@ impl WaldoGuiView {
                         div()
                             .text_size(px(20.0))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(t.foreground.to_hsla())
+                            .text_color(t.text.to_hsla())
                             .child(if is_running {
                                 tr.compact_hero_ready
                             } else {
@@ -4013,14 +4139,14 @@ impl WaldoGuiView {
                             .child(
                                 div()
                                     .text_size(px(11.5))
-                                    .text_color(t.muted_foreground.to_hsla())
+                                    .text_color(t.muted.to_hsla())
                                     .child(tr.compact_endpoint_label),
                             )
                             .child(
                                 div()
                                     .font_family("monospace")
                                     .text_size(px(13.0))
-                                    .text_color(t.foreground.to_hsla())
+                                    .text_color(t.text.to_hsla())
                                     .truncate()
                                     .child(endpoint),
                             ),
@@ -4127,7 +4253,7 @@ impl WaldoGuiView {
                         div()
                             .text_size(px(12.5))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.muted_foreground.to_hsla())
+                            .text_color(t.muted.to_hsla())
                             .child(tr.compact_eyebrow),
                     )
                     .child(
@@ -4140,7 +4266,7 @@ impl WaldoGuiView {
                                     .text_size(px(26.0))
                                     .line_height(px(34.0))
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(t.foreground.to_hsla())
+                                    .text_color(t.text.to_hsla())
                                     .child(line1),
                             )
                             .child(
@@ -4148,7 +4274,7 @@ impl WaldoGuiView {
                                     .text_size(px(26.0))
                                     .line_height(px(34.0))
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(t.foreground.to_hsla())
+                                    .text_color(t.text.to_hsla())
                                     .child(line2),
                             ),
                     ),
@@ -4182,7 +4308,7 @@ impl WaldoGuiView {
                                         div()
                                             .text_size(px(15.5))
                                             .font_weight(FontWeight::BOLD)
-                                            .text_color(t.foreground.to_hsla())
+                                            .text_color(t.text.to_hsla())
                                             .child(tr.compact_security_title),
                                     )
                                     .child(render_inline_link(
@@ -4199,7 +4325,7 @@ impl WaldoGuiView {
                             .child(
                                 div()
                                     .text_size(px(12.5))
-                                    .text_color(t.muted_foreground.to_hsla())
+                                    .text_color(t.muted.to_hsla())
                                     .child(tr.compact_security_sub),
                             ),
                     )
@@ -4233,7 +4359,7 @@ impl WaldoGuiView {
                                 div()
                                     .text_size(px(15.5))
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(t.foreground.to_hsla())
+                                    .text_color(t.text.to_hsla())
                                     .child(tr.compact_recent_activity),
                             )
                             .child(render_inline_link(
@@ -4257,13 +4383,13 @@ impl WaldoGuiView {
                                 div()
                                     .text_size(px(13.0))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.foreground.to_hsla())
+                                    .text_color(t.text.to_hsla())
                                     .child(tr.compact_empty_logs_title),
                             )
                             .child(
                                 div()
                                     .text_size(px(12.0))
-                                    .text_color(t.muted_foreground.to_hsla())
+                                    .text_color(t.muted.to_hsla())
                                     .child(tr.compact_empty_logs_desc),
                             )
                             .into_any_element()
@@ -4311,11 +4437,12 @@ impl WaldoGuiView {
             let tab_idx = match g.active_tab {
                 NavTab::Status => 0,
                 NavTab::Workspaces => 1,
-                NavTab::Logs => 2,
-                NavTab::OAuth => 3,
-                NavTab::Settings => 4,
+                NavTab::Nodes => 2,
+                NavTab::Logs => 3,
+                NavTab::OAuth => 4,
+                NavTab::Settings => 5,
             };
-            let (pa, pdy, panim) = g.tab_motion.step(tab_idx, motion_enabled_for_theme(t));
+            let (pa, pdy, panim) = g.tab_motion.step(tab_idx, !is_reduced(cx));
             (g.active_tab, pa, pdy, panim)
         };
         if page_anim {
@@ -4330,6 +4457,7 @@ impl WaldoGuiView {
                 .render_wide_status_view(t, pulse, window, cx)
                 .into_any_element(),
             NavTab::Workspaces => self.render_workspaces_view(t, true, cx).into_any_element(),
+            NavTab::Nodes => self.render_nodes_view(t, true, cx).into_any_element(),
             NavTab::Logs => self.render_logs_view(t, true, cx).into_any_element(),
             NavTab::OAuth => self.render_oauth_view(t, true, cx).into_any_element(),
             NavTab::Settings => self.render_settings_view(t, true, cx).into_any_element(),
@@ -4378,11 +4506,12 @@ impl WaldoGuiView {
             let tab_idx = match g.active_tab {
                 NavTab::Status => 0,
                 NavTab::Workspaces => 1,
-                NavTab::Logs => 2,
-                NavTab::OAuth => 3,
-                NavTab::Settings => 4,
+                NavTab::Nodes => 2,
+                NavTab::Logs => 3,
+                NavTab::OAuth => 4,
+                NavTab::Settings => 5,
             };
-            let (pa, pdx, panim) = g.tab_motion.step(tab_idx, motion_enabled_for_theme(t));
+            let (pa, pdx, panim) = g.tab_motion.step(tab_idx, !is_reduced(cx));
             (g.active_tab, pa, pdx, panim)
         };
         if page_anim {
@@ -4397,6 +4526,7 @@ impl WaldoGuiView {
                 .render_compact_status_view(t, pulse, window, cx)
                 .into_any_element(),
             NavTab::Workspaces => self.render_workspaces_view(t, false, cx).into_any_element(),
+            NavTab::Nodes => self.render_nodes_view(t, false, cx).into_any_element(),
             NavTab::Logs => self.render_logs_view(t, false, cx).into_any_element(),
             NavTab::OAuth => self.render_oauth_view(t, false, cx).into_any_element(),
             NavTab::Settings => self.render_settings_view(t, false, cx).into_any_element(),
@@ -4464,16 +4594,25 @@ impl Render for WaldoGuiView {
             )
         };
 
-        let light_theme = waldo_light_theme();
-        let dark_theme = waldo_dark_theme();
-        let (dark_t, theme_animating) =
-            self.theme_fade
-                .step(is_dark, motion_enabled_for_theme(&dark_theme));
-        if theme_animating {
-            window.request_animation_frame();
+        let target_theme_id = if is_dark {
+            ThemeId::WaldoDark
+        } else {
+            ThemeId::WaldoLight
+        };
+        if perch_ui::theme::active_theme_id(cx) != target_theme_id {
+            perch_ui::theme::set_theme(cx, target_theme_id);
         }
-        let current_theme = blend_themes(&light_theme, &dark_theme, dark_t);
-        cx.set_global(ActiveWaldoTheme(current_theme));
+        let (current_theme, theme_animating) = self
+            .theme_fade
+            .step(target_theme_id.palette(), !is_reduced(cx));
+        if theme_animating {
+            self.theme_was_animating = true;
+            perch_ui::theme::set_blended_palette(cx, Some(current_theme));
+            window.request_animation_frame();
+        } else if self.theme_was_animating {
+            self.theme_was_animating = false;
+            perch_ui::theme::set_blended_palette(cx, None);
+        }
 
         if let Some((_, _, toast_animating)) = active_toast
             && toast_animating
@@ -4486,25 +4625,27 @@ impl Render for WaldoGuiView {
             self.was_in_airlock = true;
             self.console_return_entrance
                 .step(None, DURATION_FAST, false, false);
-            return div()
-                .size_full()
-                .relative()
-                .track_focus(&self.root_focus)
-                .on_action(cx.listener(move |this, _: &ToggleLanguage, _, cx| {
-                    this.toggle_language(wide, cx);
-                }))
-                .child(airlock_el)
-                .when_some(active_toast, |root, (msg, alpha, _)| {
-                    root.child(render_toast_overlay(&current_theme, &msg, alpha))
-                })
-                .children(render_window_resize_handles(window));
+            return track_focus_visibility(
+                div()
+                    .size_full()
+                    .relative()
+                    .track_focus(&self.root_focus)
+                    .on_action(cx.listener(move |this, _: &ToggleLanguage, _, cx| {
+                        this.toggle_language(wide, cx);
+                    }))
+                    .child(airlock_el)
+                    .when_some(active_toast, |root, (msg, alpha, _)| {
+                        root.child(render_toast_overlay(&current_theme, &msg, alpha))
+                    })
+                    .children(render_window_resize_handles(window)),
+            );
         }
 
         let (console_t, console_returning) = if self.was_in_airlock {
             let (ct, ca) = self.console_return_entrance.step(
                 Some("console-return"),
-                0.18,
-                motion_enabled_for_theme(&current_theme),
+                DURATION_ACCORDION,
+                !is_reduced(cx),
                 true,
             );
             if !ca {
@@ -4518,8 +4659,7 @@ impl Render for WaldoGuiView {
             window.request_animation_frame();
         }
 
-        let pulse =
-            ambient_pulse_window(window, &current_theme, self.pulse_origin, is_server_running);
+        let pulse = ambient_pulse_window(window, cx, self.pulse_origin, is_server_running);
         let canvas_bg = current_theme.background;
         let frame_border =
             theme_color(&current_theme, Color::hex(0xd9dfd4), Color::hex(0x27333c));
@@ -4565,7 +4705,7 @@ impl Render for WaldoGuiView {
                 .flex()
                 .flex_col()
                 .bg(canvas_bg)
-                .text_color(current_theme.foreground.to_hsla()),
+                .text_color(current_theme.text.to_hsla()),
             outer_corners,
         )
         .when(!maximized, |d| {
@@ -4579,74 +4719,80 @@ impl Render for WaldoGuiView {
             d.child(render_toast_overlay(&current_theme, &msg, alpha))
         });
 
-        div()
-            .size_full()
-            .relative()
-            .track_focus(&self.root_focus)
-            .on_action(cx.listener(|this, _: &TabStatus, _, cx| {
-                this.app.lock().expect("app lock").active_tab = NavTab::Status;
-                cx.notify();
-            }))
-            .on_action(cx.listener(|this, _: &TabWorkspaces, _, cx| {
-                this.app.lock().expect("app lock").active_tab = NavTab::Workspaces;
-                cx.notify();
-            }))
-            .on_action(cx.listener(|this, _: &TabLogs, _, cx| {
-                this.app.lock().expect("app lock").active_tab = NavTab::Logs;
-                cx.notify();
-            }))
-            .on_action(cx.listener(|this, _: &TabOAuth, _, cx| {
-                this.app.lock().expect("app lock").active_tab = NavTab::OAuth;
-                cx.notify();
-            }))
-            .on_action(cx.listener(move |this, _: &TabSettings, _, cx| {
-                {
-                    let mut g = this.app.lock().expect("app lock");
-                    g.sync_settings_draft();
-                    g.active_tab = NavTab::Settings;
-                }
-                this.sync_inputs_from_app(wide, cx);
-                cx.notify();
-            }))
-            .on_action(cx.listener(|this, _: &ToggleTheme, _, cx| {
-                this.toggle_appearance(cx);
-            }))
-            .on_action(cx.listener(move |this, _: &ToggleLanguage, _, cx| {
-                this.toggle_language(wide, cx);
-            }))
-            .on_action(cx.listener(|this, _: &CommandPalette, window, cx| {
-                this.open_command_palette(window, cx);
-            }))
-            .on_action(cx.listener(|_, _: &FocusNext, window, cx| {
-                window.focus_next();
-                cx.notify();
-            }))
-            .on_action(cx.listener(|_, _: &FocusPrev, window, cx| {
-                window.focus_prev();
-                cx.notify();
-            }))
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                if ev.keystroke.key.as_str() == "escape" {
-                    let closed = {
+        track_focus_visibility(
+            div()
+                .size_full()
+                .relative()
+                .track_focus(&self.root_focus)
+                .on_action(cx.listener(|this, _: &TabStatus, _, cx| {
+                    this.app.lock().expect("app lock").active_tab = NavTab::Status;
+                    cx.notify();
+                }))
+                .on_action(cx.listener(|this, _: &TabWorkspaces, _, cx| {
+                    this.app.lock().expect("app lock").active_tab = NavTab::Workspaces;
+                    cx.notify();
+                }))
+                .on_action(cx.listener(|this, _: &TabNodes, _, cx| {
+                    this.app.lock().expect("app lock").active_tab = NavTab::Nodes;
+                    cx.notify();
+                }))
+                .on_action(cx.listener(|this, _: &TabLogs, _, cx| {
+                    this.app.lock().expect("app lock").active_tab = NavTab::Logs;
+                    cx.notify();
+                }))
+                .on_action(cx.listener(|this, _: &TabOAuth, _, cx| {
+                    this.app.lock().expect("app lock").active_tab = NavTab::OAuth;
+                    cx.notify();
+                }))
+                .on_action(cx.listener(move |this, _: &TabSettings, _, cx| {
+                    {
                         let mut g = this.app.lock().expect("app lock");
-                        if g.close_topmost_dialog() {
-                            true
-                        } else if g.update_ui.prompt_open {
-                            g.update_ui.prompt_open = false;
-                            true
-                        } else {
-                            false
-                        }
-                    };
-                    if closed {
-                        window.focus(&this.root_focus);
-                        cx.stop_propagation();
-                        cx.notify();
+                        g.sync_settings_draft();
+                        g.active_tab = NavTab::Settings;
                     }
-                }
-            }))
-            .child(framed)
-            .children(render_window_resize_handles(window))
+                    this.sync_inputs_from_app(wide, cx);
+                    cx.notify();
+                }))
+                .on_action(cx.listener(|this, _: &ToggleTheme, _, cx| {
+                    this.toggle_appearance(cx);
+                }))
+                .on_action(cx.listener(move |this, _: &ToggleLanguage, _, cx| {
+                    this.toggle_language(wide, cx);
+                }))
+                .on_action(cx.listener(|this, _: &CommandPalette, window, cx| {
+                    this.open_command_palette(window, cx);
+                }))
+                .on_action(cx.listener(|_, _: &FocusNext, window, cx| {
+                    window.focus_next();
+                    cx.notify();
+                }))
+                .on_action(cx.listener(|_, _: &FocusPrev, window, cx| {
+                    window.focus_prev();
+                    cx.notify();
+                }))
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                    if ev.keystroke.key.as_str() == "escape" {
+                        let closed = {
+                            let mut g = this.app.lock().expect("app lock");
+                            if g.close_topmost_dialog() {
+                                true
+                            } else if g.update_ui.prompt_open {
+                                g.update_ui.prompt_open = false;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if closed {
+                            window.focus(&this.root_focus);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }
+                }))
+                .child(framed)
+                .children(render_window_resize_handles(window)),
+        )
     }
 }
 

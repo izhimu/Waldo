@@ -66,7 +66,19 @@ fn selects_the_installer_for_the_requested_platform_and_architecture() {
     for (os, arch, build, filename) in [
         ("macos", "aarch64", None, "waldo-0.10.0-macos-aarch64.dmg"),
         ("macos", "x86_64", None, "waldo-0.10.0-macos-x86_64.dmg"),
+        (
+            "macos",
+            "aarch64",
+            Some("headless"),
+            "waldo-0.10.0-macos-aarch64-headless.tar.gz",
+        ),
         ("windows", "x86_64", None, "waldo-0.10.0-windows-x86_64.zip"),
+        (
+            "windows",
+            "x86_64",
+            Some("headless"),
+            "waldo-0.10.0-windows-x86_64-headless.zip",
+        ),
         ("linux", "aarch64", Some("deb"), "waldo_0.10.0_arm64.deb"),
         ("linux", "x86_64", Some("deb"), "waldo_0.10.0_amd64.deb"),
         (
@@ -86,6 +98,18 @@ fn selects_the_installer_for_the_requested_platform_and_architecture() {
             "x86_64",
             Some("1"),
             "waldo-0.10.0-linux-x86_64.tar.gz",
+        ),
+        (
+            "linux",
+            "x86_64",
+            Some("headless"),
+            "waldo-0.10.0-linux-x86_64-headless.tar.gz",
+        ),
+        (
+            "linux",
+            "aarch64",
+            Some("headless"),
+            "waldo-0.10.0-linux-aarch64-headless.tar.gz",
         ),
     ] {
         let manifest = || GitHubRelease {
@@ -237,6 +261,68 @@ fn auto_check_keeps_idle_or_available_state_on_transient_errors() {
     assert_eq!(preserved.phase, UpdatePhase::Available);
     assert_eq!(preserved.target_version.as_deref(), Some(NEW_VERSION));
     assert!(!preserved.retryable);
+}
+
+#[test]
+fn cross_edition_switch_allows_same_version_headless_to_gui_and_back() {
+    let digest = Some(format!("sha256:{}", "b".repeat(64)));
+    let make_manifest = || GitHubRelease {
+        tag_name: format!("v{NEW_VERSION}"),
+        draft: false,
+        prerelease: false,
+        assets: vec![
+            GitHubAsset {
+                name: format!("{PACKAGE}.tar.gz"),
+                state: "uploaded".into(),
+                size: 456,
+                digest: digest.clone(),
+            },
+            GitHubAsset {
+                name: format!("{PACKAGE}-headless.tar.gz"),
+                state: "uploaded".into(),
+                size: 234,
+                digest: digest.clone(),
+            },
+        ],
+    };
+
+    // Headless v0.10.0 -> GUI v0.10.0 (`waldo update --gui`) must succeed on the SAME version!
+    let (target_build, allow_same) =
+        resolve_edition_build_target(Some("headless"), Some(EditionSwitch::Gui)).unwrap();
+    assert_eq!(target_build, Some("1"));
+    assert!(allow_same);
+    let same_ver = Version::parse(NEW_VERSION).unwrap();
+    match make_manifest()
+        .select_with_policy(&same_ver, "linux", "x86_64", target_build, allow_same)
+        .unwrap()
+    {
+        Check::Available(rel) => assert_eq!(rel.filename, format!("{PACKAGE}.tar.gz")),
+        _ => panic!("Expected same-version GUI upgrade asset to be Available"),
+    }
+
+    // GUI v0.10.0 -> Headless v0.10.0 (`waldo update --headless`) must also succeed on the SAME version!
+    let (h_build, h_same) =
+        resolve_edition_build_target(Some("1"), Some(EditionSwitch::Headless)).unwrap();
+    assert_eq!(h_build, Some("headless"));
+    assert!(h_same);
+    match make_manifest()
+        .select_with_policy(&same_ver, "linux", "x86_64", h_build, h_same)
+        .unwrap()
+    {
+        Check::Available(rel) => assert_eq!(rel.filename, format!("{PACKAGE}-headless.tar.gz")),
+        _ => panic!("Expected same-version Headless switch asset to be Available"),
+    }
+
+    // Already on GUI v0.10.0 + `--gui` does NOT needlessly re-download same version
+    let (noop_build, noop_same) =
+        resolve_edition_build_target(Some("1"), Some(EditionSwitch::Gui)).unwrap();
+    assert!(!noop_same);
+    assert!(matches!(
+        make_manifest()
+            .select_with_policy(&same_ver, "linux", "x86_64", noop_build, noop_same)
+            .unwrap(),
+        Check::Current
+    ));
 }
 
 #[cfg(target_os = "linux")]

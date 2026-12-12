@@ -25,6 +25,10 @@ pub struct AuditRecord<'a> {
     pub session_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tunnel_rtt_ms: Option<u64>,
     pub tool: &'a str,
     pub arguments: &'a Value,
     pub status: &'a str,
@@ -41,6 +45,10 @@ pub struct AuditEntry {
     pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel_rtt_ms: Option<u64>,
     pub tool: String,
     #[serde(default)]
     pub arguments: Value,
@@ -167,6 +175,34 @@ impl AuditLogger {
         duration_ms: u128,
         error: Option<&str>,
     ) {
+        self.record_compacted_with_node(
+            session_id,
+            client_id,
+            None,
+            None,
+            tool,
+            arguments,
+            status,
+            duration_ms,
+            error,
+        )
+        .await;
+    }
+
+    /// Record an audit entry including distributed worker `node_id` and tunnel RTT telemetry.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_compacted_with_node(
+        &self,
+        session_id: Option<&str>,
+        client_id: Option<&str>,
+        node_id: Option<&str>,
+        tunnel_rtt_ms: Option<u64>,
+        tool: &str,
+        arguments: Value,
+        status: &str,
+        duration_ms: u128,
+        error: Option<&str>,
+    ) {
         let timestamp = Utc::now().to_rfc3339();
         let sanitized_args = if self.redact_secrets.load(Ordering::Relaxed) {
             sanitize_audit_arguments(&arguments, true)
@@ -177,8 +213,10 @@ impl AuditLogger {
         tracing::info!(
             target: "waldo::audit",
             tool = tool,
+            node = node_id.unwrap_or("local"),
             status = status,
             duration_ms = duration_ms,
+            rtt_ms = tunnel_rtt_ms.unwrap_or(0),
             session_id = session_id.unwrap_or("-"),
             client_id = client_id.unwrap_or("-"),
             error = error.unwrap_or(""),
@@ -191,6 +229,8 @@ impl AuditLogger {
                 timestamp: &timestamp,
                 session_id,
                 client_id,
+                node_id,
+                tunnel_rtt_ms,
                 tool,
                 arguments: &sanitized_args,
                 status,
@@ -208,6 +248,8 @@ impl AuditLogger {
                 timestamp,
                 session_id: session_id.map(String::from),
                 client_id: client_id.map(String::from),
+                node_id: node_id.map(String::from),
+                tunnel_rtt_ms,
                 tool: tool.to_string(),
                 arguments: sanitized_args,
                 status: status.to_string(),

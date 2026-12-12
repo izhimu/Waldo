@@ -7,6 +7,7 @@ use crate::tools::{ToolDescriptor, ToolOutput, ToolRegistry};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value, json};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
@@ -97,11 +98,28 @@ impl JsonRpcResponse {
 pub struct McpDispatcher {
     tools: Arc<ToolRegistry>,
     audit: Arc<AuditLogger>,
+    mcp_enabled: AtomicBool,
 }
 
 impl McpDispatcher {
     pub fn new(tools: Arc<ToolRegistry>, audit: Arc<AuditLogger>) -> Self {
-        Self { tools, audit }
+        Self {
+            tools,
+            audit,
+            mcp_enabled: AtomicBool::new(true),
+        }
+    }
+
+    pub fn set_mcp_enabled(&self, enabled: bool) {
+        self.mcp_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn is_mcp_enabled(&self) -> bool {
+        self.mcp_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn cluster(&self) -> Option<Arc<crate::cluster::ClusterManager>> {
+        self.tools.cluster()
     }
 
     pub fn tool_names(&self) -> Vec<String> {
@@ -187,7 +205,7 @@ impl McpDispatcher {
                     "name": "waldo",
                     "version": env!("CARGO_PKG_VERSION")
                 },
-                "instructions": "Waldo remote-to-local MCP server with isolated local workspaces and per-workspace security boundaries. When the user has not specified a workspace (or when multiple workspaces exist), call `list_workspaces` first. If multiple workspaces are available and none is active for this session, present them to the user using a graphical interactive multiple-choice question UI tool (showing each workspace's alias, path, and securityMode), then call `select_workspace` (or pass `workspace` on tool calls)."
+                "instructions": "Waldo distributed remote-to-local MCP server with isolated local and remote worker node workspaces. When the user has not specified a target node/workspace (or when multiple worker nodes or workspaces exist), call `list_workspaces` (or `list_nodes`) first. If multiple options are available and none is active for this session, present them to the user using a graphical interactive multiple-choice question UI tool (showing each option's nodeAlias, workspace alias, path, and securityMode), then call `select_workspace` passing BOTH `node` and `workspace` (or pass `node` and `workspace` on tool calls)."
             }),
         )
     }
@@ -221,9 +239,7 @@ impl McpDispatcher {
             .remove("arguments")
             .unwrap_or_else(|| Value::Object(Default::default()));
 
-        if !self.tools.is_enabled(&tool_name)
-            || !self.tools.is_enabled_for_client(&tool_name, client_id)
-        {
+        if !self.tools.is_enabled_for_client(&tool_name, client_id) {
             let audit_args = self.audit.prepare_arguments(&arguments);
             self.audit
                 .record_compacted_with_client(
@@ -245,6 +261,10 @@ impl McpDispatcher {
 
         let mut audit_args = self.audit.prepare_arguments(&arguments);
         let multi_ws = self.tools.workspace_count() > 1;
+        let multi_node = self
+            .tools
+            .cluster()
+            .is_some_and(|c| c.has_remote_workers());
         let started = Instant::now();
         match self
             .tools
@@ -252,18 +272,27 @@ impl McpDispatcher {
             .await
         {
             Ok(outcome) => {
-                if multi_ws
+                if (multi_ws || multi_node)
                     && let Some(ref ws_alias) = outcome.workspace_alias
                     && let Value::Object(ref mut m) = audit_args
                     && !m.contains_key("workspace")
                 {
                     m.insert("workspace".to_string(), Value::String(ws_alias.clone()));
                 }
+                if multi_node
+                    && let Some(ref nid) = outcome.node_id
+                    && let Value::Object(ref mut m) = audit_args
+                    && !m.contains_key("node")
+                {
+                    m.insert("node".to_string(), Value::String(nid.clone()));
+                }
                 let duration_ms = started.elapsed().as_millis();
                 self.audit
-                    .record_compacted_with_client(
+                    .record_compacted_with_node(
                         session_id,
                         client_id,
+                        outcome.node_id.as_deref(),
+                        outcome.tunnel_rtt_ms,
                         &tool_name,
                         audit_args,
                         outcome.audit_status,

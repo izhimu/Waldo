@@ -149,6 +149,10 @@ impl Updater {
         self.check_with(super::check)
     }
 
+    pub fn check_edition(&self, edition: Option<EditionSwitch>) -> Result<()> {
+        self.check_with(|| super::check_for_edition(edition))
+    }
+
     pub fn check_auto(&self) -> Result<()> {
         self.check_auto_with(super::check)
     }

@@ -12,7 +12,23 @@ trap 'rm -rf -- "$stage"' EXIT
 cd "$stage"
 tar -xzf "$dist/$bundle.tar.gz"
 test "$("./$bundle/waldo" --version)" = "waldo $version"
+"./$bundle/waldo" --has-gui
 test -s "./$bundle/licenses/gpui-input-APACHE-2.0.txt"
+
+headless_bundle="${bundle}-headless"
+tar -xzf "$dist/${headless_bundle}.tar.gz"
+test "$("./$headless_bundle/waldo" --version)" = "waldo $version"
+test -s "./$headless_bundle/waldo.example.toml"
+test -s "./$headless_bundle/LICENSE"
+if "./$headless_bundle/waldo" --has-gui; then
+    echo "Headless Linux binary unexpectedly compiled with GUI feature!" >&2
+    exit 1
+fi
+if ldd "./$headless_bundle/waldo" | grep -E 'libwayland|libX11|libxcb|libxkbcommon|libfontconfig' >/dev/null; then
+    echo "Headless Linux binary unexpectedly linked against GUI/display shared libraries!" >&2
+    ldd "./$headless_bundle/waldo" >&2
+    exit 1
+fi
 
 deb="$dist/waldo_${version}_$deb_arch.deb"
 test "$(dpkg-deb -f "$deb" Version)" = "$version"

@@ -60,12 +60,12 @@ jobs:
         run: |
           test "$(uname -m)" = "$RELEASE_ARCH"
           cargo test
-          cargo check --no-default-features
+          cargo test --no-default-features
       - name: Build and verify the Linux packages
         run: |
           chmod +x packaging/linux/*.sh
           ./packaging/linux/package-linux.sh "$RELEASE_TAG"
-          for format in --deb --rpm --appimage; do
+          for format in --deb --rpm --appimage --headless; do
             ./packaging/linux/package-linux.sh "$format" "$RELEASE_TAG"
           done
           ./packaging/linux/verify-packages.sh "$RELEASE_TAG"
@@ -114,11 +114,11 @@ jobs:
       - name: Run unit, integration, and headless checks
         run: |
           cargo test
-          cargo check --no-default-features
-      - name: Build macOS app bundle and disk image
+          cargo test --no-default-features
+      - name: Build macOS app bundle, disk image, and headless archive
         run: |
           version="${RELEASE_TAG#v}"
-          chmod +x packaging/macos/bundle-macos.sh
+          chmod +x packaging/macos/*.sh
           ./packaging/macos/bundle-macos.sh
           mkdir -p target/dist
           stage="$RUNNER_TEMP/waldo-dmg"
@@ -129,10 +129,11 @@ jobs:
           dmg="target/dist/waldo-${version}-macos-${RELEASE_ARCH}.dmg"
           hdiutil create -quiet -format UDZO -volname Waldo -srcfolder "$stage" "$dmg"
           hdiutil verify "$dmg"
-      - name: Test mounted application
+          ./packaging/macos/package-macos-headless.sh "$RELEASE_TAG"
+      - name: Test mounted application and headless archive
         run: |
           set -E
-          trap 'echo "::error::DMG validation failed at line $LINENO ($BASH_COMMAND)"' ERR
+          trap 'echo "::error::macOS package validation failed at line $LINENO ($BASH_COMMAND)"' ERR
           version="${RELEASE_TAG#v}"
           dmg="target/dist/waldo-${version}-macos-${RELEASE_ARCH}.dmg"
           volume="$RUNNER_TEMP/waldo-volume"
@@ -142,10 +143,16 @@ jobs:
           plutil -lint "$app/Contents/Info.plist"
           codesign --verify --strict "$app"
           test "$("$app/Contents/MacOS/waldo" --version)" = "waldo ${version}"
+          hstage="$RUNNER_TEMP/waldo-macos-headless"
+          rm -rf "$hstage" && mkdir -p "$hstage"
+          tar -xzf "target/dist/waldo-${version}-macos-${RELEASE_ARCH}-headless.tar.gz" -C "$hstage"
+          test "$("$hstage/waldo-${version}-macos-${RELEASE_ARCH}-headless/waldo" --version)" = "waldo ${version}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: waldo-macos-${{ matrix.arch }}
-          path: target/dist/waldo-*.dmg
+          path: |
+            target/dist/waldo-*.dmg
+            target/dist/waldo-*-headless.tar.gz
           compression-level: 0
           if-no-files-found: error
 
@@ -169,22 +176,34 @@ jobs:
         run: |
           cargo test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo check --no-default-features
+          cargo test --no-default-features
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Build and verify Windows portable archive
+      - name: Build and verify Windows portable and headless archives
         run: |
           $version = $env:RELEASE_TAG.Substring(1)
           ./packaging/windows/package-windows.ps1 -Target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./packaging/windows/package-windows.ps1 -Target x86_64-pc-windows-msvc -Headless
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force -Path "target/dist" | Out-Null
           $zip = "target/dist/waldo-$version-windows-x86_64.zip"
+          $hzip = "target/dist/waldo-$version-windows-x86_64-headless.zip"
           Copy-Item "target/windows-dist/Waldo-x86_64-pc-windows-msvc.zip" $zip -Force
+          Copy-Item "target/windows-dist/Waldo-x86_64-pc-windows-msvc-headless.zip" $hzip -Force
           $extract = "$env:RUNNER_TEMP/Waldo-Portable"
           if (Test-Path $extract) { Remove-Item -Recurse -Force $extract }
           Expand-Archive -LiteralPath $zip -DestinationPath $extract
           foreach ($f in @("waldo.exe", "waldo.ico", "waldo.example.toml", "README.md", "LICENSE", "licenses/gpui-input-APACHE-2.0.txt")) {
             if (!(Test-Path "$extract/$f")) { throw "Missing packaged file: $f" }
           }
+          $hextract = "$env:RUNNER_TEMP/Waldo-Headless"
+          if (Test-Path $hextract) { Remove-Item -Recurse -Force $hextract }
+          Expand-Archive -LiteralPath $hzip -DestinationPath $hextract
+          foreach ($f in @("waldo.exe", "waldo.example.toml", "README.md", "LICENSE")) {
+            if (!(Test-Path "$hextract/$f")) { throw "Missing headless packaged file: $f" }
+          }
+          $hver = (& "$hextract/waldo.exe" --version).Trim()
+          if ($hver -ne "waldo $version") { throw "Unexpected headless version: $hver" }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: waldo-windows-x86_64
@@ -215,11 +234,16 @@ jobs:
         run: |
           version=${RELEASE_TAG#v}
           base="dist/waldo-$version"
-          packages=("$base-windows-x86_64.zip")
+          packages=(
+            "$base-windows-x86_64.zip"
+            "$base-windows-x86_64-headless.zip"
+          )
           for arch in x86_64 aarch64; do
             packages+=(
               "$base-macos-$arch.dmg"
+              "$base-macos-$arch-headless.tar.gz"
               "$base-linux-$arch.tar.gz"
+              "$base-linux-$arch-headless.tar.gz"
               "$base-linux-$arch.rpm"
               "$base-linux-$arch.AppImage"
             )

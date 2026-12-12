@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.2.0 - 2026-12-12
+
+### Unified Peer Node Model & E2EE Distributed Mesh
+- Introduced the **`waldo-cluster-v2`** distributed peer mesh (`src/cluster/`, `#![forbid(unsafe_code)]`), treating every Waldo instance as an equal Peer Node with independently toggleable capabilities: **MCP Server** (`server.mcp_enabled`, hot-toggleable `/mcp` without dropping cluster tunnels), **Local Workspace Exposure** (`server.expose_local_workspaces`, allowing pure-routing MCP hubs with zero local directories), **Accept Downstream Peers**, and **Management Node** (`cluster.management_enabled` + per-peer `is_manager` delegation).
+- Added 2-layer end-to-end encryption (`src/cluster/crypto.rs`): persistent `Ed25519` node identities stored in `0600` `secrets.json`, mutually authenticated `X25519` ECDHE handshakes, `HKDF-SHA256` + `ChaCha20-Poly1305` AEAD framing with monotonic sequence numbers and periodic rekeying, 6-digit SAS pairing airlocks, and signed UDP multicast LAN discovery (`239.255.87.87:18787`).
+- Added VPN-agnostic network isolation with optional `cluster.cluster_bind` (physically splitting `/cluster/*` onto a private/VPN listener separate from public `server.bind`) and fail-closed IPv4/IPv6 `cluster.cluster_allow_cidrs` filtering before WebSocket upgrade.
+- Added `Ed25519`-signed delegated remote administration (`WALDO-REMOTE-ADMIN-CMD-v1`) and real-time `ManagementStateSync` so a remote desktop or CLI Management Node can approve/revoke both peer pairings and MCP OAuth 2.1 consents on headless hubs (`waldo node pending/approve/invite/join`, `waldo oauth pending/approve`), with fail-closed `403` enrollment lockdown when no manager is available.
+- Extended MCP workspace routing with `(node, workspace)` addressing (`list_nodes`, `list_workspaces`, `select_workspace`) and dual-end permission ceiling enforcement (`min(GatewayCeiling, WorkerLocalMode)`).
+
+### Desktop Console (`perch-ui`) & Nodes View
+- Migrated Waldo's GPUI desktop components, icons, inputs, and motion choreography onto the shared **`perch-ui`** foundation crate.
+- Added the **Nodes** (`分布式节点`) navigation tab (`src/gui/nodes.rs`, `Ctrl+3`) displaying local node identity & `Ed25519` fingerprint, 4 capability toggles, mesh listener/CIDR configuration, pairing invite & upstream Hub connection dialogs, trusted peers, and upstream Hub status.
+- Updated Overview, Workspaces, and OAuth views with Peer Node capability switches and cross-node management controls, with full `zh-CN` / `en-US` localization.
+
+### Headless Editions, Dual-Edition Interop & 16-Artifact Release Matrix
+- Added zero-GUI-dependency `-headless` release packages across Linux (`x86_64` / `aarch64`), macOS (`aarch64` / `x86_64`), and Windows (`x86_64`), expanding `.github/workflows/release.yml` to build, verify, and publish all 16 release artifacts.
+- Added `scripts/install-headless.sh` (supporting `--dir`, `--from-source`, and `--gui`), `packaging/macos/package-macos-headless.sh`, `waldo update --gui` / `--headless` in-place edition switching, and displayless SSH fallback + `--has-gui` sibling forwarding.
+
 ## 0.1.5 - 2026-12-11
 
 ### Bug Fixes & Platform Integration

@@ -11,12 +11,16 @@ use crate::gui::components::{
 use crate::gui::icons::{IconName, svg_icon};
 use crate::gui::views::WaldoGuiView;
 use crate::gui::{
-    ActiveDialog, CachedLogItem, LogFilter, NavTab, NewClientForm, ServerStatus,
-    WorkspaceEditorForm, client_monogram_char, mod_shortcut_prefix, shorten_home_path,
+    ActiveDialog, CachedLogItem, LogFilter, NavTab, NewClientForm, ServerStatus, Theme,
+    WorkspaceEditorForm, client_monogram_char, mod_shortcut_prefix, shorten_home_path, theme_color,
 };
 use crate::i18n::Language;
-use crate::motion::{Color, Theme, animated_presence, theme_color};
 use crate::oauth::OAuthService;
+use perch_ui::{
+    Color,
+    motion::{DURATION_FAST, animated_presence_with_cx},
+};
+use std::time::Duration;
 use crate::update::{
     UpdatePhase, UpdateStatusNote, describe_download_progress, open_releases_page,
 };
@@ -114,13 +118,13 @@ impl WaldoGuiView {
                             div()
                                 .text_size(px(18.0))
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(t.foreground.to_hsla())
+                                .text_color(t.text.to_hsla())
                                 .child(tr.nav_workspaces),
                         )
                         .child(
                             div()
                                 .text_size(px(12.0))
-                                .text_color(t.muted_foreground.to_hsla())
+                                .text_color(t.muted.to_hsla())
                                 .child(tr.ws_compact_sub),
                         ),
                 )
@@ -143,7 +147,7 @@ impl WaldoGuiView {
                     SecurityMode::ReadOnly => (
                         theme_color(t, Color::hex(0xedf0ea), Color::hex(0x1f2931)),
                         theme_color(t, Color::hex(0xd3dad0), Color::hex(0x2e3c46)),
-                        t.muted_foreground,
+                        t.muted,
                         IconName::Lock,
                     ),
                     SecurityMode::WorkspaceWrite => (
@@ -169,9 +173,9 @@ impl WaldoGuiView {
                     )
                 } else {
                     (
-                        t.muted,
+                        t.secondary,
                         t.border,
-                        t.muted_foreground,
+                        t.muted,
                         tr.ws_git_guard_off,
                     )
                 };
@@ -183,7 +187,7 @@ impl WaldoGuiView {
                     vec![
                         div()
                             .text_size(px(11.5))
-                            .text_color(t.muted_foreground.to_hsla())
+                            .text_color(t.muted.to_hsla())
                             .child(tr.ws_clients_all_authenticated)
                             .into_any_element(),
                     ]
@@ -290,7 +294,7 @@ impl WaldoGuiView {
                                                             div()
                                                                 .text_size(px(15.0))
                                                                 .font_weight(FontWeight::BOLD)
-                                                                .text_color(t.foreground.to_hsla())
+                                                                .text_color(t.text.to_hsla())
                                                                 .child(ws.alias.clone()),
                                                         )
                                                         .child(
@@ -298,11 +302,11 @@ impl WaldoGuiView {
                                                                 .px(px(6.0))
                                                                 .py(px(1.0))
                                                                 .rounded(px(5.0))
-                                                                .bg(t.muted)
+                                                                .bg(t.secondary)
                                                                 .font_family("monospace")
                                                                 .text_size(px(10.5))
                                                                 .text_color(
-                                                                    t.muted_foreground.to_hsla(),
+                                                                    t.muted.to_hsla(),
                                                                 )
                                                                 .child(format!("#{}", ws.id)),
                                                         )
@@ -375,7 +379,7 @@ impl WaldoGuiView {
                                                     div()
                                                         .font_family("monospace")
                                                         .text_size(px(12.0))
-                                                        .text_color(t.muted_foreground.to_hsla())
+                                                        .text_color(t.muted.to_hsla())
                                                         .truncate()
                                                         .child(shortened_path),
                                                 ),
@@ -451,7 +455,7 @@ impl WaldoGuiView {
                                     div()
                                         .text_size(px(11.5))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(t.muted_foreground.to_hsla())
+                                        .text_color(t.muted.to_hsla())
                                         .child(tr.ws_clients_label),
                                 )
                                 .children(client_chips),
@@ -562,13 +566,13 @@ impl WaldoGuiView {
                                     div()
                                         .text_size(px(18.0))
                                         .font_weight(FontWeight::BOLD)
-                                        .text_color(t.foreground.to_hsla())
+                                        .text_color(t.text.to_hsla())
                                         .child(tr.nav_logs),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(12.0))
-                                        .text_color(t.muted_foreground.to_hsla())
+                                        .text_color(t.muted.to_hsla())
                                         .child(lang.fmt_compact_logs_counts(total, blocked)),
                                 ),
                         )
@@ -588,7 +592,7 @@ impl WaldoGuiView {
                 .child(
                     div()
                         .text_size(px(13.0))
-                        .text_color(t.muted_foreground.to_hsla())
+                        .text_color(t.muted.to_hsla())
                         .child(tr.logs_empty_filtered),
                 )
                 .into_any_element()
@@ -772,14 +776,14 @@ impl WaldoGuiView {
         &self,
         t: &Theme,
         id: impl Into<ElementId>,
-        item: &CachedLogItem,
+        item: &std::sync::Arc<CachedLogItem>,
         client_label: &str,
         lang: Language,
         bottom_radius: Option<f32>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tr = lang.tr();
-        let entry = item.entry.clone();
+        let item_for_click = std::sync::Arc::clone(item);
         let hover_bg = theme_color(
             t,
             Color::hex(0x09090b).alpha(0.03),
@@ -820,7 +824,7 @@ impl WaldoGuiView {
             .active(move |s| s.bg(press_bg))
             .on_click(cx.listener(move |this, _, _, cx| {
                 let mut g = this.app.lock().expect("app lock");
-                g.inspect_log_entry(entry.clone());
+                g.inspect_log_entry(&item_for_click.entry);
                 g.open_dialog(ActiveDialog::LogDetail);
                 drop(g);
                 cx.notify();
@@ -834,7 +838,7 @@ impl WaldoGuiView {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(tool_color.to_hsla())
                     .truncate()
-                    .child(item.entry.tool.clone()),
+                    .child(item.tool_label.clone()),
             )
             .child(
                 div()
@@ -842,7 +846,7 @@ impl WaldoGuiView {
                     .min_w_0()
                     .font_family("monospace")
                     .text_size(px(12.5))
-                    .text_color(t.foreground.to_hsla())
+                    .text_color(t.text.to_hsla())
                     .truncate()
                     .child(item.table_target.clone()),
             )
@@ -851,7 +855,7 @@ impl WaldoGuiView {
                     .w(px(108.0))
                     .flex_none()
                     .text_size(px(12.5))
-                    .text_color(t.muted_foreground.to_hsla())
+                    .text_color(t.muted.to_hsla())
                     .truncate()
                     .child(client_label.to_string()),
             )
@@ -872,7 +876,7 @@ impl WaldoGuiView {
                     .text_align(TextAlign::Right)
                     .font_family("monospace")
                     .text_size(px(12.0))
-                    .text_color(t.muted_foreground.to_hsla())
+                    .text_color(t.muted.to_hsla())
                     .child(item.clock_time.clone()),
             )
             .into_any_element()
@@ -882,13 +886,13 @@ impl WaldoGuiView {
         &self,
         t: &Theme,
         id: impl Into<ElementId>,
-        item: &CachedLogItem,
+        item: &std::sync::Arc<CachedLogItem>,
         now_utc: DateTime<Utc>,
         lang: Language,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tr = lang.tr();
-        let entry = item.entry.clone();
+        let item_for_click = std::sync::Arc::clone(item);
         let hover_bg = theme_color(
             t,
             Color::hex(0x09090b).alpha(0.03),
@@ -915,18 +919,18 @@ impl WaldoGuiView {
             (
                 theme_color(t, Color::hex(0xecefe7), Color::hex(0x202b32)),
                 icon,
-                t.muted_foreground,
+                t.muted,
             )
         };
-        let row_title = if item.is_blocked {
+        let row_title: gpui::SharedString = if item.is_blocked {
             let status_word = if item.entry.status == "denied" {
                 tr.status_denied
             } else {
                 tr.status_error_short
             };
-            format!("{}  ·  {status_word}", item.entry.tool)
+            format!("{}  ·  {status_word}", item.entry.tool).into()
         } else {
-            item.entry.tool.clone()
+            item.tool_label.clone()
         };
         let rel_time =
             lang.fmt_compact_relative_time(item.parsed_utc, &item.entry.timestamp, now_utc);
@@ -946,7 +950,7 @@ impl WaldoGuiView {
             .active(move |s| s.bg(press_bg))
             .on_click(cx.listener(move |this, _, _, cx| {
                 let mut g = this.app.lock().expect("app lock");
-                g.inspect_log_entry(entry.clone());
+                g.inspect_log_entry(&item_for_click.entry);
                 g.open_dialog(ActiveDialog::LogDetail);
                 drop(g);
                 cx.notify();
@@ -981,14 +985,14 @@ impl WaldoGuiView {
                                 div()
                                     .text_size(px(13.0))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.foreground.to_hsla())
+                                    .text_color(t.text.to_hsla())
                                     .child(row_title),
                             )
                             .child(
                                 div()
                                     .font_family("monospace")
                                     .text_size(px(12.0))
-                                    .text_color(t.muted_foreground.to_hsla())
+                                    .text_color(t.muted.to_hsla())
                                     .truncate()
                                     .child(item.target.clone()),
                             ),
@@ -998,7 +1002,7 @@ impl WaldoGuiView {
                 div()
                     .flex_none()
                     .text_size(px(12.0))
-                    .text_color(t.muted_foreground.to_hsla())
+                    .text_color(t.muted.to_hsla())
                     .child(rel_time),
             )
             .into_any_element()
@@ -1068,13 +1072,13 @@ impl WaldoGuiView {
                                 div()
                                     .text_size(px(18.0))
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(t.foreground.to_hsla())
+                                    .text_color(t.text.to_hsla())
                                     .child(tr.nav_oauth),
                             )
                             .child(
                                 div()
                                     .text_size(px(12.0))
-                                    .text_color(t.muted_foreground.to_hsla())
+                                    .text_color(t.muted.to_hsla())
                                     .child(tr.oauth_compact_sub),
                             ),
                     )
@@ -1158,7 +1162,7 @@ impl WaldoGuiView {
                 .child(
                     div()
                         .text_size(px(13.0))
-                        .text_color(t.muted_foreground.to_hsla())
+                        .text_color(t.muted.to_hsla())
                         .child(tr.oauth_empty_clients),
                 )
                 .into_any_element()
@@ -1257,7 +1261,7 @@ impl WaldoGuiView {
                             .child(
                                 div()
                                     .text_size(px(11.5))
-                                    .text_color(t.muted_foreground.to_hsla())
+                                    .text_color(t.muted.to_hsla())
                                     .child(format!("{}:", tr.oauth_client_workspaces_label)),
                             )
                             .child(render_access_toggle_chip(
@@ -1319,7 +1323,7 @@ impl WaldoGuiView {
                                                     .justify_center()
                                                     .text_size(px(14.0))
                                                     .font_weight(FontWeight::BOLD)
-                                                    .text_color(t.foreground.to_hsla())
+                                                    .text_color(t.text.to_hsla())
                                                     .child(monogram),
                                             )
                                             .child(
@@ -1342,7 +1346,7 @@ impl WaldoGuiView {
                                                                         FontWeight::SEMIBOLD,
                                                                     )
                                                                     .text_color(
-                                                                        t.foreground.to_hsla(),
+                                                                        t.text.to_hsla(),
                                                                     )
                                                                     .child(
                                                                         client.client_id.clone(),
@@ -1353,10 +1357,10 @@ impl WaldoGuiView {
                                                                     .px(px(7.0))
                                                                     .py(px(2.0))
                                                                     .rounded(px(6.0))
-                                                                    .bg(t.muted)
+                                                                    .bg(t.secondary)
                                                                     .text_size(px(10.5))
                                                                     .text_color(
-                                                                        t.muted_foreground
+                                                                        t.muted
                                                                             .to_hsla(),
                                                                     )
                                                                     .child(if client.is_dynamic {
@@ -1370,7 +1374,7 @@ impl WaldoGuiView {
                                                         div()
                                                             .text_size(px(12.0))
                                                             .text_color(
-                                                                t.muted_foreground.to_hsla(),
+                                                                t.muted.to_hsla(),
                                                             )
                                                             .child(status_line),
                                                     ),
@@ -1395,7 +1399,7 @@ impl WaldoGuiView {
                                                             .bg(if active_count > 0 {
                                                                 t.success
                                                             } else {
-                                                                t.muted_foreground
+                                                                t.muted
                                                             }),
                                                     )
                                                     .child(
@@ -1406,7 +1410,7 @@ impl WaldoGuiView {
                                                                 if active_count > 0 {
                                                                     link_color
                                                                 } else {
-                                                                    t.muted_foreground
+                                                                    t.muted
                                                                 }
                                                                 .to_hsla(),
                                                             )
@@ -1546,7 +1550,7 @@ impl WaldoGuiView {
                                 div()
                                     .text_size(px(14.5))
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(t.foreground.to_hsla())
+                                    .text_color(t.text.to_hsla())
                                     .child(
                                         lang.fmt_registered_clients_heading(snap.clients.len()),
                                     ),
@@ -1603,7 +1607,7 @@ impl WaldoGuiView {
             .child(
                 div()
                     .text_size(px(11.5))
-                    .text_color(t.muted_foreground.to_hsla())
+                    .text_color(t.muted.to_hsla())
                     .child(tr.modal_generated_secret_label),
             )
             .child(
@@ -1686,13 +1690,13 @@ impl WaldoGuiView {
                                 div()
                                     .text_size(px(17.0))
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(t.foreground.to_hsla())
+                                    .text_color(t.text.to_hsla())
                                     .child(tr.enable_oauth_title),
                             )
                             .child(
                                 div()
                                     .text_size(px(13.0))
-                                    .text_color(t.muted_foreground.to_hsla())
+                                    .text_color(t.muted.to_hsla())
                                     .child(tr.enable_oauth_desc),
                             ),
                     ),
@@ -1706,7 +1710,7 @@ impl WaldoGuiView {
                     .child(
                         div()
                             .text_size(px(12.5))
-                            .text_color(t.muted_foreground.to_hsla())
+                            .text_color(t.muted.to_hsla())
                             .child(tr.enable_oauth_cid_label),
                     )
                     .child(self.enable_oauth_cid_input.clone()),
@@ -1716,7 +1720,7 @@ impl WaldoGuiView {
                 "enable_oauth_secret_card",
                 use_secret,
                 tr.oauth_secret_toggle_title,
-                Some((tr.oauth_secret_toggle_badge, ToggleBadgeTone::Emerald)),
+                Some((tr.oauth_secret_toggle_badge, ToggleBadgeTone::Success)),
                 tr.oauth_secret_toggle_desc,
                 Some(expanded_secret),
                 cx.listener(|this, _, _, cx| {
@@ -1859,13 +1863,13 @@ impl WaldoGuiView {
                             div()
                                 .text_size(px(18.0))
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(t.foreground.to_hsla())
+                                .text_color(t.text.to_hsla())
                                 .child(tr.nav_settings),
                         )
                         .child(
                             div()
                                 .text_size(px(12.0))
-                                .text_color(t.muted_foreground.to_hsla())
+                                .text_color(t.muted.to_hsla())
                                 .child(tr.settings_compact_sub),
                         ),
                 )
@@ -1886,7 +1890,7 @@ impl WaldoGuiView {
                         div()
                             .text_size(px(14.5))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(t.foreground.to_hsla())
+                            .text_color(t.text.to_hsla())
                             .child(tr.settings_appearance_card),
                     )
                     .child(
@@ -1898,7 +1902,7 @@ impl WaldoGuiView {
                             .child(
                                 div()
                                     .text_size(px(12.0))
-                                    .text_color(t.muted_foreground.to_hsla())
+                                    .text_color(t.muted.to_hsla())
                                     .child(tr.settings_language_label),
                             )
                             .child(render_sliding_pill_group(
@@ -1910,7 +1914,7 @@ impl WaldoGuiView {
                             .child(
                                 div()
                                     .text_size(px(11.5))
-                                    .text_color(t.muted_foreground.to_hsla())
+                                    .text_color(t.muted.to_hsla())
                                     .child(tr.settings_language_hint),
                             ),
                     ),
@@ -1931,7 +1935,7 @@ impl WaldoGuiView {
                         div()
                             .text_size(px(14.5))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(t.foreground.to_hsla())
+                            .text_color(t.text.to_hsla())
                             .child(tr.settings_server_card),
                     )
                     .child(
@@ -1943,7 +1947,7 @@ impl WaldoGuiView {
                             .child(
                                 div()
                                     .text_size(px(12.0))
-                                    .text_color(t.muted_foreground.to_hsla())
+                                    .text_color(t.muted.to_hsla())
                                     .child(tr.settings_bind_label),
                             )
                             .child(self.settings_bind_input.clone()),
@@ -1957,7 +1961,7 @@ impl WaldoGuiView {
                             .child(
                                 div()
                                     .text_size(px(12.0))
-                                    .text_color(t.muted_foreground.to_hsla())
+                                    .text_color(t.muted.to_hsla())
                                     .child(tr.settings_bearer_label),
                             )
                             .child(
@@ -2189,7 +2193,7 @@ impl WaldoGuiView {
                 .child(
                     div()
                         .text_size(px(12.0))
-                        .text_color(t.muted_foreground.to_hsla())
+                        .text_color(t.muted.to_hsla())
                         .child(tr.update_detecting_install),
                 )
                 .child(
@@ -2218,9 +2222,9 @@ impl WaldoGuiView {
                 let feedback_el: Option<AnyElement> = match ph {
                     UpdatePhase::Idle => s.localized_message(lang).map(|msg| {
                         let fg = if !s.supported && s.target_version.is_none() {
-                            t.muted_foreground
+                            t.muted
                         } else {
-                            t.foreground.alpha(0.88)
+                            t.text.alpha(0.88)
                         };
                         div()
                             .text_size(px(12.0))
@@ -2231,7 +2235,7 @@ impl WaldoGuiView {
                     UpdatePhase::Checking => Some(
                         div()
                             .text_size(px(12.0))
-                            .text_color(t.muted_foreground.to_hsla())
+                            .text_color(t.muted.to_hsla())
                             .child(tr.update_checking_status)
                             .into_any_element(),
                     ),
@@ -2243,14 +2247,14 @@ impl WaldoGuiView {
                                         s.target_version.as_deref().unwrap_or_default(),
                                     )
                                 }),
-                                t.foreground,
+                                t.text,
                             )
                         } else {
                             (
                                 s.localized_message(lang).unwrap_or_else(|| {
                                     tr.update_note_manual_required.to_string()
                                 }),
-                                t.muted_foreground,
+                                t.muted,
                             )
                         };
                         Some(
@@ -2307,14 +2311,14 @@ impl WaldoGuiView {
                                             div()
                                                 .text_size(px(12.0))
                                                 .font_weight(FontWeight::MEDIUM)
-                                                .text_color(t.foreground.to_hsla())
+                                                .text_color(t.text.to_hsla())
                                                 .child(stage),
                                         )
                                         .child(
                                             div()
                                                 .font_family("monospace")
                                                 .text_size(px(11.5))
-                                                .text_color(t.muted_foreground.to_hsla())
+                                                .text_color(t.muted.to_hsla())
                                                 .child(progress.label),
                                         ),
                                 )
@@ -2579,13 +2583,13 @@ impl WaldoGuiView {
                                     div()
                                         .text_size(px(14.5))
                                         .font_weight(FontWeight::BOLD)
-                                        .text_color(t.foreground.to_hsla())
+                                        .text_color(t.text.to_hsla())
                                         .child(tr.settings_updates_card),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(11.5))
-                                        .text_color(t.muted_foreground.to_hsla())
+                                        .text_color(t.muted.to_hsla())
                                         .child(tr.settings_updates_sub),
                                 ),
                         )
@@ -2625,7 +2629,7 @@ impl WaldoGuiView {
                                 .child(
                                     div()
                                         .text_size(px(12.0))
-                                        .text_color(t.muted_foreground.to_hsla())
+                                        .text_color(t.muted.to_hsla())
                                         .child(tr.update_current_version_label),
                                 )
                                 .child(
@@ -2633,7 +2637,7 @@ impl WaldoGuiView {
                                         .font_family("monospace")
                                         .text_size(px(12.5))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(t.foreground.to_hsla())
+                                        .text_color(t.text.to_hsla())
                                         .child(format!("Waldo v{current_ver}")),
                                 ),
                         )
@@ -2646,14 +2650,14 @@ impl WaldoGuiView {
                                 .child(
                                     div()
                                         .text_size(px(12.0))
-                                        .text_color(t.muted_foreground.to_hsla())
+                                        .text_color(t.muted.to_hsla())
                                         .child(tr.update_channel_label),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(12.0))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(t.foreground.alpha(0.88).to_hsla())
+                                        .text_color(t.text.alpha(0.88).to_hsla())
                                         .child(channel_text),
                                 ),
                         )
@@ -2669,7 +2673,7 @@ impl WaldoGuiView {
                                         .child(
                                             div()
                                                 .text_size(px(12.0))
-                                                .text_color(t.muted_foreground.to_hsla())
+                                                .text_color(t.muted.to_hsla())
                                                 .child(tr.update_target_version_label),
                                         )
                                         .child(
@@ -2689,7 +2693,7 @@ impl WaldoGuiView {
                     "settings_auto_check_updates_card",
                     auto_check,
                     tr.update_auto_check_title,
-                    Some((tr.update_auto_check_badge, ToggleBadgeTone::Emerald)),
+                    Some((tr.update_auto_check_badge, ToggleBadgeTone::Success)),
                     tr.update_auto_check_desc,
                     None,
                     cx.listener(|this, _, _, cx| {
@@ -2724,7 +2728,7 @@ impl WaldoGuiView {
                                         div()
                                             .text_size(px(12.5))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(t.foreground.to_hsla())
+                                            .text_color(t.text.to_hsla())
                                             .child(
                                                 lang.fmt_update_skipped_version_label(&skipped),
                                             ),
@@ -2732,7 +2736,7 @@ impl WaldoGuiView {
                                     .child(
                                         div()
                                             .text_size(px(11.5))
-                                            .text_color(t.muted_foreground.to_hsla())
+                                            .text_color(t.muted.to_hsla())
                                             .child(tr.update_skipped_version_desc),
                                     ),
                             )
@@ -2804,11 +2808,11 @@ impl WaldoGuiView {
         let theme_copy = *t;
         let view_entity = cx.entity();
 
-        animated_presence(
+        animated_presence_with_cx(
             "waldo-modal-layer-presence",
             is_open,
-            0.16,
-            0.12,
+            DURATION_FAST,
+            Duration::from_millis(120),
             move |progress, interactive, _window, cx| {
                 view_entity.update(cx, |this, cx| {
                     this.dispatch_modal_dialog(
@@ -2872,6 +2876,33 @@ impl WaldoGuiView {
             ActiveDialog::WorkspaceRemoveConfirm => {
                 self.render_workspace_remove_alert(t, progress, interactive, scrim_corners, cx)
             }
+            ActiveDialog::NodeInvite => self.render_node_invite_modal(
+                t,
+                wide,
+                progress,
+                interactive,
+                scrim_corners,
+                cx,
+            ),
+            ActiveDialog::NodeJoinUpstream => self.render_node_join_upstream_modal(
+                t,
+                wide,
+                progress,
+                interactive,
+                scrim_corners,
+                cx,
+            ),
+            ActiveDialog::NodeAirlock => self.render_node_airlock_modal(
+                t,
+                wide,
+                progress,
+                interactive,
+                scrim_corners,
+                cx,
+            ),
+            ActiveDialog::NodeRevokeConfirm => {
+                self.render_node_revoke_alert(t, progress, interactive, scrim_corners, cx)
+            }
         }
     }
 
@@ -2903,7 +2934,7 @@ impl WaldoGuiView {
             .child(
                 div()
                     .text_size(px(12.5))
-                    .text_color(t.muted_foreground.to_hsla())
+                    .text_color(t.muted.to_hsla())
                     .child(cached.description),
             )
             .child(
@@ -2911,7 +2942,7 @@ impl WaldoGuiView {
                     .font_family("monospace")
                     .text_size(px(13.0))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.foreground.to_hsla())
+                    .text_color(t.text.to_hsla())
                     .child(cached.target),
             )
             .when(cached.is_blocked, |col| {
@@ -2950,7 +2981,7 @@ impl WaldoGuiView {
                             div()
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.muted_foreground.to_hsla())
+                                .text_color(t.muted.to_hsla())
                                 .child(tr.log_diff_heading),
                         )
                         .child(
@@ -2971,7 +3002,7 @@ impl WaldoGuiView {
                                     let c = match tag {
                                         ChangeTag::Insert => t.success,
                                         ChangeTag::Delete => t.danger,
-                                        ChangeTag::Equal => t.muted_foreground,
+                                        ChangeTag::Equal => t.muted,
                                     };
                                     div()
                                         .font_family("monospace")
@@ -2992,7 +3023,7 @@ impl WaldoGuiView {
                         div()
                             .text_size(px(12.5))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.muted_foreground.to_hsla())
+                            .text_color(t.muted.to_hsla())
                             .child(tr.log_args_heading),
                     )
                     .child(
@@ -3009,7 +3040,7 @@ impl WaldoGuiView {
                             .font_family("monospace")
                             .text_size(px(12.0))
                             .line_height(px(18.0))
-                            .text_color(t.muted_foreground.to_hsla())
+                            .text_color(t.muted.to_hsla())
                             .child(cached.pretty_args),
                     ),
             )
@@ -3111,12 +3142,13 @@ impl WaldoGuiView {
             Color::hex(0x09090b).alpha(0.085)
         };
 
-        let commands: [(&str, &str, IconName, u8); 12] = [
+        let commands: [(&str, &str, IconName, u8); 13] = [
             (tr.cmd_goto_overview, "1", IconName::Home, 1),
             (tr.cmd_goto_workspaces, "2", IconName::Folders, 2),
-            (tr.cmd_goto_logs, "3", IconName::List, 3),
-            (tr.cmd_goto_oauth, "4", IconName::Key, 4),
-            (tr.cmd_goto_settings, "5", IconName::Settings, 5),
+            (tr.cmd_goto_nodes, "3", IconName::Flow, 13),
+            (tr.cmd_goto_logs, "4", IconName::List, 3),
+            (tr.cmd_goto_oauth, "5", IconName::Key, 4),
+            (tr.cmd_goto_settings, "6", IconName::Settings, 5),
             (
                 if is_running {
                     tr.cmd_pause_server
@@ -3169,6 +3201,7 @@ impl WaldoGuiView {
                             match code {
                                 1 => g.active_tab = NavTab::Status,
                                 2 => g.active_tab = NavTab::Workspaces,
+                                13 => g.active_tab = NavTab::Nodes,
                                 3 => g.active_tab = NavTab::Logs,
                                 4 => g.active_tab = NavTab::OAuth,
                                 5 => {
@@ -3230,11 +3263,11 @@ impl WaldoGuiView {
                             .flex()
                             .items_center()
                             .gap(px(9.0))
-                            .child(svg_icon(icon, 15.0, t.muted_foreground))
+                            .child(svg_icon(icon, 15.0, t.muted))
                             .child(
                                 div()
                                     .text_size(px(13.0))
-                                    .text_color(t.foreground.to_hsla())
+                                    .text_color(t.text.to_hsla())
                                     .child(label),
                             ),
                     )
@@ -3243,7 +3276,7 @@ impl WaldoGuiView {
                             div()
                                 .font_family("monospace")
                                 .text_size(px(11.0))
-                                .text_color(t.muted_foreground.to_hsla())
+                                .text_color(t.muted.to_hsla())
                                 .child(format!("{}{key_hint}", mod_shortcut_prefix())),
                         )
                     })
@@ -3296,7 +3329,7 @@ impl WaldoGuiView {
                                     div()
                                         .text_size(px(13.0))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(t.foreground.to_hsla())
+                                        .text_color(t.text.to_hsla())
                                         .child(lang.fmt_search_in_logs(&raw_query)),
                                 ),
                         )
@@ -3378,10 +3411,10 @@ impl WaldoGuiView {
             let chip_fg = if is_preset {
                 theme_color(t, Color::hex(0x254f30), Color::hex(0x88e4c1))
             } else {
-                t.muted_foreground
+                t.muted
             };
-            let hov = chip_bg.mix(t.foreground, 0.06);
-            let act = chip_bg.mix(t.foreground, 0.12);
+            let hov = chip_bg.mix(t.text, 0.06);
+            let act = chip_bg.mix(t.text, 0.12);
 
             div()
                 .id((ElementId::from("preset-chip"), short))
@@ -3420,7 +3453,7 @@ impl WaldoGuiView {
             .child(
                 div()
                     .text_size(px(11.5))
-                    .text_color(t.muted_foreground.to_hsla())
+                    .text_color(t.muted.to_hsla())
                     .child(tr.modal_generated_secret_label),
             )
             .child(
@@ -3494,7 +3527,7 @@ impl WaldoGuiView {
                 div()
                     .text_size(px(12.5))
                     .line_height(px(18.0))
-                    .text_color(t.muted_foreground.to_hsla())
+                    .text_color(t.muted.to_hsla())
                     .child(tr.modal_new_client_sub),
             )
             .child(
@@ -3515,7 +3548,7 @@ impl WaldoGuiView {
                                 div()
                                     .text_size(px(12.5))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.foreground.to_hsla())
+                                    .text_color(t.text.to_hsla())
                                     .child("Client ID"),
                             )
                             .child(
@@ -3526,7 +3559,7 @@ impl WaldoGuiView {
                                     .child(
                                         div()
                                             .text_size(px(11.0))
-                                            .text_color(t.muted_foreground.to_hsla())
+                                            .text_color(t.muted.to_hsla())
                                             .child(tr.modal_new_client_presets_label),
                                     )
                                     .children(preset_chips),
@@ -3539,7 +3572,7 @@ impl WaldoGuiView {
                 "modal_new_client_secret_card",
                 use_secret,
                 tr.oauth_secret_toggle_title,
-                Some((tr.oauth_secret_toggle_badge, ToggleBadgeTone::Emerald)),
+                Some((tr.oauth_secret_toggle_badge, ToggleBadgeTone::Success)),
                 tr.oauth_secret_toggle_desc,
                 Some(expanded_sec),
                 cx.listener(|this, _, _, cx| {
@@ -3739,7 +3772,7 @@ impl WaldoGuiView {
                 div()
                     .text_size(px(12.5))
                     .line_height(px(18.0))
-                    .text_color(t.muted_foreground.to_hsla())
+                    .text_color(t.muted.to_hsla())
                     .child(tr.modal_ws_sub),
             )
             // 1. Directory Path + Browse
@@ -3753,7 +3786,7 @@ impl WaldoGuiView {
                         div()
                             .text_size(px(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.foreground.to_hsla())
+                            .text_color(t.text.to_hsla())
                             .child(tr.modal_ws_path_label),
                     )
                     .child(
@@ -3797,13 +3830,13 @@ impl WaldoGuiView {
                                 div()
                                     .text_size(px(12.5))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.foreground.to_hsla())
+                                    .text_color(t.text.to_hsla())
                                     .child(tr.modal_ws_alias_label),
                             )
                             .child(
                                 div()
                                     .text_size(px(11.0))
-                                    .text_color(t.muted_foreground.to_hsla())
+                                    .text_color(t.muted.to_hsla())
                                     .child(tr.modal_ws_alias_hint),
                             ),
                     )
@@ -3820,7 +3853,7 @@ impl WaldoGuiView {
                         div()
                             .text_size(px(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.foreground.to_hsla())
+                            .text_color(t.text.to_hsla())
                             .child(tr.modal_ws_mode_label),
                     )
                     .child(render_sliding_pill_group(
@@ -3864,7 +3897,7 @@ impl WaldoGuiView {
                 "modal_ws_git_guard",
                 require_git,
                 tr.settings_require_git_title,
-                Some((tr.settings_require_git_badge, ToggleBadgeTone::Emerald)),
+                Some((tr.settings_require_git_badge, ToggleBadgeTone::Success)),
                 tr.settings_require_git_desc,
                 None,
                 cx.listener(|this, _, _, cx| {

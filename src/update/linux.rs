@@ -19,6 +19,7 @@ use tempfile::NamedTempFile;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Format {
     Tar,
+    HeadlessTar,
     AppImage,
     Deb,
     Rpm,
@@ -83,6 +84,7 @@ impl Installation {
     pub(super) const fn install_format(&self) -> InstallFormat {
         match self.format {
             Format::Tar => InstallFormat::PortableTar,
+            Format::HeadlessTar => InstallFormat::HeadlessTar,
             Format::AppImage => InstallFormat::AppImage,
             Format::Deb => InstallFormat::Deb,
             Format::Rpm => InstallFormat::Rpm,
@@ -100,6 +102,7 @@ impl Installation {
         let exe = env::current_exe()?;
         let (format, path) = match option_env!("WALDO_RELEASE_BUILD") {
             Some("1") => (Format::Tar, exe),
+            Some("headless") => (Format::HeadlessTar, exe),
             Some("appimage") => {
                 let path = super::executable_path()?;
                 if path == exe {
@@ -200,7 +203,7 @@ impl Installation {
         on_progress(UpdatePhase::Installing, release.size, release.size);
 
         match self.format {
-            Format::Tar | Format::AppImage => self.replace(release, &payload),
+            Format::Tar | Format::HeadlessTar | Format::AppImage => self.replace(release, &payload),
             format => {
                 format.verify_owner(&self.path)?;
                 format.verify_package(&payload, &release.version)?;
@@ -239,7 +242,7 @@ impl Installation {
             .context("No write permission in Waldo installation directory")?;
         let mut executable = NamedTempFile::new_in(staging.path())?;
         let mut input = File::open(payload)?;
-        if self.format == Format::Tar {
+        if matches!(self.format, Format::Tar | Format::HeadlessTar) {
             release.extract_executable(input, executable.as_file_mut())?;
         } else {
             io::copy(&mut input, executable.as_file_mut())?;

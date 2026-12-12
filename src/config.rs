@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 pub struct Config {
     pub server: ServerConfig,
     pub oauth: OAuthConfig,
+    pub cluster: ClusterConfig,
     pub security: SecurityConfig,
     /// Multi-workspace definitions with per-workspace alias, root path, and security boundary.
     /// Automatically migrated from `security.allowed_roots` when omitted in legacy `waldo.toml` files.
@@ -66,6 +67,125 @@ impl Default for OAuthConfig {
     }
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct UpstreamGatewayConfig {
+    /// Stable identifier for this upstream Gateway connection.
+    pub id: String,
+    /// Human-readable display name of the upstream Gateway.
+    pub alias: String,
+    /// Outbound WebSocket tunnel URL (e.g. `"wss://waldo.example.com/cluster/tunnel"`).
+    pub url: String,
+    /// Pinned Gateway Ed25519 public key (base64url no-pad, 32 bytes) verified during E2EE handshake.
+    pub gateway_pubkey_b64: String,
+    /// Human-readable public key fingerprint (`ed25519:xxxx:xxxx:xxxx:xxxx`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub gateway_pubkey_fp: String,
+    /// Optional one-time enrollment token consumed only on initial Airlock pairing (`None` once paired).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrollment_token: Option<String>,
+    /// Optional subset of local `workspace.id`s exposed to this Gateway (empty = expose all local workspaces).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expose_workspaces: Vec<String>,
+    /// Whether this outbound worker tunnel is active.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for UpstreamGatewayConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            alias: String::new(),
+            url: String::new(),
+            gateway_pubkey_b64: String::new(),
+            gateway_pubkey_fp: String::new(),
+            enrollment_token: None,
+            expose_workspaces: Vec::new(),
+            enabled: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ClusterConfig {
+    /// Enable distributed peer node mesh (inbound tunnel hub & outbound peer tunnels).
+    pub enabled: bool,
+    /// Stable node slug advertised when this instance joins another Waldo as a peer worker node.
+    pub node_id: String,
+    /// Human-readable machine alias displayed in cluster topologies and SAS Pairing Airlocks.
+    pub node_alias: String,
+    /// Enable the Management Node capability (approving peer node join requests & MCP OAuth 2.1
+    /// authorization requests locally and across connected hubs where this node is a trusted manager).
+    #[serde(default = "default_true")]
+    pub management_enabled: bool,
+    /// Accept inbound peer worker node connections at `/cluster/tunnel`.
+    pub accept_workers: bool,
+    /// Optional dedicated TCP bind address for `/cluster/*` peer traffic (e.g. `"10.8.0.1:8788"`),
+    /// physically separating peer mesh tunnels from the public `server.bind` MCP/OAuth listener.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_bind: Option<String>,
+    /// Optional vendor-neutral IPv4/IPv6 CIDR whitelist restricting inbound `/cluster/*` connections
+    /// (e.g. `["10.0.0.0/8", "100.64.0.0/10", "192.168.0.0/16", "127.0.0.0/8"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cluster_allow_cidrs: Vec<String>,
+    /// Enable privacy-preserving local network discovery (`239.255.87.87:18787`, zero path disclosure).
+    pub lan_discovery: bool,
+    /// Tunnel ping heartbeat interval in seconds (default: 15).
+    pub heartbeat_interval_secs: u64,
+    /// Tunnel heartbeat timeout in seconds before marking a worker offline (default: 45).
+    pub heartbeat_timeout_secs: u64,
+    /// Per-worker Gateway capability ceilings (`node_id` -> `SecurityMode`).
+    /// Effective workspace mode is always `min(worker_ceiling, worker_local_workspace_mode)`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub worker_ceilings: BTreeMap<String, SecurityMode>,
+    /// Upstream Peer Hubs / Gateways that this Waldo connects to over outbound E2EE tunnels.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upstreams: Vec<UpstreamGatewayConfig>,
+}
+
+impl Default for ClusterConfig {
+    fn default() -> Self {
+        let alias = default_local_node_alias();
+        let mut used = HashSet::new();
+        used.insert("local".to_string());
+        let node_id = make_unique_workspace_id(&alias, &mut used);
+        Self {
+            enabled: true,
+            node_id,
+            node_alias: alias,
+            management_enabled: true,
+            accept_workers: true,
+            cluster_bind: None,
+            cluster_allow_cidrs: Vec::new(),
+            lan_discovery: true,
+            heartbeat_interval_secs: 15,
+            heartbeat_timeout_secs: 45,
+            worker_ceilings: BTreeMap::new(),
+            upstreams: Vec::new(),
+        }
+    }
+}
+
+pub fn default_local_node_alias() -> String {
+    for env_key in ["HOSTNAME", "COMPUTERNAME"] {
+        if let Ok(val) = std::env::var(env_key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    if let Ok(raw) = std::fs::read_to_string("/etc/hostname") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    format!("waldo-{}", std::env::consts::OS)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TransportMode {
@@ -76,19 +196,29 @@ pub enum TransportMode {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ServerConfig {
+    /// Enable the MCP Server feature on this peer node (`http` or `stdio`).
+    /// When `false`, this instance exposes no MCP endpoint and operates purely as a Peer Worker and/or Management Node.
+    #[serde(default = "default_true")]
+    pub mcp_enabled: bool,
     pub transport: TransportMode,
     pub bind: String,
     pub auth_token_env: String,
     pub allow_unauthenticated: bool,
+    /// Expose local workspaces configured on this host to MCP clients (`true` by default).
+    /// Set `false` on a dedicated MCP Hub / public VPS to route exclusively to paired remote worker nodes.
+    #[serde(default = "default_true")]
+    pub expose_local_workspaces: bool,
 }
 
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
+            mcp_enabled: true,
             transport: TransportMode::Http,
             bind: "127.0.0.1:8787".to_string(),
             auth_token_env: "WALDO_AUTH_TOKEN".to_string(),
             allow_unauthenticated: false,
+            expose_local_workspaces: true,
         }
     }
 }
@@ -514,6 +644,8 @@ impl PersistedUiState {
 #[serde(default)]
 pub struct PersistedOAuthClient {
     pub client_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_name: Option<String>,
     pub client_secret: Option<String>,
     pub redirect_uris: Option<Vec<String>>,
     pub is_dynamic: bool,
@@ -542,6 +674,23 @@ pub struct PersistedOAuthToken {
 pub type PersistedAccessToken = PersistedOAuthToken;
 pub type PersistedRefreshToken = PersistedOAuthToken;
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PersistedTrustedWorker {
+    pub node_id: String,
+    pub alias: String,
+    pub pubkey_b64: String,
+    pub pubkey_fp: String,
+    pub os: String,
+    pub arch: String,
+    pub max_ceiling: SecurityMode,
+    pub paired_at: DateTime<Utc>,
+    /// When `true`, this peer's `Ed25519` identity is authorized as a remote Management Node
+    /// capable of reviewing and signing approvals for node join requests and MCP OAuth 2.1 requests.
+    #[serde(default)]
+    pub is_manager: bool,
+}
+
 /// Credentials auto-generated on first launch and persisted in `<config_dir>/secrets.json` (`0600`).
 /// Environment variables (`WALDO_AUTH_TOKEN`, `WALDO_OAUTH_CLIENT_SECRET`, `WALDO_OAUTH_APPROVE_PASSWORD`)
 /// still act as optional runtime overrides when set.
@@ -554,6 +703,12 @@ pub struct PersistedSecrets {
     pub oauth_clients: Vec<PersistedOAuthClient>,
     pub oauth_access_tokens: Vec<PersistedAccessToken>,
     pub oauth_refresh_tokens: Vec<PersistedRefreshToken>,
+    /// Permanent Ed25519 device identity keypair (PKCS#8 v1v2, base64url no-pad) for E2EE node tunnels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_identity_pkcs8_b64: Option<String>,
+    /// Paired remote worker nodes trusted via 6-digit SAS Node Pairing Airlock.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_workers: Vec<PersistedTrustedWorker>,
 }
 
 impl PersistedSecrets {
@@ -580,7 +735,8 @@ impl PersistedSecrets {
     pub fn ensure_initialized(&mut self, cfg: &Config) -> bool {
         let mut dirty = false;
 
-        let needs_fallback_bearer = !cfg.oauth.enabled
+        let needs_fallback_bearer = cfg.server.mcp_enabled
+            && !cfg.oauth.enabled
             && !cfg.server.allow_unauthenticated
             && cfg.server.transport == TransportMode::Http;
 
@@ -628,6 +784,18 @@ impl PersistedSecrets {
             dirty = true;
         }
 
+        if self
+            .node_identity_pkcs8_b64
+            .as_deref()
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true)
+            && let Ok(pkcs8) =
+                ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
+        {
+            self.node_identity_pkcs8_b64 = Some(URL_SAFE_NO_PAD.encode(pkcs8.as_ref()));
+            dirty = true;
+        }
+
         dirty
     }
 
@@ -649,6 +817,211 @@ impl PersistedSecrets {
         }
         Ok(secrets)
     }
+
+    /// Read-only load for `waldo check`: adopts any active environment variable overrides in memory
+    /// without generating random secrets or writing `secrets.json` to disk.
+    pub fn load_readonly_for_config(cfg: &Config, config_path: &Path) -> (Self, bool) {
+        let secrets_path = secrets_path_for_config(config_path);
+        let existed = secrets_path.exists();
+        let mut secrets = Self::load_or_default(&secrets_path);
+        if secrets
+            .auth_token
+            .as_deref()
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true)
+            && let Some(env_val) = std::env::var(&cfg.server.auth_token_env)
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        {
+            secrets.auth_token = Some(env_val);
+        }
+        if secrets
+            .oauth_client_secret
+            .as_deref()
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true)
+            && let Some(env_val) = std::env::var(&cfg.oauth.client_secret_env)
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        {
+            secrets.oauth_client_secret = Some(env_val);
+        }
+        if secrets
+            .oauth_approve_password
+            .as_deref()
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true)
+            && let Some(env_val) = std::env::var(&cfg.oauth.approve_password_env)
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        {
+            secrets.oauth_approve_password = Some(env_val);
+        }
+        (secrets, existed)
+    }
+}
+
+pub fn instance_lock_path_for_config(config_path: &Path) -> PathBuf {
+    match config_path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join(".waldo.lock"),
+        _ => PathBuf::from(".waldo.lock"),
+    }
+}
+
+/// Advisory OS kernel file lock preventing concurrent `waldo gui` and `waldo serve` (HTTP)
+/// instances from clobbering `secrets.json` on the same configuration directory.
+/// Automatically released by the OS kernel when dropped or if the process terminates abruptly.
+pub struct InstanceLock {
+    _file: std::fs::File,
+}
+
+impl InstanceLock {
+    pub fn acquire_for_config(config_path: &Path) -> Result<Self> {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let lock_path = instance_lock_path_for_config(config_path);
+        if let Some(parent) = lock_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "Failed to create config directory for lockfile: {}",
+                    parent.display()
+                )
+            })?;
+        }
+
+        #[cfg(unix)]
+        let mut file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            use std::os::unix::io::AsRawFd;
+
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(&lock_path)
+                .with_context(|| format!("Failed to open lockfile {}", lock_path.display()))?;
+            // SAFETY: `f.as_raw_fd()` is a valid open file descriptor owned by `f`.
+            let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                let pid_hint = std::fs::read_to_string(&lock_path)
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .map(|pid| format!(" (PID {pid})"))
+                    .unwrap_or_default();
+                bail!(
+                    "Another Waldo HTTP/GUI instance{pid_hint} is already running for {} (stop existing `waldo serve` or desktop instance first; lock: {})",
+                    config_path.display(),
+                    lock_path.display()
+                );
+            }
+            f
+        };
+
+        #[cfg(windows)]
+        let mut file = {
+            use std::os::windows::fs::OpenOptionsExt;
+
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(0)
+                .open(&lock_path)
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "Another Waldo HTTP/GUI instance is already running for {} (lock: {})",
+                        config_path.display(),
+                        lock_path.display()
+                    )
+                })?
+        };
+
+        #[cfg(not(any(unix, windows)))]
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("Failed to open lockfile {}", lock_path.display()))?;
+
+        let _ = file.set_len(0);
+        let _ = file.seek(SeekFrom::Start(0));
+        let _ = writeln!(file, "{}", std::process::id());
+        let _ = file.flush();
+
+        Ok(Self { _file: file })
+    }
+}
+
+/// Enumerate active, non-loopback IPv4 interfaces on the host so UDP multicast LAN discovery
+/// joins physical Wi-Fi/Ethernet NICs even when Docker, Tailscale, or WSL bridges alter the
+/// kernel's default multicast route.
+pub fn enumerate_lan_ipv4_interfaces() -> Vec<std::net::Ipv4Addr> {
+    let mut addrs = Vec::new();
+
+    #[cfg(unix)]
+    {
+        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+        // SAFETY: `getifaddrs` initializes `ifap` on return code 0 and is freed via `freeifaddrs`.
+        if unsafe { libc::getifaddrs(&mut ifap) } == 0 && !ifap.is_null() {
+            let mut cur = ifap;
+            while !cur.is_null() {
+                // SAFETY: `cur` is a valid linked-list node allocated by `getifaddrs`.
+                unsafe {
+                    let flags = (*cur).ifa_flags as u64;
+                    let is_up = (flags & (libc::IFF_UP as u64)) != 0;
+                    let is_loopback = (flags & (libc::IFF_LOOPBACK as u64)) != 0;
+                    let is_multicast = (flags & (libc::IFF_MULTICAST as u64)) != 0;
+                    let addr_ptr = (*cur).ifa_addr;
+
+                    if is_up
+                        && !is_loopback
+                        && is_multicast
+                        && !addr_ptr.is_null()
+                        && ((*addr_ptr).sa_family as i32) == libc::AF_INET
+                    {
+                        let sin = &*(addr_ptr as *const libc::sockaddr_in);
+                        let ipv4 = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                        if !ipv4.is_unspecified() && !ipv4.is_loopback() && !addrs.contains(&ipv4) {
+                            addrs.push(ipv4);
+                        }
+                    }
+                    cur = (*cur).ifa_next;
+                }
+            }
+            // SAFETY: `ifap` was returned by a successful `getifaddrs` call above.
+            unsafe { libc::freeifaddrs(ifap) };
+        }
+    }
+
+    // Cross-platform route probe fallback (Windows / non-Unix or environments without `getifaddrs`).
+    if addrs.is_empty() {
+        for probe_target in [
+            "239.255.87.87:18787",
+            "192.168.1.1:80",
+            "10.0.0.1:80",
+            "172.16.0.1:80",
+        ] {
+            if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0")
+                && sock.connect(probe_target).is_ok()
+                && let Ok(std::net::SocketAddr::V4(local_v4)) = sock.local_addr()
+            {
+                let ip = *local_v4.ip();
+                if !ip.is_unspecified() && !ip.is_loopback() && !addrs.contains(&ip) {
+                    addrs.push(ip);
+                }
+            }
+        }
+    }
+
+    addrs
 }
 
 pub fn generate_random_secret(num_bytes: usize) -> String {
@@ -800,6 +1173,59 @@ pub fn load_or_bootstrap_user_config() -> Result<(Config, PathBuf, PersistedSecr
     Ok((cfg, user_cfg_path, secrets))
 }
 
+/// Side-effect-free loader for `waldo check`: inspects the user's configuration and secrets
+/// without creating directories, migrating logs, or writing `waldo.toml` / `secrets.json` to disk.
+pub fn load_readonly_user_config() -> Result<(Config, PathBuf, PersistedSecrets, bool, bool)> {
+    let user_cfg_path = default_user_config_path();
+    let cfg_existed = user_cfg_path.exists();
+
+    let mut cfg = if cfg_existed {
+        Config::load_from_file(&user_cfg_path)?
+    } else {
+        let legacy_cwd_cfg = PathBuf::from("waldo.toml");
+        let mut seeded = if legacy_cwd_cfg.exists() {
+            Config::load_from_file(&legacy_cwd_cfg)?
+        } else {
+            let mut fresh = Config::default();
+            fresh.oauth.enabled = true;
+            fresh.security.mode = SecurityMode::WorkspaceWrite;
+            fresh
+        };
+        let fallback_root = std::env::current_dir()
+            .ok()
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(user_home_dir);
+        let mut normalized_roots = Vec::new();
+        for root in &seeded.security.allowed_roots {
+            let candidate = if root.is_relative() {
+                fallback_root.join(root)
+            } else {
+                root.clone()
+            };
+            let canonical = clean_canonicalize(&candidate).unwrap_or(candidate);
+            if canonical.is_dir() && !normalized_roots.contains(&canonical) {
+                normalized_roots.push(canonical);
+            }
+        }
+        if normalized_roots.is_empty() {
+            normalized_roots.push(clean_canonicalize(&fallback_root).unwrap_or(fallback_root));
+        }
+        seeded.security.allowed_roots = normalized_roots;
+        seeded.audit.log_file = Some(default_user_audit_log_path());
+        seeded
+    };
+
+    if cfg.security.allowed_roots.is_empty() && cfg.workspaces.is_empty() {
+        cfg.security.allowed_roots.push(user_home_dir());
+    }
+    cfg.ensure_workspaces_populated();
+    cfg.validate()?;
+
+    let (secrets, secrets_existed) =
+        PersistedSecrets::load_readonly_for_config(&cfg, &user_cfg_path);
+    Ok((cfg, user_cfg_path, secrets, cfg_existed, secrets_existed))
+}
+
 impl Config {
     pub fn load_from_file(path: &Path) -> Result<Self> {
         let content = std::fs::read_to_string(path)
@@ -818,13 +1244,25 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.workspaces.is_empty() && self.security.allowed_roots.is_empty() {
+        if self.server.expose_local_workspaces
+            && self.workspaces.is_empty()
+            && self.security.allowed_roots.is_empty()
+        {
             bail!("At least one workspace or security.allowed_roots directory must be configured");
         }
         for ws in &self.workspaces {
             if ws.path.as_os_str().is_empty() {
                 bail!("Workspace '{}' path cannot be empty", ws.alias);
             }
+        }
+        if let Some(ref cb) = self.cluster.cluster_bind
+            && cb.trim().is_empty()
+        {
+            bail!("cluster.cluster_bind cannot be empty when specified");
+        }
+        for cidr_raw in &self.cluster.cluster_allow_cidrs {
+            IpCidr::parse(cidr_raw)
+                .with_context(|| format!("Invalid cluster.cluster_allow_cidrs entry '{cidr_raw}'"))?;
         }
         if self.tools.default_command_timeout_secs == 0 {
             bail!("tools.default_command_timeout_secs must be > 0");
@@ -842,6 +1280,18 @@ impl Config {
             }
             if self.oauth.refresh_token_ttl_secs == 0 {
                 bail!("oauth.refresh_token_ttl_secs must be > 0");
+            }
+        }
+        if self.cluster.enabled {
+            if self.cluster.heartbeat_interval_secs == 0 {
+                bail!("cluster.heartbeat_interval_secs must be > 0");
+            }
+            if self.cluster.heartbeat_timeout_secs < self.cluster.heartbeat_interval_secs {
+                bail!(
+                    "cluster.heartbeat_timeout_secs ({}) must be >= heartbeat_interval_secs ({})",
+                    self.cluster.heartbeat_timeout_secs,
+                    self.cluster.heartbeat_interval_secs
+                );
             }
         }
         Ok(())
@@ -931,8 +1381,25 @@ impl Config {
             .all(|w| w.require_git_repo_for_write);
 
         let valid_ids: HashSet<&str> = self.workspaces.iter().map(|w| w.id.as_str()).collect();
+        let local_node_id = self.cluster.node_id.as_str();
+        let local_node_alias = self.cluster.node_alias.as_str();
         self.client_workspaces.retain(|_, ids| {
-            ids.retain(|id| valid_ids.contains(id.as_str()));
+            ids.retain(|entry| {
+                if let Some((node_part, ws_part)) = entry.split_once('/') {
+                    let is_local_ref = node_part.eq_ignore_ascii_case("local")
+                        || (!local_node_id.is_empty()
+                            && node_part.eq_ignore_ascii_case(local_node_id))
+                        || (!local_node_alias.is_empty()
+                            && node_part.eq_ignore_ascii_case(local_node_alias));
+                    if is_local_ref {
+                        ws_part == "*" || valid_ids.contains(ws_part)
+                    } else {
+                        !node_part.trim().is_empty() && !ws_part.trim().is_empty()
+                    }
+                } else {
+                    valid_ids.contains(entry.as_str())
+                }
+            });
             !ids.is_empty()
         });
     }
@@ -974,36 +1441,7 @@ impl Config {
 
     /// Resolve effective enabled tool names for a specific `SecurityMode`.
     pub fn effective_enabled_tools_for_mode(&self, mode: SecurityMode) -> Vec<String> {
-        let mode_allowed: Vec<&'static str> = match mode {
-            SecurityMode::ReadOnly => vec!["read", "ls", "find", "grep"],
-            SecurityMode::WorkspaceWrite => vec!["read", "ls", "find", "grep", "write", "edit"],
-            SecurityMode::Full => {
-                if cfg!(windows) {
-                    vec!["read", "ls", "find", "grep", "write", "edit", "powershell"]
-                } else {
-                    vec!["read", "ls", "find", "grep", "write", "edit", "bash"]
-                }
-            }
-        };
-
-        if self.tools.enabled.is_empty() {
-            return mode_allowed.into_iter().map(String::from).collect();
-        }
-
-        let allowed_set: HashSet<&str> = mode_allowed.into_iter().collect();
-        let mut result = Vec::new();
-        let mut seen = HashSet::new();
-        for name in &self.tools.enabled {
-            let normalized = name.trim().to_lowercase();
-            // Even if explicitly listed in `tools.enabled`, never exceed `mode`.
-            let permitted = allowed_set.contains(normalized.as_str())
-                || (mode == SecurityMode::Full
-                    && (normalized == "bash" || normalized == "powershell"));
-            if permitted && seen.insert(normalized.clone()) {
-                result.push(normalized);
-            }
-        }
-        result
+        resolve_enabled_tools_for_mode(mode, cfg!(windows), &self.tools.enabled)
     }
 
     /// Resolve the bearer auth token from environment variable only.
@@ -1016,7 +1454,7 @@ impl Config {
         &self,
         secrets: Option<&PersistedSecrets>,
     ) -> Result<Option<String>> {
-        if self.server.transport == TransportMode::Stdio {
+        if !self.server.mcp_enabled || self.server.transport == TransportMode::Stdio {
             return Ok(None);
         }
         if let Ok(val) = std::env::var(&self.server.auth_token_env)
@@ -1075,6 +1513,184 @@ impl Config {
 
         Ok(Some((client_secret, approve_password)))
     }
+}
+
+/// Vendor-neutral IPv4 / IPv6 CIDR matcher used by `cluster.cluster_allow_cidrs` to isolate
+/// `/cluster/*` peer endpoints onto private LANs, VPN subnets (`10.0.0.0/8`, `100.64.0.0/10`,
+/// `fc00::/7`), or explicit peer IPs without coupling to any third-party VPN SDK.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpCidr {
+    V4 { net: u32, mask: u32 },
+    V6 { net: u128, mask: u128 },
+}
+
+impl IpCidr {
+    pub fn parse(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            bail!("Empty CIDR string");
+        }
+        let (addr_part, prefix_opt) = match trimmed.split_once('/') {
+            Some((a, p)) => (a.trim(), Some(p.trim())),
+            None => (trimmed, None),
+        };
+        let ip: std::net::IpAddr = addr_part
+            .parse()
+            .with_context(|| format!("Invalid IP address '{addr_part}' in CIDR"))?;
+        match ip {
+            std::net::IpAddr::V4(v4) => {
+                let prefix: u32 = match prefix_opt {
+                    Some(p) => p.parse().context("Invalid IPv4 prefix length")?,
+                    None => 32,
+                };
+                if prefix > 32 {
+                    bail!("IPv4 CIDR prefix length ({prefix}) must be <= 32");
+                }
+                let mask = if prefix == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - prefix)
+                };
+                let net = u32::from(v4) & mask;
+                Ok(Self::V4 { net, mask })
+            }
+            std::net::IpAddr::V6(v6) => {
+                let prefix: u32 = match prefix_opt {
+                    Some(p) => p.parse().context("Invalid IPv6 prefix length")?,
+                    None => 128,
+                };
+                if prefix > 128 {
+                    bail!("IPv6 CIDR prefix length ({prefix}) must be <= 128");
+                }
+                let mask = if prefix == 0 {
+                    0
+                } else {
+                    u128::MAX << (128 - prefix)
+                };
+                let net = u128::from(v6) & mask;
+                Ok(Self::V6 { net, mask })
+            }
+        }
+    }
+
+    pub fn contains(&self, ip: std::net::IpAddr) -> bool {
+        let canon = match ip {
+            std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => std::net::IpAddr::V4(v4),
+                None => std::net::IpAddr::V6(v6),
+            },
+            v4 @ std::net::IpAddr::V4(_) => v4,
+        };
+        match (self, canon) {
+            (Self::V4 { net, mask }, std::net::IpAddr::V4(v4)) => (u32::from(v4) & mask) == *net,
+            (Self::V6 { net, mask }, std::net::IpAddr::V6(v6)) => (u128::from(v6) & mask) == *net,
+            _ => false,
+        }
+    }
+}
+
+/// Shared tool-set resolver for both local workspaces and remote peer worker workspaces,
+/// intersecting `explicit_filter` (`[tools].enabled`) against the platform shell and `mode` ceiling.
+pub fn resolve_enabled_tools_for_mode(
+    mode: SecurityMode,
+    is_windows: bool,
+    explicit_filter: &[String],
+) -> Vec<String> {
+    let base: &[&str] = match mode {
+        SecurityMode::ReadOnly => &["read", "ls", "find", "grep"],
+        SecurityMode::WorkspaceWrite => &["read", "ls", "find", "grep", "write", "edit"],
+        SecurityMode::Full => {
+            if is_windows {
+                &["read", "ls", "find", "grep", "write", "edit", "powershell"]
+            } else {
+                &["read", "ls", "find", "grep", "write", "edit", "bash"]
+            }
+        }
+    };
+    if explicit_filter.is_empty() {
+        return base.iter().map(|s| (*s).to_string()).collect();
+    }
+    let target_shell = if is_windows { "powershell" } else { "bash" };
+    let mut result = Vec::with_capacity(base.len());
+    for item in explicit_filter {
+        let norm = item.trim().to_lowercase();
+        let mapped = if mode == SecurityMode::Full && (norm == "bash" || norm == "powershell") {
+            target_shell
+        } else {
+            norm.as_str()
+        };
+        if base.contains(&mapped) && !result.iter().any(|x| x == mapped) {
+            result.push(mapped.to_string());
+        }
+    }
+    result
+}
+
+/// Canonical `[client_workspaces]` rule matcher shared between runtime MCP enforcement (`ToolRegistry`)
+/// and desktop ACL chips (`WaldoApp`). Empty `rules` means unrestricted access.
+#[allow(clippy::too_many_arguments)]
+pub fn client_rules_allow_workspace(
+    rules: &[String],
+    is_local: bool,
+    local_node_id: &str,
+    local_node_alias: &str,
+    node_id: &str,
+    node_alias: &str,
+    ws_id: &str,
+    ws_alias: &str,
+) -> bool {
+    if rules.is_empty() {
+        return true;
+    }
+    rules.iter().any(|rule| {
+        let r = rule.trim();
+        if let Some((node_pat, ws_pat)) = r.split_once('/') {
+            let np = node_pat.trim();
+            let wp = ws_pat.trim();
+            let node_ok = np == "*"
+                || np.eq_ignore_ascii_case(node_id)
+                || (!node_alias.is_empty() && np.eq_ignore_ascii_case(node_alias))
+                || (is_local
+                    && (np.eq_ignore_ascii_case("local")
+                        || np.eq_ignore_ascii_case("self")
+                        || (!local_node_id.is_empty() && np.eq_ignore_ascii_case(local_node_id))
+                        || (!local_node_alias.is_empty()
+                            && np.eq_ignore_ascii_case(local_node_alias))));
+            let ws_ok = wp == "*"
+                || wp.eq_ignore_ascii_case(ws_id)
+                || (!ws_alias.is_empty() && wp.eq_ignore_ascii_case(ws_alias));
+            node_ok && ws_ok
+        } else {
+            is_local
+                && (r.eq_ignore_ascii_case(ws_id)
+                    || (!ws_alias.is_empty() && r.eq_ignore_ascii_case(ws_alias)))
+        }
+    })
+}
+
+pub fn parse_ip_cidrs(cidrs: &[String]) -> Result<Vec<IpCidr>> {
+    cidrs
+        .iter()
+        .map(|raw| {
+            IpCidr::parse(raw)
+                .with_context(|| format!("Invalid cluster.cluster_allow_cidrs entry '{raw}'"))
+        })
+        .collect()
+}
+
+#[inline]
+pub fn ip_allowed_by_compiled_cidrs(ip: std::net::IpAddr, cidrs: &[IpCidr]) -> bool {
+    cidrs.is_empty() || cidrs.iter().any(|c| c.contains(ip))
+}
+
+pub fn ip_allowed_by_cidrs(ip: std::net::IpAddr, cidrs: &[String]) -> bool {
+    if cidrs.is_empty() {
+        return true;
+    }
+    cidrs
+        .iter()
+        .filter_map(|raw| IpCidr::parse(raw).ok())
+        .any(|c| c.contains(ip))
 }
 
 #[cfg(test)]
@@ -1169,5 +1785,57 @@ mod tests {
         let reloaded = PersistedUiState::load_or_default(&ui_path);
         assert!(!reloaded.auto_check_updates);
         assert_eq!(reloaded.skipped_update_version.as_deref(), Some("0.9.0"));
+    }
+
+    #[test]
+    fn readonly_secrets_loader_and_instance_lock_preserve_safety_invariants() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg_path = tmp.path().join("waldo.toml");
+        let secrets_path = secrets_path_for_config(&cfg_path);
+
+        let mut cfg = Config::default();
+        cfg.oauth.enabled = false;
+        cfg.server.allow_unauthenticated = false;
+        cfg.security.allowed_roots = vec![tmp.path().to_path_buf()];
+
+        // Read-only secrets load must NEVER write secrets.json to disk even when OAuth is disabled.
+        let (ro_secrets, existed) = PersistedSecrets::load_readonly_for_config(&cfg, &cfg_path);
+        assert!(!existed);
+        assert!(!secrets_path.exists());
+        assert!(ro_secrets.auth_token.is_none());
+
+        // Exclusive advisory instance lock rejects concurrent HTTP/GUI writers and releases on drop.
+        let lock1 = InstanceLock::acquire_for_config(&cfg_path).expect("first lock succeeds");
+        assert!(InstanceLock::acquire_for_config(&cfg_path).is_err());
+        drop(lock1);
+        let _lock2 =
+            InstanceLock::acquire_for_config(&cfg_path).expect("re-acquire after drop succeeds");
+    }
+
+    #[test]
+    fn vendor_neutral_ip_cidr_and_peer_node_feature_validation() {
+        let cidrs = vec![
+            "100.64.0.0/10".to_string(),
+            "10.0.0.0/8".to_string(),
+            "127.0.0.1".to_string(),
+            "fc00::/7".to_string(),
+        ];
+        assert!(ip_allowed_by_cidrs("100.101.20.5".parse().unwrap(), &cidrs));
+        assert!(ip_allowed_by_cidrs("100.127.255.254".parse().unwrap(), &cidrs));
+        assert!(!ip_allowed_by_cidrs("100.128.0.1".parse().unwrap(), &cidrs));
+        assert!(ip_allowed_by_cidrs("::ffff:10.8.0.2".parse().unwrap(), &cidrs));
+        assert!(ip_allowed_by_cidrs("fd12:3456::1".parse().unwrap(), &cidrs));
+        assert!(!ip_allowed_by_cidrs("203.0.113.42".parse().unwrap(), &cidrs));
+
+        // Pure MCP relay node (`expose_local_workspaces = false`) needs zero local workspace directories
+        let mut relay_cfg = Config::default();
+        relay_cfg.server.expose_local_workspaces = false;
+        relay_cfg.workspaces.clear();
+        relay_cfg.security.allowed_roots.clear();
+        relay_cfg.cluster.cluster_allow_cidrs = cidrs;
+        assert!(relay_cfg.validate().is_ok());
+
+        relay_cfg.cluster.cluster_allow_cidrs = vec!["999.0.0.1/24".to_string()];
+        assert!(relay_cfg.validate().is_err());
     }
 }

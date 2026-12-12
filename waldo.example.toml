@@ -1,8 +1,12 @@
 [server]
-# 传输模式: "http" | "stdio"
+# 是否启用本节点的「MCP 服务器」特性（关闭后不对外提供 MCP 入口，仅作为对等工作节点或管理节点运行）
+mcp_enabled = true
+# MCP 传输模式: "http" | "stdio"
 transport = "http"
-# HTTP 监听地址（默认仅绑定本机回环，通过 Cloudflare Tunnel / Tailscale / 反向代理对外提供 HTTPS）
+# MCP / OAuth HTTP 监听地址（默认仅绑定本机回环，可通过反向代理对外提供 HTTPS）
 bind = "127.0.0.1:8787"
+# 是否将本机工作区暴露给 MCP 客户端（公网纯汇聚 VPS 可设为 false，仅路由已接入的远端工作节点）
+expose_local_workspaces = true
 # 可选：静态 Bearer Token 环境变量名（适用于 CLI / 脚本直连；开启 OAuth 2.1 后可留空）
 auth_token_env = "WALDO_AUTH_TOKEN"
 # 允许无鉴权运行（仅限本地调试，严禁公网暴露时开启）
@@ -27,6 +31,39 @@ allow_dynamic_registration = false
 access_token_ttl_secs = 3600
 # Refresh Token 有效期（秒，默认 7 天）
 refresh_token_ttl_secs = 604800
+
+[cluster]
+# 开启分布式对等节点互联（任何 Waldo 实例均为对等节点，可按需开启 MCP 服务器或管理节点能力）
+enabled = true
+# 本机对外作为对等节点时的唯一标识与易读别名（本机自身工作区始终支持 "local" 别名）
+# node_id = "linux-workstation"
+# node_alias = "Linux-Workstation"
+# 是否启用「管理节点」特性（启用后可在桌面 GUI / CLI 审核其他工作节点接入申请与 MCP OAuth 2.1 认证申请；关闭且无远程管理节点时进入零新准入锁定态）
+management_enabled = true
+# 允许其他对等工作节点通过 /cluster/tunnel (Ed25519 + X25519 + ChaCha20-Poly1305 E2EE) 接入本节点
+accept_workers = true
+# 可选：独立的节点互联监听地址（如绑定在任意 VPN / 私网虚拟网卡 IP "10.8.0.1:8788" 上，与公网 server.bind 彻底物理隔离）
+# cluster_bind = "10.8.0.1:8788"
+# 可选：允许连入 /cluster/* 节点互联端点的标准 IPv4/IPv6 CIDR 网段白名单（不耦合任何特定 VPN 厂商）
+# cluster_allow_cidrs = ["10.0.0.0/8", "100.64.0.0/10", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "::1/128", "fc00::/7"]
+# 开启局域网零配置发现（同二层网段广播签名信标；跨网段/VPN/公网自动走种子节点汇聚与目录同步）
+lan_discovery = true
+# 隧道心跳间隔与离线判定超时（秒）
+heartbeat_interval_secs = 15
+heartbeat_timeout_secs = 45
+
+# Gateway 侧为已配对远程工作节点设置的最高权限上限（实际生效权限 = min(Gateway 上限, Worker 本地工作区权限)）
+# [cluster.worker_ceilings]
+# macbook-pro = "workspace-write"
+
+# 本机作为工作节点主动接入的上游 Waldo Gateway 列表（支持桌面端扫码/粘贴 waldo://join/... 自动写入）
+# [[cluster.upstreams]]
+# id = "team-gateway"
+# alias = "Team-MCP-Gateway"
+# url = "wss://waldo.example.com/cluster/tunnel"
+# gateway_pubkey_b64 = "..."
+# expose_workspaces = ["waldo"]
+# enabled = true
 
 [security]
 # 全局回退权限预设（配置 [[workspaces]] 后，各工作区拥有独立的安全边界 mode 与 Git 护栏）

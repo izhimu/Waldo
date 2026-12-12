@@ -6,12 +6,12 @@ cd -- "$(dirname -- "$0")/../.."
 
 release_build=1
 case ${1:-} in
-    --deb|--rpm|--appimage) release_build=${1#--}; shift ;;
+    --deb|--rpm|--appimage|--headless) release_build=${1#--}; shift ;;
 esac
 
 if [[ $# -gt 0 ]]; then
     if [[ $# -ne 1 || ! $1 =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-        echo "Usage: $0 [--deb|--rpm|--appimage] [vMAJOR.MINOR.PATCH]" >&2
+        echo "Usage: $0 [--deb|--rpm|--appimage|--headless] [vMAJOR.MINOR.PATCH]" >&2
         exit 1
     fi
     expected=${1#v}
@@ -23,7 +23,11 @@ if [[ $# -gt 0 ]]; then
 fi
 
 build_dir=${CARGO_TARGET_DIR:-target}
-WALDO_RELEASE_BUILD=$release_build cargo build --release --bin waldo --target-dir "$build_dir"
+if [[ $release_build == headless ]]; then
+    WALDO_RELEASE_BUILD=headless cargo build --release --no-default-features --bin waldo --target-dir "$build_dir"
+else
+    WALDO_RELEASE_BUILD=$release_build cargo build --release --bin waldo --target-dir "$build_dir"
+fi
 binary="$build_dir/release/waldo"
 raw_version=$("$binary" --version)
 if [[ $# -eq 1 && $raw_version != "waldo $expected" ]]; then
@@ -42,7 +46,7 @@ arch=$(uname -m)
 bundle="waldo-$version-linux-$arch"
 app_id="io.waldo.mcp"
 
-if [[ $release_build != 1 ]]; then
+if [[ $release_build != 1 && $release_build != headless ]]; then
     root="$stage/debian/waldo"
     install -Dm755 "$binary" "$root/usr/bin/waldo"
     strip --strip-unneeded "$root/usr/bin/waldo"
@@ -100,6 +104,14 @@ Description: Secure remote-to-local AI MCP gateway and OAuth 2.1 desktop console
  sandboxing, and redacted JSONL audit logging.
 EOF
     dpkg-deb --root-owner-group -Zxz --build "$root" "$stage/$name"
+    mv -- "$stage/$name" "$dest/$name"
+elif [[ $release_build == headless ]]; then
+    headless_bundle="${bundle}-headless"
+    name="${headless_bundle}.tar.gz"
+    install -Dm755 "$binary" "$stage/$headless_bundle/waldo"
+    strip --strip-unneeded "$stage/$headless_bundle/waldo"
+    cp waldo.example.toml README.md LICENSE "$stage/$headless_bundle/"
+    tar -czf "$stage/$name" -C "$stage" "$headless_bundle"
     mv -- "$stage/$name" "$dest/$name"
 else
     name="$bundle.tar.gz"

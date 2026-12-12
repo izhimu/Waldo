@@ -1,17 +1,17 @@
 # 发行与软件升级
 
-Waldo 的正式版本发布在 [izhimu/Waldo GitHub Releases](https://github.com/izhimu/Waldo/releases)。Linux `x86_64` 与 `aarch64` 各提供 **DEB、RPM、AppImage 和便携 `tar.gz`** 四种发行包；macOS 提供 Apple Silicon（`aarch64`）与 Intel（`x86_64`）的 DMG；Windows x64 提供便携 ZIP。
+Waldo 的正式版本发布在 [izhimu/Waldo GitHub Releases](https://github.com/izhimu/Waldo/releases)。Linux `x86_64` 与 `aarch64` 各提供 **DEB、RPM、AppImage、桌面便携 `tar.gz` 以及零图形库依赖的无 GUI `headless.tar.gz`** 五种发行包；macOS 提供 Apple Silicon（`aarch64`）与 Intel（`x86_64`）的桌面 DMG 与无 GUI `headless.tar.gz`；Windows x64 提供桌面便携 ZIP 与无 GUI `headless.zip`。
 
 ## 发布流程
 
 1. 在准备发行的提交中，将 `Cargo.toml` 的 `[package].version` 更新为 `MAJOR.MINOR.PATCH`。在 [CHANGELOG.md](../CHANGELOG.md) 中以二级标题 `## MAJOR.MINOR.PATCH` 记录版本变更说明后一并提交。
-2. 在该提交上创建并推送同版本的 `vMAJOR.MINOR.PATCH` 标签。GitHub Actions 发布流水线（[`.github/workflows/release.yml`](../.github/workflows/release.yml)）会校验清单与可执行文件的 `--version` 输出，在 Linux 构建并验证四种发行包（含 Ubuntu 安装 DEB、Fedora 容器安装 RPM、AppImage `--install-desktop` 与升级器单元测试），在 macOS 挂载校验 DMG，在 Windows 校验便携 ZIP。
-3. 所有平台校验通过后，自动上传全部 **11 个官方发行附件**（GitHub 自动生成附件的 `sha256:` 摘要），提取 `CHANGELOG.md` 中对应版本正文作为发行说明并公开发布。
+2. 在该提交上创建并推送同版本的 `vMAJOR.MINOR.PATCH` 标签。GitHub Actions 发布流水线（[`.github/workflows/release.yml`](../.github/workflows/release.yml)）会校验清单与可执行文件的 `--version` 输出，在 Linux 构建并验证五种发行包（含 Ubuntu 安装 DEB、Fedora 容器安装 RPM、AppImage `--install-desktop`、无 GUI 二进制 `ldd` 零图形库链接校验与升级器单元测试），在 macOS 挂载校验 DMG 与无 GUI 压缩包，在 Windows 校验桌面与无 GUI 便携 ZIP。
+3. 所有平台校验通过后，自动上传全部 **16 个官方发行附件**（GitHub 自动生成附件的 `sha256:` 摘要），提取 `CHANGELOG.md` 中对应版本正文作为发行说明并公开发布。
 
 本机按平台可运行：
-- Linux：`./packaging/linux/package-linux.sh [--deb|--rpm|--appimage] [vMAJOR.MINOR.PATCH]` 与 `./packaging/linux/verify-packages.sh vMAJOR.MINOR.PATCH`
-- macOS：`./packaging/macos/bundle-macos.sh`
-- Windows：`.\packaging\windows\package-windows.ps1`
+- Linux：`./packaging/linux/package-linux.sh [--deb|--rpm|--appimage|--headless] [vMAJOR.MINOR.PATCH]` 与 `./packaging/linux/verify-packages.sh vMAJOR.MINOR.PATCH`
+- macOS：`./packaging/macos/bundle-macos.sh` 与 `./packaging/macos/package-macos-headless.sh [vMAJOR.MINOR.PATCH]`
+- Windows：`.\packaging\windows\package-windows.ps1 [-Headless]`
 
 ## 桌面端在线升级
 

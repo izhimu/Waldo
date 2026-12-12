@@ -14,10 +14,10 @@
 
 Waldo 基于 **Rust** 与 **GPUI** 构建，通过 **单一可执行文件（原生桌面控制台 + 托盘常驻 + 无头服务端 + Stdio CLI）**，配合 **OAuth 2.1 + PKCE 本机实时批准**、**多工作区隔离**与 **脱敏 JSONL 审计日志**，实现零长效静态密钥的本地远程 MCP（Model Context Protocol）接入。
 
-[0.1.5 更新日志](CHANGELOG.md) · [主要功能](#主要功能) · [系统架构](#系统架构) · [工具集设计](#工具集设计) · [安装与快速开始](#安装与快速开始) · [发行与软件升级](docs/release-updates.md) · [安全与合规边界](#安全与合规边界) · [从源码开发](#从源码开发) · [路线图](#路线图) · [赞助支持](#赞助支持)
+[0.2.0 更新日志](CHANGELOG.md) · [主要功能](#主要功能) · [系统架构](#系统架构) · [工具集设计](#工具集设计) · [安装与快速开始](#安装与快速开始) · [发行与软件升级](docs/release-updates.md) · [安全与合规边界](#安全与合规边界) · [从源码开发](#从源码开发) · [路线图](#路线图) · [赞助支持](#赞助支持)
 
 > [!NOTE]
-> Waldo 源自科幻经典中用于远程精密操控的机械手 *Waldo*。当前 `v0.1.5` 已完整实现 Streamable HTTP / Stdio 双传输、内置 OAuth 2.1 + PKCE 授权网关、请求速率限制、多工作区按客户端隔离、参考 `pi-agent` 的 10 项核心工具、审计凭据脱敏与自动轮转、基于 GPUI 的跨平台原生桌面控制台，以及经 SHA-256 校验的桌面端与 CLI 在线软件升级（支持 Linux `DEB` / `RPM` / `AppImage` / `tar.gz` 四种发行包）；高危操作交互式二次确认见[路线图](#路线图)。
+> Waldo 源自科幻经典中用于远程精密操控的机械手 *Waldo*。当前 `v0.2.0` 已完整实现 Streamable HTTP / Stdio 双传输、内置 OAuth 2.1 + PKCE 授权网关、请求速率限制、多工作区按客户端隔离、参考 `pi-agent` 的核心工具集、审计凭据脱敏与自动轮转、统一对等节点与端到端加密（E2EE）分布式网格、基于 `perch-ui` + GPUI 的跨平台原生桌面控制台、无 GUI 纯服务端发行版，以及经 SHA-256 校验的桌面端与 CLI 在线软件升级（支持 Linux `DEB` / `RPM` / `AppImage` / `tar.gz` 与跨平台 `-headless` 发行包）；高危操作交互式二次确认见[路线图](#路线图)。
 
 ![Waldo 桌面控制台总览](docs/screenshots/overview.png)
 
@@ -130,9 +130,60 @@ Waldo 原生支持两种传输模式：
 
 | 平台与架构 | 发行包与启动方式 |
 | --- | --- |
-| **Windows x64** | 解压 `waldo-*-windows-x86_64.zip` 后双击 `waldo.exe` 启动桌面端（Release 模式无黑框控制台，在终端带参数运行时自动挂载父控制台输出）。 |
-| **macOS**（Apple Silicon / Intel） | 分别下载 `waldo-*-macos-aarch64.dmg` 或 `waldo-*-macos-x86_64.dmg`，将 `Waldo.app` 拖入「应用程序」；CLI 路径为 `/Applications/Waldo.app/Contents/MacOS/waldo`。 |
-| **Linux**（`x86_64` / `ARM64`） | 提供 **DEB**（`waldo_*_amd64.deb` / `arm64.deb`）、**RPM**（`waldo-*-linux-*.rpm`）、**AppImage**（`waldo-*-linux-*.AppImage`，可执行 `--install-desktop` 注册菜单快捷方式）与便携 **`tar.gz`** 四种包，均支持应用内及 `waldo update` 在线升级。 |
+| **Windows x64**（桌面完整版） | 解压 `waldo-*-windows-x86_64.zip` 后双击 `waldo.exe` 启动桌面端（Release 模式无黑框控制台，在终端带参数运行时自动挂载父控制台输出）。 |
+| **macOS**（Apple Silicon / Intel 桌面完整版） | 分别下载 `waldo-*-macos-aarch64.dmg` 或 `waldo-*-macos-x86_64.dmg`，将 `Waldo.app` 拖入「应用程序」；CLI 路径为 `/Applications/Waldo.app/Contents/MacOS/waldo`。 |
+| **Linux**（`x86_64` / `ARM64` 桌面完整版） | 提供 **DEB**（`waldo_*_amd64.deb` / `arm64.deb`）、**RPM**（`waldo-*-linux-*.rpm`）、**AppImage**（`waldo-*-linux-*.AppImage`，可执行 `--install-desktop` 注册菜单快捷方式）与便携 **`tar.gz`** 四种包，均支持应用内及 `waldo update` 在线升级。 |
+| **无 GUI 纯服务端版（Headless）** | 提供 `waldo-*-linux-{x86_64,aarch64}-headless.tar.gz`、`waldo-*-macos-{aarch64,x86_64}-headless.tar.gz` 与 `waldo-*-windows-x86_64-headless.zip`，**零 X11 / Wayland / Fontconfig / 图形库动态链接依赖**，专为远程云服务器、容器与分布式工作节点设计（支持 `waldo update` 无头原地升级）。 |
+
+#### 无 GUI 版（Headless 纯服务端 / 工作节点）命令行快速安装
+
+在无图形界面的远程 Linux 服务器、macOS 主机（如 Mac mini 节点）、Docker 容器或 Windows Server 上，可直接通过一行在线脚本安装经 SHA-256 校验的零图形依赖预编译 `-headless` 二进制：
+
+```sh
+# 1. Linux / macOS 在线一键安装无 GUI 版（自动识别系统与 x86_64/arm64 架构、校验 SHA-256，普通用户默认安装至 ~/.local/bin，root 默认 /usr/local/bin）
+curl -fsSL https://raw.githubusercontent.com/izhimu/Waldo/main/scripts/install-headless.sh | sh
+
+# 可选参数：指定安装目录、从源码编译安装，或将已安装的无 GUI 版原地切换为 GUI 桌面完整版
+curl -fsSL https://raw.githubusercontent.com/izhimu/Waldo/main/scripts/install-headless.sh | sh -s -- --dir /usr/local/bin
+curl -fsSL https://raw.githubusercontent.com/izhimu/Waldo/main/scripts/install-headless.sh | sh -s -- --from-source
+curl -fsSL https://raw.githubusercontent.com/izhimu/Waldo/main/scripts/install-headless.sh | sh -s -- --gui
+```
+
+```powershell
+# 2. Windows (PowerShell) 一键下载安装最新预编译无 GUI 版（原生命令行子系统，安装至 ~\.local\bin\waldo.exe）
+$Tag = ((Invoke-RestMethod "https://api.github.com/repos/izhimu/Waldo/releases/latest").tag_name)
+$Ver = $Tag.TrimStart('v')
+$Dir = "$HOME\.local\bin"; New-Item -ItemType Directory -Force -Path $Dir | Out-Null
+$Zip = "$env:TEMP\waldo-headless.zip"; $Tmp = "$env:TEMP\waldo-headless"
+Invoke-WebRequest -Uri "https://github.com/izhimu/Waldo/releases/download/$Tag/waldo-$Ver-windows-x86_64-headless.zip" -OutFile $Zip
+Expand-Archive -LiteralPath $Zip -DestinationPath $Tmp -Force
+Move-Item -Force "$Tmp\waldo.exe" "$Dir\waldo.exe"
+Remove-Item -Recurse -Force $Zip, $Tmp
+& "$Dir\waldo.exe" --version
+```
+
+```sh
+# 3. 通过 Cargo 从源码安装无 GUI 版（无需安装任何 X11 / Wayland / Fontconfig / Windows SDK fxc.exe 图形依赖）
+cargo install --git https://github.com/izhimu/Waldo --no-default-features
+
+# 无 GUI 模式常用启动、对等节点（Peer Node）特性开关、远程管理与在线自升级命令：
+waldo serve                                    # 启动无头对等节点（默认启用 Streamable HTTP MCP + 管理节点）
+waldo serve --no-local-workspaces --no-management --cluster-bind 10.0.0.1:18787  # 纯 MCP 汇聚网关（隐藏本机文件、管理面委托给远程桌面端、双端口物理隔离）
+waldo serve --no-mcp --no-management --no-accept-workers  # 纯出站工作节点（0 监听端口，仅通过加密反向隧道向上游提供工作区）
+waldo node invite --grant-management --pre-approve        # 签发一次性「管理节点认领码」（供远程桌面端/CLI 认领管理权限）
+waldo node join "waldo://join/<ticket>"        # 通过出站 E2EE 反向隧道接入远程对等节点（支持穿透任意 NAT/VPN/公网）
+waldo node pending                             # 查看本机及所有受管远程 Hub 上待核验的 6 位 SAS 节点配对请求
+waldo node approve <SAS> --hub vps-mcp --ceiling workspace-write  # 跨节点远程批准新工作节点接入指定 Hub
+waldo oauth pending                            # 查看本机及所有受管远程 Hub 上待批准的 MCP OAuth 2.1 授权请求（含 6 位配对码）
+waldo oauth approve <CODE> --hub vps-mcp       # 核对 6 位配对码后跨节点远程批准 MCP OAuth 2.1 客户端接入
+waldo update --yes                             # 校验 GitHub SHA-256 摘要并原地升级无 GUI 可执行文件
+waldo update --gui --yes                       # （Linux 便携版）保留全部配置，一键原地从无 GUI 版切换为桌面 GUI 完整版
+```
+
+> [!NOTE]
+> **GUI 桌面版与无 GUI 版双向无缝兼容**：
+> - **直接安装 GUI 桌面版**：单一可执行文件已**默认内置全部无头命令**（`waldo serve`、`waldo node ...`、`waldo check`、`waldo update`）；执行无头子命令时不会初始化任何图形窗口，即使通过 SSH 无显示环境登录也可安全运行。
+> - **先装无 GUI 版，后续再装 GUI 版**：所有配置（`waldo.toml` 工作区）、`secrets.json`（OAuth 令牌与已配对的 `Ed25519` 工作节点）100% 原地复用无需重配。你既可通过 `waldo update --gui` / 在线脚本 `--gui` 原地升级为桌面版，也可直接安装系统 `DEB` / `RPM` / `AppImage` 或 macOS `Waldo.app`（即使 `$PATH` 中仍保留旧的 `~/.local/bin/waldo` 无头程序，运行 `waldo` 或 `waldo gui` 时也会自动检测并转发启动已安装的桌面端）。
 
 ### 2. 启动桌面控制台并暴露 HTTPS 隧道
 
@@ -204,6 +255,53 @@ waldo-chatgpt = ["notes"]
 
 </details>
 
+<details>
+<summary>对等节点（Peer Node）特性开关与多机异构组网（公网 VPS + 内网工作节点 + 桌面端远程管理）</summary>
+
+Waldo 采用统一的**对等节点（Peer Node）架构**：每个实例本质对等（均可持有本地工作区并主动向外建立加密反向隧道），同时支持按需独立开关两项核心能力，且**不绑定任何特定 VPN SDK**（原生兼容公网 `wss://`、局域网、WireGuard、Tailscale、ZeroTier 或企业专线）：
+
+- **MCP 服务器（`server.mcp_enabled`）**：支持远端 Streamable HTTP（`/mcp`）与本地 `stdio`（`--transport stdio`，可与后台集群管理监听并行运行）；关闭后 `/mcp` 立即下线，配合 `server.expose_local_workspaces = false` 可让公网 VPS 纯做路由汇聚而不向 AI 暴露宿主机任何目录。
+- **管理节点（`cluster.management_enabled`）**：统一管控**其他对等节点的 6 位 SAS 接入审批**与 **MCP OAuth 2.1 一次性配对码授权审批 / 令牌吊销**。支持基于 `Ed25519` 签名的**跨节点委托远程管理**：公网无头 VPS 关闭本地管理面后，内网桌面 GUI 节点只需一条出站反向隧道即可在图形界面实时弹窗审核 VPS 收到的节点接入申请与公网 MCP OAuth 授权请求（未绑定任何管理节点时新注册自动熔断锁定 `403`）。
+- **物理分端口与标准 CIDR 白名单**：通过 `cluster.cluster_bind` 可将 `/cluster/*` 节点互联端点从公网 MCP 端口剥离至内网/虚拟网卡 IP，并配合 `cluster.cluster_allow_cidrs` 实施标准 IPv4/IPv6 网段过滤。
+
+#### 典型三节点配置与配对流程
+
+1. **公网 VPS（无头版：纯 HTTP MCP 汇聚网关，0 本机工作区，双端口物理隔离）**
+   ```toml
+   [server]
+   mcp_enabled = true
+   bind = "127.0.0.1:8787"              # 由反向代理/HTTPS 暴露 /mcp 与 /oauth/*
+   expose_local_workspaces = false      # 隐藏 VPS 宿主机文件系统
+
+   [oauth]
+   enabled = true
+   public_url = "https://mcp.example.com"
+
+   [cluster]
+   enabled = true
+   node_id = "vps-mcp"
+   node_alias = "Public-VPS-MCP"
+   management_enabled = false           # 关闭本地开放审批，委托给受信任管理节点
+   accept_workers = true
+   lan_discovery = false
+   cluster_bind = "10.10.0.1:18787"     # 仅在内网/VPN 网卡监听 /cluster/tunnel（或用公网 wss://）
+   cluster_allow_cidrs = ["10.10.0.0/16", "100.64.0.0/10"]
+   ```
+   启动 `waldo serve` 后，在 VPS 终端签发一次性管理节点认领码：
+   ```sh
+   waldo node invite --grant-management --pre-approve --url ws://10.10.0.1:18787/cluster/tunnel
+   ```
+2. **个人笔记本电脑（GUI 桌面版：提供本地工作区 + 作为全局图形化管理节点）**
+   打开桌面端 **「工作节点」** 页签，确保 **「管理节点」** 已启用，粘贴上述 `waldo://join/...` 认领链接接入 VPS。此后在笔记本 GUI 的「远程受管中心」卡片即可直接为 VPS 一键复制新工作节点邀请码，并实时图形化审核内网服务器的 SAS 接入请求与云端 AI 平台发往 VPS 的 OAuth 2.1 配对请求。
+3. **内网服务器（无头版：0 监听端口的纯出站工作节点）**
+   在 `waldo.toml` 配置好代码工作区后，无需开放任何入站端口：
+   ```sh
+   waldo node join "waldo://join/<笔记本端为VPS生成的邀请码>"
+   waldo serve --no-mcp --no-management --no-accept-workers
+   ```
+
+</details>
+
 ## 安全与合规边界
 
 Waldo 严格定位于**个人或团队授权环境下的合规本地辅助工具**，使用时请遵守以下边界：
@@ -240,9 +338,9 @@ cargo check --no-default-features
 
 仓库内置与 GitHub Actions 发布流水线一致的本地打包脚本（详见 [release.yml](.github/workflows/release.yml) 与 [ci.yml](.github/workflows/ci.yml)）：
 
-- **macOS**：运行 `./packaging/macos/bundle-macos.sh`（可选传入目标三元组如 `aarch64-apple-darwin`），生成带 Retina `AppIcon.icns` 与本地 ad-hoc 签名的 `target/macos/Waldo.app`。
-- **Windows**：在 PowerShell 中运行 `.\packaging\windows\package-windows.ps1`，生成包含 `waldo.exe`、`waldo.ico`、`waldo.example.toml`、`README.md` 与 `LICENSE` 的便携包 `target/windows-dist/Waldo-<target>.zip`。
-- **Linux**：运行 `./packaging/linux/package-linux.sh`（支持默认 `tar.gz` 以及 `--deb`、`--rpm`、`--appimage` 参数），在 `target/dist/` 生成对应发行包；推送 `vMAJOR.MINOR.PATCH` 标签会触发 GitHub Actions 自动构建、验证并发布全部 11 个跨平台发行附件（详见[发行与软件升级](docs/release-updates.md)）。
+- **macOS**：运行 `./packaging/macos/bundle-macos.sh`（可选传入目标三元组如 `aarch64-apple-darwin`），生成带 Retina `AppIcon.icns` 与本地 ad-hoc 签名的 `target/macos/Waldo.app`；运行 `./packaging/macos/package-macos-headless.sh` 生成无 GUI 的 `waldo-*-macos-*-headless.tar.gz`。
+- **Windows**：在 PowerShell 中运行 `.\packaging\windows\package-windows.ps1`（传入 `-Headless` 可构建零图形依赖的原生命令行版 `Waldo-<target>-headless.zip`），生成便携包 `target/windows-dist/Waldo-<target>.zip`。
+- **Linux**：运行 `./packaging/linux/package-linux.sh`（支持默认 `tar.gz` 以及 `--deb`、`--rpm`、`--appimage`、`--headless` 参数），在 `target/dist/` 生成对应发行包；推送 `vMAJOR.MINOR.PATCH` 标签会触发 GitHub Actions 自动构建、验证并发布全部 16 个跨平台（桌面端 + 无 GUI 版）发行附件（详见[发行与软件升级](docs/release-updates.md)）。
 
 <details>
 <summary>核心技术栈</summary>

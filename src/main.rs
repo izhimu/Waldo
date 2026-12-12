@@ -4,7 +4,6 @@
 )]
 
 use anyhow::{Context, Result};
-#[cfg(not(feature = "gui"))]
 use clap::CommandFactory;
 use clap::{Parser, Subcommand, ValueEnum};
 use std::io::{IsTerminal, Write};
@@ -13,18 +12,30 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 use waldo::audit::AuditLogger;
+use waldo::cluster::{
+    ActiveInviteInfo, ClusterManager, UpstreamPhase, crypto::NodeIdentity, extract_port_from_bind,
+    protocol::{
+        LocalAdminAirlockDecisionRequest, LocalAdminInviteRequest, LocalAdminKnockDecisionRequest,
+        LocalAdminOAuthDecisionRequest, LocalAdminOAuthRevokeRequest,
+        LocalAdminRemoteHubCommandRequest, LocalAdminRevokeRequest, RemoteAdminAction,
+    },
+};
 use waldo::config::{
-    Config, PersistedSecrets, SecurityMode, TransportMode, default_user_config_path,
-    load_or_bootstrap_user_config, secrets_path_for_config, user_data_dir, write_private_file,
+    Config, InstanceLock, PersistedSecrets, SecurityMode, TransportMode, default_user_config_path,
+    load_or_bootstrap_user_config, load_readonly_user_config, secrets_path_for_config,
+    user_data_dir, write_private_file,
 };
 use waldo::file_queue::FileMutationQueue;
 use waldo::i18n::Language;
 use waldo::mcp::McpDispatcher;
-use waldo::mcp::http::{HttpState, SessionStore, serve_http};
+use waldo::mcp::http::{
+    HttpState, SessionStore, serve_cluster_http_with_shutdown, serve_http,
+    serve_mcp_only_http_with_shutdown, shutdown_signal,
+};
 use waldo::mcp::stdio::serve_stdio;
 use waldo::oauth::OAuthService;
 use waldo::tools::ToolRegistry;
-use waldo::update::{RELEASES_PAGE, UpdatePhase, Updater, format_bytes};
+use waldo::update::{EditionSwitch, RELEASES_PAGE, UpdatePhase, Updater, format_bytes};
 
 const EXAMPLE_CONFIG: &str = include_str!("../waldo.example.toml");
 
@@ -35,13 +46,17 @@ const EXAMPLE_CONFIG: &str = include_str!("../waldo.example.toml");
     about = "Compliant remote-to-local MCP server inspired by pi-agent tools"
 )]
 struct Cli {
+    /// Internal capability probe returning exit code 0 when compiled with the native GPUI desktop feature
+    #[arg(long, hide = true)]
+    has_gui: bool,
+
     /// Internal restart handoff flag waiting for the previous desktop process to exit
     #[cfg(target_os = "linux")]
     #[arg(long, hide = true)]
     after_update: bool,
 
     /// Install the Linux XDG application menu entry, icon theme files, and desktop shortcut
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "gui"))]
     #[arg(long)]
     install_desktop: bool,
 
@@ -62,19 +77,50 @@ enum CliSecurityMode {
     Full,
 }
 
+impl From<CliSecurityMode> for SecurityMode {
+    fn from(val: CliSecurityMode) -> Self {
+        match val {
+            CliSecurityMode::ReadOnly => SecurityMode::ReadOnly,
+            CliSecurityMode::WorkspaceWrite => SecurityMode::WorkspaceWrite,
+            CliSecurityMode::Full => SecurityMode::Full,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
-    /// Start the Waldo MCP server (headless CLI mode)
+    /// Start the Waldo peer node / MCP server (headless CLI mode)
     Serve {
         /// Path to TOML configuration file (defaults to user config ~/.config/waldo/waldo.toml)
         #[arg(short, long)]
         config: Option<PathBuf>,
-        /// Override transport mode
+        /// Override MCP transport mode (`http` or `stdio`)
         #[arg(long)]
         transport: Option<CliTransport>,
-        /// Override HTTP bind address (e.g. 127.0.0.1:8787)
+        /// Override MCP HTTP bind address (e.g. 127.0.0.1:8787)
         #[arg(long)]
         bind: Option<String>,
+        /// Override dedicated Cluster mesh bind address (e.g. 10.8.0.1:8788, isolated from public MCP bind)
+        #[arg(long)]
+        cluster_bind: Option<String>,
+        /// Explicitly enable the MCP Server feature
+        #[arg(long, conflicts_with = "no_mcp")]
+        mcp: bool,
+        /// Disable the MCP Server feature (run as a pure Peer Worker and/or Management Node)
+        #[arg(long, conflicts_with = "mcp")]
+        no_mcp: bool,
+        /// Explicitly enable the Management Node feature
+        #[arg(long, conflicts_with = "no_management")]
+        management: bool,
+        /// Disable the Management Node feature (lock down local enrollment approvals)
+        #[arg(long, conflicts_with = "management")]
+        no_management: bool,
+        /// Reject inbound worker node tunnel connections (outbound worker tunnels only)
+        #[arg(long)]
+        no_accept_workers: bool,
+        /// Do not expose local host workspaces to MCP clients (route exclusively to paired remote workers)
+        #[arg(long)]
+        no_local_workspaces: bool,
         /// Override security mode
         #[arg(long)]
         mode: Option<CliSecurityMode>,
@@ -85,8 +131,7 @@ enum Commands {
         #[arg(long)]
         allow_unauthenticated: bool,
     },
-    /// Launch the native GPUI desktop console for OAuth, status, audit logs, and settings
-    #[cfg(feature = "gui")]
+    /// Launch the native GPUI desktop console for OAuth, status, worker nodes, audit logs, and settings
     Gui {
         /// Path to TOML configuration file (defaults to user config ~/.config/waldo/waldo.toml)
         #[arg(short, long)]
@@ -127,7 +172,191 @@ enum Commands {
         /// Skip interactive confirmation prompt when installing an available update
         #[arg(short = 'y', long = "yes")]
         yes: bool,
+        /// Switch or upgrade a Headless portable installation to the full Desktop GUI edition
+        #[arg(long, conflicts_with = "headless")]
+        gui: bool,
+        /// Switch or upgrade a Desktop portable installation to the zero-GUI Headless edition
+        #[arg(long, conflicts_with = "gui")]
+        headless: bool,
     },
+    /// Manage distributed peer worker node identity, pairing, and upstream hubs
+    Node {
+        #[command(subcommand)]
+        action: NodeCommands,
+    },
+    /// Inspect and approve/reject/revoke MCP OAuth 2.1 authorization requests & client tokens (local or remote Hub)
+    Oauth {
+        #[command(subcommand)]
+        action: OauthCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum OauthCommands {
+    /// List pending MCP OAuth 2.1 authorization requests (on this node and any connected managed Hubs)
+    Pending {
+        /// Path to TOML configuration file
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
+    /// Approve a pending MCP OAuth 2.1 authorization request by pairing code or nonce
+    Approve {
+        /// One-time pairing code (e.g. `ABCD-1234`) or `nonce`
+        target: String,
+        /// Target remote Hub ID or alias (omit to approve on local daemon, or auto-select if on remote hub)
+        #[arg(long)]
+        hub: Option<String>,
+        /// Path to TOML configuration file
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
+    /// Reject a pending MCP OAuth 2.1 authorization request by pairing code or nonce
+    Reject {
+        /// One-time pairing code or `nonce`
+        target: String,
+        /// Target remote Hub ID or alias
+        #[arg(long)]
+        hub: Option<String>,
+        /// Path to TOML configuration file
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
+    /// List registered OAuth 2.1 clients and active token counts
+    Clients {
+        /// Path to TOML configuration file
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
+    /// Revoke active OAuth 2.1 access & refresh tokens for a client (or `--all` locally)
+    Revoke {
+        /// Client ID whose tokens should be revoked
+        client_id: Option<String>,
+        /// Revoke tokens for all clients on local daemon
+        #[arg(long)]
+        all: bool,
+        /// Target remote Hub ID or alias
+        #[arg(long)]
+        hub: Option<String>,
+        /// Path to TOML configuration file
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum NodeCommands {
+    /// Display local Ed25519 node identity, trusted worker nodes, and upstream gateways
+    Status {
+        /// Path to TOML configuration file
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
+    /// Mint a single-use `waldo://join/<ticket>` enrollment URI on a running Waldo node (or remote Hub)
+    Invite {
+        /// Path to TOML configuration file
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        /// Invite expiration TTL in seconds (30..=3600)
+        #[arg(long, default_value_t = 300)]
+        ttl: u64,
+        /// Explicit external WebSocket Gateway URL (e.g. `wss://waldo.example.com/cluster/tunnel`)
+        #[arg(long)]
+        url: Option<String>,
+        /// Authorize the joining node as a trusted remote Management Node (capable of approving OAuth & node joins)
+        #[arg(long)]
+        grant_management: bool,
+        /// Pre-approve the single-use ticket so pairing completes without an extra interactive SAS confirmation step
+        #[arg(long)]
+        pre_approve: bool,
+        /// Mint the invite remotely on a connected Hub where this node is a trusted manager
+        #[arg(long)]
+        hub: Option<String>,
+    },
+    /// List pending 6-digit SAS Node Pairing Airlocks (local and across connected managed Hubs)
+    Pending {
+        /// Path to TOML configuration file
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
+    /// Approve a pending worker node in the SAS Pairing Airlock (by 6-digit SAS code or pairing ID)
+    Approve {
+        /// 6-digit SAS code (e.g. `482910` or `"482 · 910"`) or `pairing_id`
+        target: String,
+        /// Gateway-side capability ceiling granted to this worker node
+        #[arg(long, value_enum, default_value_t = CliSecurityMode::WorkspaceWrite)]
+        ceiling: CliSecurityMode,
+        /// Also grant remote Management Node privileges to this peer
+        #[arg(long)]
+        grant_management: bool,
+        /// Approve remotely on a connected Hub ID or alias
+        #[arg(long)]
+        hub: Option<String>,
+        /// Path to TOML configuration file
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
+    /// Reject and block a pending worker node in the SAS Pairing Airlock
+    Reject {
+        /// 6-digit SAS code or `pairing_id`
+        target: String,
+        /// Reject remotely on a connected Hub ID or alias
+        #[arg(long)]
+        hub: Option<String>,
+        /// Path to TOML configuration file
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
+    /// Accept an incoming LAN pairing invitation and join that LAN Gateway as a Worker Node
+    AcceptKnock {
+        /// `knock_id` or Gateway public key fingerprint from `waldo node pending`
+        knock_id: String,
+        /// Restrict exposed local workspaces to specific IDs/aliases (repeatable; omit to expose all)
+        #[arg(long = "expose")]
+        expose: Vec<String>,
+        /// Path to TOML configuration file
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
+    /// Pair this Waldo instance as a Worker Node with a remote Gateway via `waldo://join/...`
+    Join {
+        /// Single-use `waldo://join/<ticket>` URI generated on the target Gateway
+        uri: String,
+        /// Path to TOML configuration file
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        /// Custom display alias for the upstream Gateway
+        #[arg(long)]
+        alias: Option<String>,
+        /// Restrict exposed local workspaces to specific IDs/aliases (repeatable; omit to expose all)
+        #[arg(long = "expose")]
+        expose: Vec<String>,
+    },
+    /// Remove a paired worker node or upstream gateway (live if daemon is running, or persisted on disk)
+    Revoke {
+        /// Worker `node_id` / alias or upstream gateway `id` / alias to remove
+        target: String,
+        /// Revoke a worker remotely on a connected Hub ID or alias
+        #[arg(long)]
+        hub: Option<String>,
+        /// Path to TOML configuration file
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
+}
+
+fn resolve_cli_config_and_secrets_readonly(
+    explicit_path: Option<PathBuf>,
+) -> Result<(Config, PathBuf, PersistedSecrets, bool, bool)> {
+    match explicit_path {
+        Some(path) => {
+            let mut cfg = Config::load_from_file(&path)?;
+            cfg.ensure_workspaces_populated();
+            let (secrets, secrets_existed) =
+                PersistedSecrets::load_readonly_for_config(&cfg, &path);
+            Ok((cfg, path, secrets, true, secrets_existed))
+        }
+        None => load_readonly_user_config(),
+    }
 }
 
 fn resolve_cli_config_and_secrets(
@@ -147,7 +376,11 @@ fn main() -> Result<()> {
     attach_windows_parent_console_if_cli();
     let cli = Cli::parse();
 
-    #[cfg(target_os = "linux")]
+    if cli.has_gui {
+        std::process::exit(if cfg!(feature = "gui") { 0 } else { 1 });
+    }
+
+    #[cfg(all(target_os = "linux", feature = "gui"))]
     if cli.install_desktop {
         return waldo::desktop_entry::install();
     }
@@ -156,6 +389,9 @@ fn main() -> Result<()> {
     if cli.after_update {
         waldo::update::wait_for_old_desktop()?;
     }
+
+    #[cfg(feature = "gui")]
+    let explicit_gui = matches!(cli.command, Some(Commands::Gui { .. }));
 
     #[cfg(feature = "gui")]
     let command = cli.command.unwrap_or(Commands::Gui {
@@ -168,8 +404,19 @@ fn main() -> Result<()> {
 
     #[cfg(not(feature = "gui"))]
     let Some(command) = cli.command else {
+        if let Some(gui_bin) = find_installed_gui_binary() {
+            return forward_to_installed_gui_binary(&gui_bin);
+        }
         let _ = Cli::command().print_help();
         println!();
+        match Language::detect_env() {
+            Language::ZhCn => println!(
+                "提示：当前为无 GUI 版本（Headless）。运行 `waldo serve` 启动 MCP 服务端，或使用 `waldo update --gui` / 安装桌面包切换至 GUI 完整版。"
+            ),
+            Language::EnUs => println!(
+                "Tip: Headless build active. Run `waldo serve` to start the MCP server, or `waldo update --gui` / install a Desktop package to use the GUI."
+            ),
+        }
         std::process::exit(2);
     };
 
@@ -193,7 +440,8 @@ fn main() -> Result<()> {
             Ok(())
         }
         Commands::Check { config } => {
-            let (cfg, resolved_path, secrets) = resolve_cli_config_and_secrets(config)?;
+            let (cfg, resolved_path, secrets, cfg_existed, secrets_existed) =
+                resolve_cli_config_and_secrets_readonly(config)?;
             let _registry =
                 ToolRegistry::from_config(&cfg, Arc::new(FileMutationQueue::new()))?;
             let workspaces = cfg.effective_workspaces();
@@ -222,21 +470,57 @@ fn main() -> Result<()> {
                 (Err(e), _) => format!("OAUTH NOT READY ({e})"),
                 (Ok(None), Ok(Some(_))) => "Static Bearer token ready".to_string(),
                 (Ok(None), Ok(None)) => "Unauthenticated (allowed)".to_string(),
+                (Ok(None), Err(_)) if !secrets_existed => {
+                    "Static Bearer token (will be generated on first launch)".to_string()
+                }
                 (Ok(None), Err(e)) => format!("NOT READY ({e})"),
             };
 
-            println!("Config OK: {}", resolved_path.display());
             println!(
-                "  Secrets File  : {}",
-                secrets_path_for_config(&resolved_path).display()
+                "Config OK: {}{}",
+                resolved_path.display(),
+                if cfg_existed {
+                    ""
+                } else {
+                    " (default preview; not yet created on disk)"
+                }
+            );
+            println!(
+                "  Secrets File  : {}{}",
+                secrets_path_for_config(&resolved_path).display(),
+                if secrets_existed {
+                    ""
+                } else {
+                    " (not yet created on disk)"
+                }
             );
             println!("  Data Dir      : {}", user_data_dir().display());
-            println!("  Transport     : {:?}", cfg.server.transport);
-            if cfg.server.transport == TransportMode::Http {
-                println!("  Bind          : {}", cfg.server.bind);
+            println!(
+                "  MCP Server    : enabled={} (transport={:?}, expose_local_workspaces={})",
+                cfg.server.mcp_enabled, cfg.server.transport, cfg.server.expose_local_workspaces
+            );
+            if cfg.server.mcp_enabled && cfg.server.transport == TransportMode::Http {
+                println!("  MCP Bind      : {}", cfg.server.bind);
                 println!("  Auth          : {auth_status}");
             }
-            println!("  Workspaces ({}):", workspaces.len());
+            if let Some(ref cb) = cfg.cluster.cluster_bind {
+                println!("  Cluster Bind  : {cb}");
+            }
+            if !cfg.cluster.cluster_allow_cidrs.is_empty() {
+                println!(
+                    "  Cluster CIDRs : {}",
+                    cfg.cluster.cluster_allow_cidrs.join(", ")
+                );
+            }
+            println!(
+                "  Workspaces ({}){}:",
+                workspaces.len(),
+                if cfg.server.expose_local_workspaces {
+                    ""
+                } else {
+                    " (local exposure disabled for MCP)"
+                }
+            );
             for ws in &workspaces {
                 println!(
                     "    - {} [id={}] -> {} (mode={:?}, require_git={})",
@@ -248,12 +532,43 @@ fn main() -> Result<()> {
                 );
             }
             println!("  Enabled Tools : {}", enabled.join(", "));
+            println!(
+                "  Peer Node     : {} [id={}] (enabled={}, management={}, accept_workers={}, lan_discovery={})",
+                cfg.cluster.node_alias,
+                cfg.cluster.node_id,
+                cfg.cluster.enabled,
+                cfg.cluster.management_enabled,
+                cfg.cluster.accept_workers,
+                cfg.cluster.lan_discovery
+            );
+            if !secrets.trusted_workers.is_empty() {
+                println!("  Trusted Nodes : {}", secrets.trusted_workers.len());
+            }
+            if !cfg.cluster.upstreams.is_empty() {
+                println!("  Upstreams     : {}", cfg.cluster.upstreams.len());
+            }
             if let Some(ref audit_path) = cfg.audit.log_file {
                 println!("  Audit Log     : {}", audit_path.display());
             }
             Ok(())
         }
-        Commands::Update { check, yes } => run_cli_update(check, yes),
+        Commands::Update {
+            check,
+            yes,
+            gui,
+            headless,
+        } => {
+            let edition = if gui {
+                Some(EditionSwitch::Gui)
+            } else if headless {
+                Some(EditionSwitch::Headless)
+            } else {
+                None
+            };
+            run_cli_update(check, yes, edition)
+        }
+        Commands::Node { action } => run_cli_node_command(action),
+        Commands::Oauth { action } => run_cli_oauth_command(action),
         #[cfg(feature = "gui")]
         Commands::Gui {
             config,
@@ -262,6 +577,26 @@ fn main() -> Result<()> {
             roots,
             allow_unauthenticated,
         } => {
+            #[cfg(target_os = "linux")]
+            if !has_linux_graphical_display() {
+                if !explicit_gui {
+                    let _ = Cli::command().print_help();
+                    println!();
+                    match Language::detect_env() {
+                        Language::ZhCn => println!(
+                            "未检测到图形显示环境 ($WAYLAND_DISPLAY / $DISPLAY)，已跳过打开桌面窗口；在 SSH 或无头环境下请直接运行 `waldo serve` 或 `waldo node` 子命令。"
+                        ),
+                        Language::EnUs => println!(
+                            "No graphical display detected ($WAYLAND_DISPLAY / $DISPLAY). Use `waldo serve` or `waldo node` in SSH / headless environments."
+                        ),
+                    }
+                    return Ok(());
+                }
+                anyhow::bail!(
+                    "No graphical display detected ($WAYLAND_DISPLAY / $DISPLAY unset). Use `waldo serve` to run Waldo in headless mode."
+                );
+            }
+
             let (mut cfg, resolved_path, _secrets) = resolve_cli_config_and_secrets(config)?;
             cfg.server.transport = TransportMode::Http;
             apply_overrides(&mut cfg, None, bind, mode, roots, allow_unauthenticated);
@@ -269,10 +604,46 @@ fn main() -> Result<()> {
             init_tracing(TransportMode::Http);
             waldo::gui::run_gui(cfg, Some(resolved_path))
         }
+        #[cfg(not(feature = "gui"))]
+        Commands::Gui {
+            config,
+            bind,
+            mode,
+            roots,
+            allow_unauthenticated,
+        } => {
+            let _ = (config, bind, mode, roots, allow_unauthenticated);
+            if let Some(gui_bin) = find_installed_gui_binary() {
+                return forward_to_installed_gui_binary(&gui_bin);
+            }
+            match Language::detect_env() {
+                Language::ZhCn => anyhow::bail!(
+                    "当前运行的是无 GUI 纯服务端版本（Headless），未包含桌面图形界面模块。\n\
+                     你可以随时在保留全部工作区与已配对节点配置的前提下升级/加装 GUI 桌面完整版：\n  \
+                     1. Linux 原地升级为桌面版：`waldo update --gui`\n  \
+                     2. Linux / macOS 在线脚本切换：`curl -fsSL https://raw.githubusercontent.com/izhimu/Waldo/main/scripts/install-headless.sh | sh -s -- --gui`\n  \
+                     3. 或从 GitHub Releases 安装对应平台的桌面安装包（DEB / RPM / AppImage / DMG / ZIP）：{RELEASES_PAGE}"
+                ),
+                Language::EnUs => anyhow::bail!(
+                    "This executable is the Headless (no-GUI) build of Waldo.\n\
+                     You can upgrade or install the full Desktop GUI edition anytime while keeping all existing workspaces & paired nodes:\n  \
+                     1. Linux in-place switch to GUI: `waldo update --gui`\n  \
+                     2. Linux / macOS online script: `curl -fsSL https://raw.githubusercontent.com/izhimu/Waldo/main/scripts/install-headless.sh | sh -s -- --gui`\n  \
+                     3. Or install the Desktop package (DEB / RPM / AppImage / DMG / ZIP) from {RELEASES_PAGE}"
+                ),
+            }
+        }
         Commands::Serve {
             config,
             transport,
             bind,
+            cluster_bind,
+            mcp,
+            no_mcp,
+            management,
+            no_management,
+            no_accept_workers,
+            no_local_workspaces,
             mode,
             roots,
             allow_unauthenticated,
@@ -286,6 +657,26 @@ fn main() -> Result<()> {
                 roots,
                 allow_unauthenticated,
             );
+            if let Some(cb) = cluster_bind {
+                let trimmed = cb.trim().to_string();
+                cfg.cluster.cluster_bind = (!trimmed.is_empty()).then_some(trimmed);
+            }
+            if mcp {
+                cfg.server.mcp_enabled = true;
+            } else if no_mcp {
+                cfg.server.mcp_enabled = false;
+            }
+            if management {
+                cfg.cluster.management_enabled = true;
+            } else if no_management {
+                cfg.cluster.management_enabled = false;
+            }
+            if no_accept_workers {
+                cfg.cluster.accept_workers = false;
+            }
+            if no_local_workspaces {
+                cfg.server.expose_local_workspaces = false;
+            }
             cfg.validate()?;
             init_tracing(cfg.server.transport);
 
@@ -336,54 +727,163 @@ fn apply_overrides(
     }
 }
 
-async fn run_serve(cfg: Config, config_path: PathBuf, secrets: PersistedSecrets) -> Result<()> {
+async fn run_serve(cfg: Config, config_path: PathBuf, mut secrets: PersistedSecrets) -> Result<()> {
     let enabled_tools = cfg.effective_enabled_tools();
     let registry = Arc::new(ToolRegistry::from_config(
         &cfg,
         Arc::new(FileMutationQueue::new()),
     )?);
     let audit = Arc::new(AuditLogger::from_config(&cfg.audit));
+    let (node_identity, canonical_pkcs8) =
+        NodeIdentity::from_pkcs8_b64_or_generate(secrets.node_identity_pkcs8_b64.as_deref())?;
+    if secrets.node_identity_pkcs8_b64.as_deref() != Some(canonical_pkcs8.as_str()) {
+        secrets.node_identity_pkcs8_b64 = Some(canonical_pkcs8);
+        let _ = secrets.save_to_file(&secrets_path_for_config(&config_path));
+    }
+    let node_fp = node_identity.fingerprint().to_string();
+    let cluster = ClusterManager::new(
+        &cfg,
+        Arc::new(node_identity),
+        &secrets.trusted_workers,
+        registry.clone(),
+        audit.clone(),
+    );
+    registry.attach_cluster(Arc::downgrade(&cluster));
     let dispatcher = Arc::new(McpDispatcher::new(registry, audit));
+    dispatcher.set_mcp_enabled(cfg.server.mcp_enabled);
+
+    let need_http_mcp = cfg.server.mcp_enabled && cfg.server.transport == TransportMode::Http;
+    let need_stdio_mcp = cfg.server.mcp_enabled && cfg.server.transport == TransportMode::Stdio;
+    let need_inbound_cluster = cfg.cluster.enabled
+        && (cfg.cluster.accept_workers
+            || cfg.cluster.management_enabled
+            || cfg
+                .cluster
+                .cluster_bind
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()));
 
     tracing::info!(
+        node_id = %cfg.cluster.node_id,
+        node_alias = %cfg.cluster.node_alias,
+        node_fp = %node_fp,
+        mcp_enabled = cfg.server.mcp_enabled,
+        management_enabled = cfg.cluster.management_enabled,
+        accept_workers = cfg.cluster.accept_workers,
+        expose_local_workspaces = cfg.server.expose_local_workspaces,
         workspaces = cfg.effective_workspaces().len(),
         tools = ?enabled_tools,
-        "Waldo initialized"
+        "Waldo peer node initialized"
     );
 
-    match cfg.server.transport {
-        TransportMode::Http => {
-            let oauth = match cfg.resolve_oauth_secrets_with_store(Some(&secrets))? {
-                Some((client_secret, approve_password)) => {
-                    let svc = OAuthService::new(
-                        &cfg.oauth,
-                        client_secret,
-                        approve_password,
-                        cfg.security.mode,
-                        enabled_tools.clone(),
-                    );
-                    svc.restore_persisted_clients(&secrets.oauth_clients);
-                    svc.restore_persisted_access_tokens(&secrets.oauth_access_tokens);
-                    svc.restore_persisted_refresh_tokens(&secrets.oauth_refresh_tokens);
+    // Acquire exclusive instance lock for persistent daemons (skipping pure stateless local stdio).
+    let _instance_lock = if need_http_mcp || need_inbound_cluster || !need_stdio_mcp {
+        Some(InstanceLock::acquire_for_config(&config_path)?)
+    } else {
+        None
+    };
 
-                    // Persist newly registered clients & rotated tokens (SHA-256 digests) in background
-                    let secrets_file = secrets_path_for_config(&config_path);
-                    let svc_bg = svc.clone();
-                    let primary_cid = cfg.oauth.client_id.clone();
-                    let mut rx = svc.subscribe();
-                    let mut persisted = secrets.clone();
-                    tokio::spawn(async move {
-                        loop {
-                            match rx.recv().await {
-                                Ok(()) => {
-                                    // Coalesce burst token/client mutations into a single non-blocking disk fsync.
-                                    tokio::time::sleep(Duration::from_millis(250)).await;
-                                    while matches!(
-                                        rx.try_recv(),
-                                        Ok(())
-                                            | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
-                                    ) {}
+    let shared_secrets = Arc::new(std::sync::Mutex::new(secrets.clone()));
+    if cfg.cluster.enabled {
+        let mut cluster_rx = cluster.subscribe();
+        let cluster_bg = cluster.clone();
+        let secrets_ref = shared_secrets.clone();
+        let secrets_file = secrets_path_for_config(&config_path);
+        let cfg_file = config_path.clone();
+        let mut cfg_copy = cfg.clone();
+        tokio::spawn(async move {
+            loop {
+                match cluster_rx.recv().await {
+                    Ok(()) => {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        while matches!(
+                            cluster_rx.try_recv(),
+                            Ok(())
+                                | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
+                        ) {}
+                        let next_workers = cluster_bg.export_trusted_workers();
+                        let snap_secrets = {
+                            let mut g = secrets_ref.lock().expect("secrets lock");
+                            if g.trusted_workers != next_workers {
+                                g.trusted_workers = next_workers;
+                                Some(g.clone())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(s) = snap_secrets {
+                            let p = secrets_file.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = s.save_to_file(&p);
+                            })
+                            .await;
+                        }
+                        let next_ceilings = cluster_bg.export_worker_ceilings();
+                        let next_upstreams = cluster_bg.export_upstreams();
+                        if cfg_copy.cluster.worker_ceilings != next_ceilings
+                            || cfg_copy.cluster.upstreams != next_upstreams
+                        {
+                            cfg_copy.cluster.worker_ceilings = next_ceilings.clone();
+                            cfg_copy.cluster.upstreams = next_upstreams.clone();
+                            let fallback_cfg = cfg_copy.clone();
+                            let cp = cfg_file.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let mut merged =
+                                    Config::load_from_file(&cp).unwrap_or(fallback_cfg);
+                                merged.cluster.worker_ceilings = next_ceilings;
+                                merged.cluster.upstreams = next_upstreams;
+                                let _ = merged.save_to_file(&cp);
+                            })
+                            .await;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+    }
 
+    let split_cluster_bind = cfg
+        .cluster
+        .cluster_bind
+        .as_deref()
+        .map(str::trim)
+        .filter(|b| !b.is_empty() && (!need_http_mcp || *b != cfg.server.bind.trim()))
+        .map(String::from);
+
+    if need_http_mcp {
+        let oauth = match cfg.resolve_oauth_secrets_with_store(Some(&secrets))? {
+            Some((client_secret, approve_password)) => {
+                let svc = OAuthService::new(
+                    &cfg.oauth,
+                    client_secret,
+                    approve_password,
+                    cfg.security.mode,
+                    enabled_tools.clone(),
+                );
+                svc.restore_persisted_clients(&secrets.oauth_clients);
+                svc.restore_persisted_access_tokens(&secrets.oauth_access_tokens);
+                svc.restore_persisted_refresh_tokens(&secrets.oauth_refresh_tokens);
+
+                let secrets_file = secrets_path_for_config(&config_path);
+                let svc_bg = svc.clone();
+                let primary_cid = cfg.oauth.client_id.clone();
+                let mut rx = svc.subscribe();
+                let secrets_ref = shared_secrets.clone();
+                tokio::spawn(async move {
+                    loop {
+                        match rx.recv().await {
+                            Ok(()) => {
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                                while matches!(
+                                    rx.try_recv(),
+                                    Ok(())
+                                        | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
+                                ) {}
+
+                                let snapshot = {
+                                    let mut persisted = secrets_ref.lock().expect("secrets lock");
                                     persisted.oauth_approve_password = svc_bg.approve_password();
                                     persisted.oauth_clients = svc_bg.export_persisted_clients();
                                     persisted.oauth_access_tokens =
@@ -395,44 +895,920 @@ async fn run_serve(cfg: Config, config_path: PathBuf, secrets: PersistedSecrets)
                                     {
                                         persisted.oauth_client_secret = Some(sec);
                                     }
-                                    let snapshot = persisted.clone();
-                                    let path = secrets_file.clone();
-                                    let _ = tokio::task::spawn_blocking(move || {
-                                        let _ = snapshot.save_to_file(&path);
-                                    })
-                                    .await;
-                                }
-                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                                    continue;
-                                }
-                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                                    persisted.clone()
+                                };
+                                let path = secrets_file.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    let _ = snapshot.save_to_file(&path);
+                                })
+                                .await;
                             }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
-                    });
-                    Some(svc)
-                }
-                None => None,
-            };
-            let auth_token = cfg.resolve_auth_token_with_store(Some(&secrets))?;
-            if auth_token.is_none() && oauth.is_none() {
-                tracing::warn!(
-                    "Running HTTP server WITHOUT authentication. Never expose an unauthenticated server to the public internet."
-                );
+                    }
+                });
+                Some(svc)
             }
-            let state = HttpState {
-                dispatcher,
-                auth_token,
-                oauth,
-                security_mode: cfg.security.mode,
-                sessions: SessionStore::new(),
-            };
-            serve_http(&cfg.server.bind, state).await
+            None => None,
+        };
+        cluster.attach_oauth(oauth.clone());
+        cluster.sync_background_runtime();
+
+        let auth_token = cfg.resolve_auth_token_with_store(Some(&secrets))?;
+        if auth_token.is_none() && oauth.is_none() {
+            tracing::warn!(
+                "Running HTTP server WITHOUT authentication. Never expose an unauthenticated server to the public internet."
+            );
         }
-        TransportMode::Stdio => serve_stdio(dispatcher).await,
+        let state = HttpState {
+            dispatcher,
+            auth_token,
+            oauth,
+            security_mode: cfg.security.mode,
+            sessions: SessionStore::new(),
+        };
+
+        let res = if let Some(c_bind) = split_cluster_bind.filter(|_| cfg.cluster.enabled) {
+            let (stop_tx, stop_rx1) = tokio::sync::watch::channel(false);
+            let mut stop_rx2 = stop_rx1.clone();
+            let mut stop_rx1_mut = stop_rx1;
+            tokio::spawn(async move {
+                shutdown_signal().await;
+                let _ = stop_tx.send(true);
+            });
+            let mcp_fut = serve_mcp_only_http_with_shutdown(&cfg.server.bind, state, async move {
+                let _ = stop_rx1_mut.changed().await;
+            });
+            let cluster_fut =
+                serve_cluster_http_with_shutdown(&c_bind, cluster.clone(), async move {
+                    let _ = stop_rx2.changed().await;
+                });
+            tokio::try_join!(mcp_fut, cluster_fut).map(|_| ())
+        } else {
+            serve_http(&cfg.server.bind, state).await
+        };
+        cluster.stop_background_tasks();
+        res
+    } else if need_stdio_mcp {
+        if cfg.cluster.enabled && (!cfg.cluster.upstreams.is_empty() || need_inbound_cluster) {
+            cluster.sync_background_runtime();
+        }
+        let bg_cluster_stop = if need_inbound_cluster {
+            let c_bind = split_cluster_bind.unwrap_or_else(|| cfg.server.bind.clone());
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            let cluster_srv = cluster.clone();
+            tokio::spawn(async move {
+                let _ = serve_cluster_http_with_shutdown(&c_bind, cluster_srv, async move {
+                    let _ = rx.await;
+                })
+                .await;
+            });
+            Some(tx)
+        } else {
+            None
+        };
+        let res = serve_stdio(dispatcher).await;
+        if let Some(tx) = bg_cluster_stop {
+            let _ = tx.send(());
+        }
+        cluster.stop_background_tasks();
+        res
+    } else if need_inbound_cluster {
+        cluster.sync_background_runtime();
+        let c_bind = split_cluster_bind.unwrap_or_else(|| cfg.server.bind.clone());
+        tracing::info!(
+            cluster_bind = %c_bind,
+            "MCP Server disabled; running Cluster / Management listener only"
+        );
+        let res =
+            serve_cluster_http_with_shutdown(&c_bind, cluster.clone(), shutdown_signal()).await;
+        cluster.stop_background_tasks();
+        res
+    } else {
+        cluster.sync_background_runtime();
+        tracing::info!(
+            upstreams = cfg.cluster.upstreams.len(),
+            "Running in pure outbound Peer Worker mode (0 listening TCP ports)"
+        );
+        shutdown_signal().await;
+        cluster.stop_background_tasks();
+        Ok(())
     }
 }
 
-#[cfg(windows)]
+fn run_cli_node_command(action: NodeCommands) -> Result<()> {
+    match action {
+        NodeCommands::Status { config } => {
+            let (cfg, cfg_path, secrets, _, _) = resolve_cli_config_and_secrets_readonly(config)?;
+            let fp = secrets
+                .node_identity_pkcs8_b64
+                .as_deref()
+                .and_then(|b64| NodeIdentity::from_pkcs8_b64_or_generate(Some(b64)).ok())
+                .map(|(id, _)| id.fingerprint().to_string())
+                .unwrap_or_else(|| "(generated on first launch)".to_string());
+
+            println!("Waldo Cluster Node Status ({})", cfg_path.display());
+            println!(
+                "  Local Node ID : {} (alias: '{}')",
+                cfg.cluster.node_id, cfg.cluster.node_alias
+            );
+            println!("  Ed25519 Key   : {fp}");
+            println!(
+                "  Capabilities  : mcp_enabled={} ({:?}), management={}, accept_workers={}, lan_discovery={}",
+                cfg.server.mcp_enabled,
+                cfg.server.transport,
+                cfg.cluster.management_enabled,
+                cfg.cluster.accept_workers,
+                cfg.cluster.lan_discovery
+            );
+            println!("  Trusted Peers ({}):", secrets.trusted_workers.len());
+            for tw in &secrets.trusted_workers {
+                println!(
+                    "    - {} ('{}') [{}/{}] ceiling={:?}{} fp={}",
+                    tw.node_id,
+                    tw.alias,
+                    tw.os,
+                    tw.arch,
+                    tw.max_ceiling,
+                    if tw.is_manager { " [MANAGER]" } else { "" },
+                    tw.pubkey_fp
+                );
+            }
+            println!("  Upstream Gateways ({}):", cfg.cluster.upstreams.len());
+            for up in &cfg.cluster.upstreams {
+                println!(
+                    "    - {} ('{}') -> {} [enabled={}, fp={}]",
+                    up.id, up.alias, up.url, up.enabled, up.gateway_pubkey_fp
+                );
+            }
+            Ok(())
+        }
+        NodeCommands::Join {
+            uri,
+            config,
+            alias,
+            expose,
+        } => {
+            let (mut cfg, cfg_path, mut secrets) = resolve_cli_config_and_secrets(config)?;
+            let (identity, pkcs8) = NodeIdentity::from_pkcs8_b64_or_generate(
+                secrets.node_identity_pkcs8_b64.as_deref(),
+            )?;
+            if secrets.node_identity_pkcs8_b64.as_deref() != Some(pkcs8.as_str()) {
+                secrets.node_identity_pkcs8_b64 = Some(pkcs8);
+                secrets.save_to_file(&secrets_path_for_config(&cfg_path))?;
+            }
+            cfg.cluster.enabled = true;
+            let mut runtime_cfg = cfg.clone();
+            runtime_cfg.cluster.lan_discovery = false;
+
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .context("Failed to initialize Tokio runtime")?;
+
+            rt.block_on(async move {
+                let registry = Arc::new(ToolRegistry::from_config(
+                    &runtime_cfg,
+                    Arc::new(FileMutationQueue::new()),
+                )?);
+                let audit = Arc::new(AuditLogger::from_config(&runtime_cfg.audit));
+                let cluster = ClusterManager::new(
+                    &runtime_cfg,
+                    Arc::new(identity),
+                    &secrets.trusted_workers,
+                    registry,
+                    audit,
+                );
+                let up = cluster.add_upstream_from_ticket(&uri, alias.as_deref(), expose)?;
+                println!(
+                    "Connecting to Gateway '{}' ({}) [pinned key: {}]…",
+                    up.alias, up.url, up.gateway_pubkey_fp
+                );
+
+                let mut rx = cluster.subscribe();
+                let mut printed_sas = None;
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(185);
+
+                loop {
+                    let snap = cluster.snapshot();
+                    if let Some(st) = snap.upstreams.iter().find(|u| u.id == up.id) {
+                        match &st.phase {
+                            UpstreamPhase::WaitingSasApproval { sas_code } => {
+                                if printed_sas.as_deref() != Some(sas_code.as_str()) {
+                                    printed_sas = Some(sas_code.clone());
+                                    println!("\n  ==========================================");
+                                    println!("  SAS Verification Code :  {sas_code}");
+                                    println!("  Verify and click Approve on Gateway Airlock");
+                                    println!("  ==========================================\n");
+                                }
+                            }
+                            UpstreamPhase::Connected {
+                                assigned_node_id,
+                                max_ceiling,
+                                is_manager,
+                            } => {
+                                cfg.cluster.upstreams = cluster.export_upstreams();
+                                if *is_manager {
+                                    cfg.cluster.management_enabled = true;
+                                }
+                                cfg.save_to_file(&cfg_path)?;
+                                cluster.stop_background_tasks();
+                                println!(
+                                    "Paired successfully as peer node '{}' (ceiling: {:?}{})!",
+                                    assigned_node_id,
+                                    max_ceiling,
+                                    if *is_manager {
+                                        ", Management Node privileges GRANTED"
+                                    } else {
+                                        ""
+                                    }
+                                );
+                                println!("Saved upstream configuration to {}", cfg_path.display());
+                                return Ok(());
+                            }
+                            UpstreamPhase::Disconnected { error }
+                                if error.contains("rejected")
+                                    || error.contains("pinning mismatch")
+                                    || error.contains("Invalid")
+                                    || error.contains("expired") =>
+                            {
+                                cluster.stop_background_tasks();
+                                anyhow::bail!("Node pairing failed: {error}");
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    if tokio::time::Instant::now() >= deadline {
+                        cluster.stop_background_tasks();
+                        anyhow::bail!("Timed out waiting for Gateway SAS Airlock approval");
+                    }
+                    let _ = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await;
+                }
+            })
+        }
+        NodeCommands::Invite {
+            config,
+            ttl,
+            url,
+            grant_management,
+            pre_approve,
+            hub,
+        } => {
+            let (base_url, admin_token) = resolve_local_admin_endpoint(config)?;
+            if let Some(hub_id) = hub {
+                let resp = call_local_admin_json(
+                    reqwest::Method::POST,
+                    &format!("{base_url}/cluster/local-admin/remote-hub"),
+                    &admin_token,
+                    Some(&serde_json::to_vec(&LocalAdminRemoteHubCommandRequest {
+                        upstream_id: hub_id.clone(),
+                        action: RemoteAdminAction::MintEnrollmentTicket {
+                            ttl_secs: ttl,
+                            grant_management,
+                        },
+                    })?),
+                )?;
+                let uri = resp["invite_uri"].as_str().unwrap_or("-");
+                let gw_url = resp["invite_gw_url"].as_str().unwrap_or("-");
+                println!(
+                    "Single-Use Enrollment Invite Minted on Remote Hub '{hub_id}'{} (TTL: {ttl}s)",
+                    if grant_management {
+                        " [GRANTS MANAGEMENT NODE]"
+                    } else {
+                        ""
+                    }
+                );
+                println!("  Hub URL       : {gw_url}");
+                println!("  Join Command  : waldo node join \"{uri}\"");
+                return Ok(());
+            }
+
+            let resp = call_local_admin_json(
+                reqwest::Method::POST,
+                &format!("{base_url}/cluster/local-admin/invite"),
+                &admin_token,
+                Some(&serde_json::to_vec(&LocalAdminInviteRequest {
+                    ttl_secs: ttl,
+                    gateway_ws_url: url,
+                    grant_management,
+                    pre_approve,
+                    pre_approved_ceiling: None,
+                })?),
+            )?;
+            let invite: ActiveInviteInfo = serde_json::from_value(resp)?;
+            println!(
+                "Single-Use Peer Node Enrollment Invite{} (TTL: {}s)",
+                if invite.grant_management {
+                    " [GRANTS MANAGEMENT NODE]"
+                } else {
+                    ""
+                },
+                invite.remaining_secs
+            );
+            println!("  Gateway URL   : {}", invite.gw_url);
+            println!("  Pinned Key FP : {}", invite.pubkey_fp);
+            println!("  Join Command  : waldo node join \"{}\"", invite.join_uri);
+            Ok(())
+        }
+        NodeCommands::Pending { config } => {
+            let (base_url, admin_token) = resolve_local_admin_endpoint(config)?;
+            let status = call_local_admin_json(
+                reqwest::Method::GET,
+                &format!("{base_url}/cluster/local-admin/status"),
+                &admin_token,
+                None,
+            )?;
+            let airlocks = status["pending_airlocks"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let knocks = status["pending_lan_knocks"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+
+            println!("Local Pending SAS Node Pairing Airlocks ({}):", airlocks.len());
+            for item in &airlocks {
+                let gm = if item["grant_management_requested"].as_bool() == Some(true) {
+                    " [REQUESTS MANAGER]"
+                } else {
+                    ""
+                };
+                println!(
+                    "  - SAS: [{}]  alias='{}'{} ({}/{}) addr={} fp={} id={} ({}s left)",
+                    item["sas_code"].as_str().unwrap_or("-"),
+                    item["alias"].as_str().unwrap_or("-"),
+                    gm,
+                    item["os"].as_str().unwrap_or("-"),
+                    item["arch"].as_str().unwrap_or("-"),
+                    item["remote_addr"].as_str().unwrap_or("-"),
+                    item["pubkey_fp"].as_str().unwrap_or("-"),
+                    item["pairing_id"].as_str().unwrap_or("-"),
+                    item["remaining_secs"].as_u64().unwrap_or(0),
+                );
+            }
+            if let Some(hubs) = status["managed_hubs"].as_array() {
+                for hub in hubs {
+                    let h_alias = hub["hub_alias"].as_str().unwrap_or("-");
+                    let h_id = hub["upstream_id"].as_str().unwrap_or("-");
+                    let r_airlocks = hub["pending_airlocks"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default();
+                    println!(
+                        "Remote Hub '{}' (--hub {}) Pending Node Airlocks ({}):",
+                        h_alias,
+                        h_id,
+                        r_airlocks.len()
+                    );
+                    for item in &r_airlocks {
+                        println!(
+                            "  - SAS: [{}]  alias='{}' ({}/{}) addr={} fp={} id={} ({}s left)",
+                            item["sas_code"].as_str().unwrap_or("-"),
+                            item["alias"].as_str().unwrap_or("-"),
+                            item["os"].as_str().unwrap_or("-"),
+                            item["arch"].as_str().unwrap_or("-"),
+                            item["remote_addr"].as_str().unwrap_or("-"),
+                            item["pubkey_fp"].as_str().unwrap_or("-"),
+                            item["pairing_id"].as_str().unwrap_or("-"),
+                            item["remaining_secs"].as_u64().unwrap_or(0),
+                        );
+                    }
+                }
+            }
+            println!("Pending Incoming LAN Pairing Invitations ({}):", knocks.len());
+            for item in &knocks {
+                println!(
+                    "  - knock_id={}  gateway='{}' from={} fp={} ({}s left)",
+                    item["knock_id"].as_str().unwrap_or("-"),
+                    item["gateway_alias"].as_str().unwrap_or("-"),
+                    item["sender_ip"].as_str().unwrap_or("-"),
+                    item["gw_pubkey_fp"].as_str().unwrap_or("-"),
+                    item["remaining_secs"].as_u64().unwrap_or(0),
+                );
+            }
+            Ok(())
+        }
+        NodeCommands::Approve {
+            target,
+            ceiling,
+            grant_management,
+            hub,
+            config,
+        } => {
+            let (base_url, admin_token) = resolve_local_admin_endpoint(config)?;
+            if let Some(hub_id) = hub {
+                let resp = call_local_admin_json(
+                    reqwest::Method::POST,
+                    &format!("{base_url}/cluster/local-admin/remote-hub"),
+                    &admin_token,
+                    Some(&serde_json::to_vec(&LocalAdminRemoteHubCommandRequest {
+                        upstream_id: hub_id,
+                        action: RemoteAdminAction::ApproveNodeAirlock {
+                            target: target.clone(),
+                            max_ceiling: ceiling.into(),
+                            grant_management,
+                        },
+                    })?),
+                )?;
+                println!("{}", resp["message"].as_str().unwrap_or("Approved remotely."));
+                return Ok(());
+            }
+            let resp = call_local_admin_json(
+                reqwest::Method::POST,
+                &format!("{base_url}/cluster/local-admin/airlock"),
+                &admin_token,
+                Some(&serde_json::to_vec(&LocalAdminAirlockDecisionRequest {
+                    target: target.clone(),
+                    approve: true,
+                    max_ceiling: Some(ceiling.into()),
+                    grant_management,
+                })?),
+            )?;
+            println!(
+                "Approved peer node '{}' (ceiling: {:?}{}).",
+                resp["alias"].as_str().unwrap_or(&target),
+                SecurityMode::from(ceiling),
+                if grant_management { ", MANAGER" } else { "" }
+            );
+            Ok(())
+        }
+        NodeCommands::Reject {
+            target,
+            hub,
+            config,
+        } => {
+            let (base_url, admin_token) = resolve_local_admin_endpoint(config)?;
+            if let Some(hub_id) = hub {
+                let resp = call_local_admin_json(
+                    reqwest::Method::POST,
+                    &format!("{base_url}/cluster/local-admin/remote-hub"),
+                    &admin_token,
+                    Some(&serde_json::to_vec(&LocalAdminRemoteHubCommandRequest {
+                        upstream_id: hub_id,
+                        action: RemoteAdminAction::RejectNodeAirlock {
+                            target: target.clone(),
+                        },
+                    })?),
+                )?;
+                println!("{}", resp["message"].as_str().unwrap_or("Rejected remotely."));
+                return Ok(());
+            }
+            let _ = call_local_admin_json(
+                reqwest::Method::POST,
+                &format!("{base_url}/cluster/local-admin/airlock"),
+                &admin_token,
+                Some(&serde_json::to_vec(&LocalAdminAirlockDecisionRequest {
+                    target: target.clone(),
+                    approve: false,
+                    max_ceiling: None,
+                    grant_management: false,
+                })?),
+            )?;
+            println!("Rejected pending node pairing request '{target}'.");
+            Ok(())
+        }
+        NodeCommands::AcceptKnock {
+            knock_id,
+            expose,
+            config,
+        } => {
+            let (base_url, admin_token) = resolve_local_admin_endpoint(config)?;
+            let resp = call_local_admin_json(
+                reqwest::Method::POST,
+                &format!("{base_url}/cluster/local-admin/knock"),
+                &admin_token,
+                Some(&serde_json::to_vec(&LocalAdminKnockDecisionRequest {
+                    knock_id: knock_id.clone(),
+                    accept: true,
+                    expose_workspaces: expose,
+                })?),
+            )?;
+            println!(
+                "Accepted LAN pairing invitation from Gateway '{}' — check SAS code on Gateway Airlock.",
+                resp["alias"].as_str().unwrap_or(&knock_id)
+            );
+            Ok(())
+        }
+        NodeCommands::Revoke {
+            target,
+            hub,
+            config,
+        } => {
+            if let Some(hub_id) = hub {
+                let (base_url, admin_token) = resolve_local_admin_endpoint(config)?;
+                let resp = call_local_admin_json(
+                    reqwest::Method::POST,
+                    &format!("{base_url}/cluster/local-admin/remote-hub"),
+                    &admin_token,
+                    Some(&serde_json::to_vec(&LocalAdminRemoteHubCommandRequest {
+                        upstream_id: hub_id,
+                        action: RemoteAdminAction::RevokeWorker {
+                            node_id: target.clone(),
+                        },
+                    })?),
+                )?;
+                println!("{}", resp["message"].as_str().unwrap_or("Revoked remotely."));
+                return Ok(());
+            }
+            // Try live daemon revocation first so active WebSocket tunnels close immediately
+            if let Ok((base_url, admin_token)) = resolve_local_admin_endpoint(config.clone())
+                && call_local_admin_json(
+                    reqwest::Method::POST,
+                    &format!("{base_url}/cluster/local-admin/revoke"),
+                    &admin_token,
+                    Some(&serde_json::to_vec(&LocalAdminRevokeRequest {
+                        target: target.clone(),
+                    })?),
+                )
+                .is_ok()
+            {
+                println!("Revoked '{target}' on running Waldo instance and closed active tunnel.");
+                return Ok(());
+            }
+
+            let (mut cfg, cfg_path, mut secrets) = resolve_cli_config_and_secrets(config)?;
+            let mut revoked_ids_and_aliases: Vec<String> = Vec::new();
+            let before_w = secrets.trusted_workers.len();
+            secrets.trusted_workers.retain(|w| {
+                let matched =
+                    w.node_id.eq_ignore_ascii_case(&target) || w.alias.eq_ignore_ascii_case(&target);
+                if matched {
+                    revoked_ids_and_aliases.push(w.node_id.clone());
+                    if !w.alias.is_empty() {
+                        revoked_ids_and_aliases.push(w.alias.clone());
+                    }
+                }
+                !matched
+            });
+            cfg.cluster.worker_ceilings.retain(|k, _| {
+                !k.eq_ignore_ascii_case(&target)
+                    && !revoked_ids_and_aliases
+                        .iter()
+                        .any(|r| k.eq_ignore_ascii_case(r))
+            });
+            if !revoked_ids_and_aliases.is_empty() {
+                cfg.client_workspaces.retain(|_, list| {
+                    list.retain(|entry| {
+                        let Some((np, _)) = entry.split_once('/') else {
+                            return true;
+                        };
+                        !revoked_ids_and_aliases
+                            .iter()
+                            .any(|r| np.trim().eq_ignore_ascii_case(r))
+                    });
+                    !list.is_empty()
+                });
+            }
+            let removed_worker = secrets.trusted_workers.len() != before_w;
+
+            let before_u = cfg.cluster.upstreams.len();
+            cfg.cluster.upstreams.retain(|u| {
+                !(u.id.eq_ignore_ascii_case(&target) || u.alias.eq_ignore_ascii_case(&target))
+            });
+            let removed_up = cfg.cluster.upstreams.len() != before_u;
+
+            if !removed_worker && !removed_up {
+                anyhow::bail!("No trusted worker or upstream gateway matching '{target}'");
+            }
+            if removed_worker {
+                secrets.save_to_file(&secrets_path_for_config(&cfg_path))?;
+            }
+            cfg.save_to_file(&cfg_path)?;
+            println!("Revoked '{target}' and updated configuration.");
+            Ok(())
+        }
+    }
+}
+
+fn run_cli_oauth_command(action: OauthCommands) -> Result<()> {
+    match action {
+        OauthCommands::Pending { config } => {
+            let (base_url, admin_token) = resolve_local_admin_endpoint(config)?;
+            let status = call_local_admin_json(
+                reqwest::Method::GET,
+                &format!("{base_url}/cluster/local-admin/status"),
+                &admin_token,
+                None,
+            )?;
+            let local_pending = status["pending_oauth_consents"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            println!(
+                "Local Pending MCP OAuth 2.1 Authorization Requests ({}):",
+                local_pending.len()
+            );
+            for p in &local_pending {
+                println!(
+                    "  - code=[{}]  client='{}' ({}) redirect={} scope={} ({}s left)",
+                    p["pairing_code"].as_str().unwrap_or("-"),
+                    p["client_name"]
+                        .as_str()
+                        .unwrap_or_else(|| p["client_id"].as_str().unwrap_or("-")),
+                    p["client_id"].as_str().unwrap_or("-"),
+                    p["redirect_uri"].as_str().unwrap_or("-"),
+                    p["scope"].as_str().unwrap_or("-"),
+                    p["remaining_secs"].as_u64().unwrap_or(0),
+                );
+            }
+            if let Some(hubs) = status["managed_hubs"].as_array() {
+                for hub in hubs {
+                    let h_alias = hub["hub_alias"].as_str().unwrap_or("-");
+                    let h_id = hub["upstream_id"].as_str().unwrap_or("-");
+                    let r_pending = hub["pending_oauth_consents"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default();
+                    println!(
+                        "Remote Hub '{}' (--hub {}) Pending MCP OAuth 2.1 Requests ({}):",
+                        h_alias,
+                        h_id,
+                        r_pending.len()
+                    );
+                    for p in &r_pending {
+                        println!(
+                            "  - code=[{}]  client='{}' ({}) redirect={} scope={} ({}s left)",
+                            p["pairing_code"].as_str().unwrap_or("-"),
+                            p["client_name"]
+                                .as_str()
+                                .unwrap_or_else(|| p["client_id"].as_str().unwrap_or("-")),
+                            p["client_id"].as_str().unwrap_or("-"),
+                            p["redirect_uri"].as_str().unwrap_or("-"),
+                            p["scope"].as_str().unwrap_or("-"),
+                            p["remaining_secs"].as_u64().unwrap_or(0),
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+        OauthCommands::Approve {
+            target,
+            hub,
+            config,
+        } => {
+            let (base_url, admin_token) = resolve_local_admin_endpoint(config)?;
+            if let Some(hub_id) = hub {
+                let resp = call_local_admin_json(
+                    reqwest::Method::POST,
+                    &format!("{base_url}/cluster/local-admin/remote-hub"),
+                    &admin_token,
+                    Some(&serde_json::to_vec(&LocalAdminRemoteHubCommandRequest {
+                        upstream_id: hub_id,
+                        action: RemoteAdminAction::ApproveOAuthConsent { target },
+                    })?),
+                )?;
+                println!("{}", resp["message"].as_str().unwrap_or("Approved."));
+                return Ok(());
+            }
+            if call_local_admin_json(
+                reqwest::Method::POST,
+                &format!("{base_url}/cluster/local-admin/oauth-decision"),
+                &admin_token,
+                Some(&serde_json::to_vec(&LocalAdminOAuthDecisionRequest {
+                    target: target.clone(),
+                    approve: true,
+                })?),
+            )
+            .is_ok()
+            {
+                println!("Approved local MCP OAuth 2.1 request '{target}'.");
+                return Ok(());
+            }
+            // Fallback: if exactly one connected managed Hub exists, route approval there seamlessly
+            let resp = call_local_admin_json(
+                reqwest::Method::POST,
+                &format!("{base_url}/cluster/local-admin/remote-hub"),
+                &admin_token,
+                Some(&serde_json::to_vec(&LocalAdminRemoteHubCommandRequest {
+                    upstream_id: String::new(),
+                    action: RemoteAdminAction::ApproveOAuthConsent { target },
+                })?),
+            )?;
+            println!("{}", resp["message"].as_str().unwrap_or("Approved remotely."));
+            Ok(())
+        }
+        OauthCommands::Reject {
+            target,
+            hub,
+            config,
+        } => {
+            let (base_url, admin_token) = resolve_local_admin_endpoint(config)?;
+            if let Some(hub_id) = hub {
+                let resp = call_local_admin_json(
+                    reqwest::Method::POST,
+                    &format!("{base_url}/cluster/local-admin/remote-hub"),
+                    &admin_token,
+                    Some(&serde_json::to_vec(&LocalAdminRemoteHubCommandRequest {
+                        upstream_id: hub_id,
+                        action: RemoteAdminAction::RejectOAuthConsent { target },
+                    })?),
+                )?;
+                println!("{}", resp["message"].as_str().unwrap_or("Rejected."));
+                return Ok(());
+            }
+            if call_local_admin_json(
+                reqwest::Method::POST,
+                &format!("{base_url}/cluster/local-admin/oauth-decision"),
+                &admin_token,
+                Some(&serde_json::to_vec(&LocalAdminOAuthDecisionRequest {
+                    target: target.clone(),
+                    approve: false,
+                })?),
+            )
+            .is_ok()
+            {
+                println!("Rejected local MCP OAuth 2.1 request '{target}'.");
+                return Ok(());
+            }
+            let resp = call_local_admin_json(
+                reqwest::Method::POST,
+                &format!("{base_url}/cluster/local-admin/remote-hub"),
+                &admin_token,
+                Some(&serde_json::to_vec(&LocalAdminRemoteHubCommandRequest {
+                    upstream_id: String::new(),
+                    action: RemoteAdminAction::RejectOAuthConsent { target },
+                })?),
+            )?;
+            println!("{}", resp["message"].as_str().unwrap_or("Rejected remotely."));
+            Ok(())
+        }
+        OauthCommands::Clients { config } => {
+            let (base_url, admin_token) = resolve_local_admin_endpoint(config)?;
+            let status = call_local_admin_json(
+                reqwest::Method::GET,
+                &format!("{base_url}/cluster/local-admin/status"),
+                &admin_token,
+                None,
+            )?;
+            let local_clients = status["oauth_clients"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            println!("Local OAuth 2.1 Clients ({}):", local_clients.len());
+            for c in &local_clients {
+                println!(
+                    "  - {} (dynamic={}, active_access={}, active_refresh={})",
+                    c["client_id"].as_str().unwrap_or("-"),
+                    c["is_dynamic"].as_bool().unwrap_or(false),
+                    c["active_access_tokens"].as_u64().unwrap_or(0),
+                    c["active_refresh_tokens"].as_u64().unwrap_or(0),
+                );
+            }
+            if let Some(hubs) = status["managed_hubs"].as_array() {
+                for hub in hubs {
+                    let h_alias = hub["hub_alias"].as_str().unwrap_or("-");
+                    let h_id = hub["upstream_id"].as_str().unwrap_or("-");
+                    let r_clients = hub["oauth_clients"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default();
+                    println!(
+                        "Remote Hub '{}' (--hub {}) OAuth 2.1 Clients ({}):",
+                        h_alias,
+                        h_id,
+                        r_clients.len()
+                    );
+                    for c in &r_clients {
+                        println!(
+                            "  - {} (dynamic={}, active_access={}, active_refresh={})",
+                            c["client_id"].as_str().unwrap_or("-"),
+                            c["is_dynamic"].as_bool().unwrap_or(false),
+                            c["active_access_tokens"].as_u64().unwrap_or(0),
+                            c["active_refresh_tokens"].as_u64().unwrap_or(0),
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+        OauthCommands::Revoke {
+            client_id,
+            all,
+            hub,
+            config,
+        } => {
+            let (base_url, admin_token) = resolve_local_admin_endpoint(config)?;
+            if let Some(hub_id) = hub {
+                let cid = client_id.ok_or_else(|| {
+                    anyhow::anyhow!("Specify a <CLIENT_ID> when revoking tokens on a remote Hub")
+                })?;
+                let resp = call_local_admin_json(
+                    reqwest::Method::POST,
+                    &format!("{base_url}/cluster/local-admin/remote-hub"),
+                    &admin_token,
+                    Some(&serde_json::to_vec(&LocalAdminRemoteHubCommandRequest {
+                        upstream_id: hub_id,
+                        action: RemoteAdminAction::RevokeOAuthClientTokens { client_id: cid },
+                    })?),
+                )?;
+                println!("{}", resp["message"].as_str().unwrap_or("Revoked."));
+                return Ok(());
+            }
+            let resp = call_local_admin_json(
+                reqwest::Method::POST,
+                &format!("{base_url}/cluster/local-admin/oauth-revoke"),
+                &admin_token,
+                Some(&serde_json::to_vec(&LocalAdminOAuthRevokeRequest {
+                    client_id,
+                    all,
+                })?),
+            )?;
+            println!(
+                "Revoked {} access token(s) and {} refresh token(s).",
+                resp["revoked_access"].as_u64().unwrap_or(0),
+                resp["revoked_refresh"].as_u64().unwrap_or(0),
+            );
+            Ok(())
+        }
+    }
+}
+
+fn resolve_local_admin_endpoint(explicit_config: Option<PathBuf>) -> Result<(String, String)> {
+    let (cfg, cfg_path, secrets, _, _) = resolve_cli_config_and_secrets_readonly(explicit_config)?;
+    let pkcs8_b64 = secrets.node_identity_pkcs8_b64.as_deref().ok_or_else(|| {
+        anyhow::anyhow!(
+            "No initialized node identity found for {} — start `waldo serve` or `waldo gui` first",
+            cfg_path.display()
+        )
+    })?;
+    let (identity, _) = NodeIdentity::from_pkcs8_b64_or_generate(Some(pkcs8_b64))?;
+    let bind_addr = if cfg.server.mcp_enabled && cfg.server.transport == TransportMode::Http {
+        cfg.server.bind.as_str()
+    } else {
+        cfg.cluster
+            .cluster_bind
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(cfg.server.bind.as_str())
+    };
+    let port = extract_port_from_bind(bind_addr).unwrap_or(8787);
+    let parsed_host_ip = bind_addr
+        .trim()
+        .rsplit_once(':')
+        .map(|(h, _)| h.trim().trim_start_matches('[').trim_end_matches(']'))
+        .and_then(|h| h.parse::<std::net::IpAddr>().ok());
+    let host = match parsed_host_ip {
+        Some(std::net::IpAddr::V4(v4)) if v4.is_loopback() => format!("{v4}:{port}"),
+        Some(std::net::IpAddr::V6(v6)) if v6.is_loopback() => format!("[{v6}]:{port}"),
+        Some(std::net::IpAddr::V6(_)) => format!("[::1]:{port}"),
+        _ if bind_addr.trim().starts_with('[') => format!("[::1]:{port}"),
+        _ => format!("127.0.0.1:{port}"),
+    };
+    Ok((
+        format!("http://{host}"),
+        identity.local_admin_token().to_string(),
+    ))
+}
+
+fn call_local_admin_json(
+    method: reqwest::Method,
+    url: &str,
+    admin_token: &str,
+    body: Option<&[u8]>,
+) -> Result<serde_json::Value> {
+    static LOCAL_CLIENT: std::sync::OnceLock<Option<reqwest::blocking::Client>> =
+        std::sync::OnceLock::new();
+    let client = LOCAL_CLIENT
+        .get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .no_proxy()
+                .build()
+                .ok()
+        })
+        .as_ref()
+        .context("Failed to initialize local HTTP client")?;
+    let mut req = client
+        .request(method, url)
+        .header("authorization", format!("Bearer {admin_token}"));
+    if let Some(payload) = body {
+        req = req
+            .header("content-type", "application/json")
+            .body(payload.to_vec());
+    }
+    let resp = req.send().with_context(|| {
+        format!("Could not reach running local Waldo instance at {url} (ensure `waldo serve` or `waldo gui` is running)")
+    })?;
+    let status = resp.status();
+    let resp_bytes = resp
+        .bytes()
+        .context("Failed to read response from local Waldo daemon")?;
+    let val: serde_json::Value = serde_json::from_slice(&resp_bytes)
+        .context("Invalid JSON response from local Waldo daemon")?;
+    if !status.is_success() {
+        let msg = val["error"]
+            .as_str()
+            .unwrap_or("local admin request rejected");
+        anyhow::bail!("{msg} (HTTP {status})");
+    }
+    Ok(val)
+}
+
+#[cfg(all(windows, feature = "gui"))]
 fn attach_windows_parent_console_if_cli() {
     // When compiled with `windows_subsystem = "windows"`, double-clicking `waldo.exe` opens no
     // console window. If invoked from PowerShell/cmd with CLI flags (other than piped stdio MCP),
@@ -456,7 +1832,7 @@ fn attach_windows_parent_console_if_cli() {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(all(windows, feature = "gui")))]
 fn attach_windows_parent_console_if_cli() {}
 
 fn init_tracing(transport: TransportMode) {
@@ -472,7 +1848,124 @@ fn init_tracing(transport: TransportMode) {
         .init();
 }
 
-fn run_cli_update(check_only: bool, assume_yes: bool) -> Result<()> {
+#[cfg(all(target_os = "linux", feature = "gui"))]
+fn has_linux_graphical_display() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+}
+
+/// When a user installs the Headless CLI (`~/.local/bin/waldo`) first and later installs a Desktop
+/// GUI package (`/usr/bin/waldo` via DEB/RPM, an AppImage registered in `io.waldo.mcp.desktop`,
+/// `/Applications/Waldo.app` on macOS, or Windows Program Files), detect the sibling GUI binary so
+/// `waldo` and `waldo gui` seamlessly launch the Desktop GUI without `$PATH` shadowing friction.
+#[cfg(not(feature = "gui"))]
+fn find_installed_gui_binary() -> Option<PathBuf> {
+    use std::process::{Command, Stdio};
+
+    let self_canon = std::env::current_exe()
+        .ok()
+        .and_then(|p| std::fs::canonicalize(p).ok());
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    #[cfg(target_os = "linux")]
+    {
+        candidates.push(PathBuf::from("/usr/bin/waldo"));
+        candidates.push(PathBuf::from("/usr/local/bin/waldo"));
+        let data_home = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .map(|h| h.join(".local/share"))
+            });
+        if let Some(dh) = data_home {
+            let desktop_file = dh.join("applications/io.waldo.mcp.desktop");
+            if let Ok(raw) = std::fs::read_to_string(desktop_file) {
+                for line in raw.lines() {
+                    if let Some(exec_rhs) = line.trim().strip_prefix("Exec=")
+                        && let Some(prog) = parse_desktop_exec_program(exec_rhs)
+                    {
+                        candidates.push(prog);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        candidates.push(PathBuf::from("/Applications/Waldo.app/Contents/MacOS/waldo"));
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            candidates.push(home.join("Applications/Waldo.app/Contents/MacOS/waldo"));
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        if let Some(local_app) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            candidates.push(local_app.join(r"Programs\Waldo\waldo.exe"));
+        }
+        if let Some(pf) = std::env::var_os("ProgramFiles").map(PathBuf::from) {
+            candidates.push(pf.join(r"Waldo\waldo.exe"));
+        }
+    }
+
+    for cand in candidates {
+        if !cand.is_absolute() || !cand.is_file() {
+            continue;
+        }
+        let Ok(cand_canon) = std::fs::canonicalize(&cand) else {
+            continue;
+        };
+        if self_canon.as_ref() == Some(&cand_canon) {
+            continue;
+        }
+        if Command::new(&cand)
+            .arg("--has-gui")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|st| st.success())
+        {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+#[cfg(not(feature = "gui"))]
+fn forward_to_installed_gui_binary(gui_bin: &std::path::Path) -> Result<()> {
+    eprintln!(
+        "[waldo] Launching installed Waldo Desktop GUI ({})",
+        gui_bin.display()
+    );
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = std::process::Command::new(gui_bin).args(&args).exec();
+        anyhow::bail!("Failed to exec {}: {err}", gui_bin.display());
+    }
+
+    #[cfg(not(unix))]
+    {
+        let status = std::process::Command::new(gui_bin)
+            .args(&args)
+            .status()
+            .with_context(|| format!("Failed to launch {}", gui_bin.display()))?;
+        std::process::exit(status.code().unwrap_or(1));
+    }
+}
+
+fn run_cli_update(
+    check_only: bool,
+    assume_yes: bool,
+    edition: Option<EditionSwitch>,
+) -> Result<()> {
     let lang = Language::detect_env();
     let updater = Updater::default();
     let initial = updater.snapshot();
@@ -500,7 +1993,7 @@ fn run_cli_update(check_only: bool, assume_yes: bool) -> Result<()> {
         ),
     }
 
-    updater.check()?;
+    updater.check_edition(edition)?;
     let snap = updater.snapshot();
 
     let Some(target) = snap.target_version.as_deref() else {
@@ -604,4 +2097,97 @@ fn run_cli_update(check_only: bool, assume_yes: bool) -> Result<()> {
         ),
     }
     Ok(())
+}
+
+/// Extracts the primary absolute executable path from an XDG Desktop Entry `Exec=` value,
+/// handling Desktop Entry two-stage unescaping, quoted paths with spaces, and trailing arguments.
+#[cfg(any(all(target_os = "linux", not(feature = "gui")), test))]
+fn parse_desktop_exec_program(exec_rhs: &str) -> Option<PathBuf> {
+    // Stage 1: Desktop Entry `string` value unescaping (`\\` -> `\`, `\s` -> `' '`, etc.).
+    let mut unescaped = String::with_capacity(exec_rhs.len());
+    let mut chars = exec_rhs.trim().chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('\\') => unescaped.push('\\'),
+                Some('s') => unescaped.push(' '),
+                Some('n') => unescaped.push('\n'),
+                Some('t') => unescaped.push('\t'),
+                Some('r') => unescaped.push('\r'),
+                Some(other) => {
+                    unescaped.push('\\');
+                    unescaped.push(other);
+                }
+                None => unescaped.push('\\'),
+            }
+        } else {
+            unescaped.push(ch);
+        }
+    }
+
+    // Stage 2: Extract first argument token (either double-quoted or whitespace-delimited).
+    let trimmed = unescaped.trim_start();
+    let token = if let Some(rest) = trimmed.strip_prefix('"') {
+        let mut out = String::new();
+        let mut it = rest.chars();
+        let mut closed = false;
+        while let Some(c) = it.next() {
+            if c == '"' {
+                closed = true;
+                break;
+            } else if c == '\\' {
+                if let Some(escaped) = it.next() {
+                    out.push(escaped);
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        if !closed {
+            return None;
+        }
+        out
+    } else {
+        trimmed
+            .split_ascii_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    };
+
+    let token = token.trim().replace("%%", "%");
+    if token.is_empty() || token == "/bin/sh" {
+        return None;
+    }
+    let path = PathBuf::from(token);
+    path.is_absolute().then_some(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_exec_parser_handles_quotes_args_and_rejects_relative_paths() {
+        assert_eq!(
+            parse_desktop_exec_program(r#""/home/user/Applications/Waldo.AppImage""#),
+            Some(PathBuf::from("/home/user/Applications/Waldo.AppImage"))
+        );
+        assert_eq!(
+            parse_desktop_exec_program(r#""/opt/Waldo App/waldo" gui --config /tmp/w.toml"#),
+            Some(PathBuf::from("/opt/Waldo App/waldo"))
+        );
+        assert_eq!(
+            parse_desktop_exec_program("/usr/bin/waldo %U"),
+            Some(PathBuf::from("/usr/bin/waldo"))
+        );
+        // Reject bare relative names to prevent CWD hijacking
+        assert_eq!(parse_desktop_exec_program("waldo"), None);
+        assert_eq!(parse_desktop_exec_program("./waldo"), None);
+        // Reject `/bin/sh` wrapper stub when `=` or `%` triggered shell indirection
+        assert_eq!(
+            parse_desktop_exec_program(r#"/bin/sh -c "exec \"\$1\"" waldo "/tmp/a=b/waldo""#),
+            None
+        );
+    }
 }

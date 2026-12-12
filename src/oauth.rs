@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
@@ -39,6 +39,7 @@ const MAX_DYNAMIC_CLIENTS: usize = 64;
 #[derive(Debug, Clone)]
 pub struct OAuthClientInfo {
     pub client_id: String,
+    pub client_name: Option<String>,
     pub has_secret: bool,
     pub is_dynamic: bool,
     pub redirect_uris: Option<Vec<String>>,
@@ -50,6 +51,7 @@ pub struct OAuthPendingInfo {
     pub nonce: String,
     pub pairing_code: String,
     pub client_id: String,
+    pub client_name: Option<String>,
     pub redirect_uri: String,
     pub scope: String,
     pub remaining_secs: u64,
@@ -114,6 +116,8 @@ impl OAuthPolicy {
 struct OAuthInner {
     epoch: Instant,
     last_cleanup_ms: AtomicU64,
+    enrollment_open: AtomicBool,
+    local_management_enabled: AtomicBool,
     policy: std::sync::RwLock<OAuthPolicy>,
     posture: Mutex<(SecurityMode, Vec<String>)>,
     notify_tx: broadcast::Sender<()>,
@@ -139,6 +143,7 @@ struct OAuthState {
 
 #[derive(Clone)]
 struct RegisteredClient {
+    client_name: Option<String>,
     client_secret: Option<String>,
     redirect_uris: Option<Vec<String>>,
     is_dynamic: bool,
@@ -160,7 +165,13 @@ struct PendingConsent {
     state: Option<String>,
     code_challenge: String,
     resource: Option<String>,
+    /// Visual 6-char SAS pairing code (`XXX-XXX`) shown in both the browser and authenticated
+    /// Waldo management consoles (`waldo oauth pending` / Desktop GUI). NEVER accepted by
+    /// unauthenticated `POST /oauth/authorize`!
     pairing_code: String,
+    /// Separate 60-bit CSPRNG one-time secret (`XXXX-XXXX-XXXX`) printed ONLY to local server
+    /// terminal logs (`stderr`) when local management is enabled and NEVER rendered in HTML.
+    terminal_secret: Option<String>,
     expires_at: Instant,
     failed_attempts: u8,
     resolution: ConsentResolution,
@@ -216,6 +227,7 @@ impl OAuthService {
                 state.clients.insert(
                     id.to_string(),
                     RegisteredClient {
+                        client_name: None,
                         client_secret: static_client_secret,
                         redirect_uris: None,
                         is_dynamic: false,
@@ -231,12 +243,36 @@ impl OAuthService {
             inner: Arc::new(OAuthInner {
                 epoch: Instant::now(),
                 last_cleanup_ms: AtomicU64::new(0),
+                enrollment_open: AtomicBool::new(true),
+                local_management_enabled: AtomicBool::new(true),
                 policy: std::sync::RwLock::new(OAuthPolicy::from_config(config)),
                 posture: Mutex::new((security_mode, enabled_tools)),
                 notify_tx,
                 state: std::sync::RwLock::new(state),
             }),
         }
+    }
+
+    /// Enable or lock down new OAuth 2.1 authorization requests and dynamic client registrations.
+    /// Existing approved access/refresh tokens continue functioning while locked down.
+    pub fn set_enrollment_open(&self, open: bool) {
+        self.inner.enrollment_open.store(open, Ordering::Relaxed);
+    }
+
+    pub fn is_enrollment_open(&self) -> bool {
+        self.inner.enrollment_open.load(Ordering::Relaxed)
+    }
+
+    /// Toggle whether local host terminal logs may mint and accept one-time terminal secrets on
+    /// `POST /oauth/authorize` (disabled when `cluster.management_enabled = false` on a delegated Hub).
+    pub fn set_local_management_enabled(&self, enabled: bool) {
+        self.inner
+            .local_management_enabled
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn is_local_management_enabled(&self) -> bool {
+        self.inner.local_management_enabled.load(Ordering::Relaxed)
     }
 
     pub fn update_policy(&self, config: &OAuthConfig) {
@@ -285,6 +321,7 @@ impl OAuthService {
             .clients
             .entry(cid.to_string())
             .or_insert_with(|| RegisteredClient {
+                client_name: None,
                 client_secret: secret.clone(),
                 redirect_uris: None,
                 is_dynamic: false,
@@ -305,6 +342,7 @@ impl OAuthService {
             .iter()
             .map(|(id, c)| PersistedOAuthClient {
                 client_id: id.clone(),
+                client_name: c.client_name.clone(),
                 client_secret: c.client_secret.clone(),
                 redirect_uris: c.redirect_uris.clone(),
                 is_dynamic: c.is_dynamic,
@@ -329,6 +367,7 @@ impl OAuthService {
             guard.clients.insert(
                 id.to_string(),
                 RegisteredClient {
+                    client_name: item.client_name.clone(),
                     client_secret: item.client_secret.clone(),
                     redirect_uris: item.redirect_uris.clone(),
                     is_dynamic: item.is_dynamic,
@@ -502,22 +541,44 @@ impl OAuthService {
         (revoked_a, revoked_r)
     }
 
-    /// Approve a pending authorization request directly from the local Waldo desktop console.
-    /// Mints the one-time PKCE authorization code immediately so the waiting browser page
-    /// redirects hands-free back to the AI platform without typing any static secret.
-    pub fn approve_pending_consent(&self, nonce: &str) -> bool {
+    fn find_waiting_consent_nonce(state: &OAuthState, query: &str, now: Instant) -> Option<String> {
+        let q = query.trim();
+        if q.is_empty() {
+            return None;
+        }
+        if let Some(p) = state.pending_nonces.get(q)
+            && p.expires_at > now
+            && matches!(p.resolution, ConsentResolution::Waiting)
+        {
+            return Some(q.to_string());
+        }
+        state
+            .pending_nonces
+            .iter()
+            .find(|(_, p)| {
+                p.expires_at > now
+                    && matches!(p.resolution, ConsentResolution::Waiting)
+                    && matches_pairing_code(q, &p.pairing_code)
+            })
+            .map(|(k, _)| k.clone())
+    }
+
+    /// Approve a pending authorization request directly from an authenticated local or remote Waldo
+    /// management console (matching either exact `nonce` or the 6-char `pairing_code`).
+    pub fn approve_pending_consent(&self, nonce_or_code: &str) -> bool {
         let now = Instant::now();
         let mut guard = self.inner.state.write().expect("oauth state poisoned");
         Self::cleanup_expired(&mut guard, now);
 
-        let Some(pending) = guard.pending_nonces.get(nonce).cloned() else {
+        let Some(nonce) = Self::find_waiting_consent_nonce(&guard, nonce_or_code, now) else {
             return false;
         };
-        if !matches!(pending.resolution, ConsentResolution::Waiting) {
+        let Some(pending) = guard.pending_nonces.get(&nonce).cloned() else {
             return false;
-        }
+        };
 
         let code = random_token();
+        enforce_map_cap(&mut guard.auth_codes, MAX_AUTH_CODES, |v| v.expires_at);
         guard.auth_codes.insert(
             code.clone(),
             AuthCodeRecord {
@@ -534,7 +595,7 @@ impl OAuthService {
             &[("code", &code)],
             pending.state.as_deref(),
         );
-        if let Some(slot) = guard.pending_nonces.get_mut(nonce) {
+        if let Some(slot) = guard.pending_nonces.get_mut(&nonce) {
             slot.resolution = ConsentResolution::Approved { redirect_url };
             slot.expires_at = now + Duration::from_secs(RESOLVED_POLL_GRACE_SECS);
         }
@@ -543,22 +604,24 @@ impl OAuthService {
         true
     }
 
-    /// Reject a pending authorization request from the local Waldo desktop console,
-    /// immediately redirecting the waiting browser page back with `error=access_denied`.
-    pub fn reject_pending_consent(&self, nonce: &str) -> bool {
+    /// Reject a pending authorization request from an authenticated local or remote Waldo
+    /// management console (matching either exact `nonce` or the 6-char `pairing_code`).
+    pub fn reject_pending_consent(&self, nonce_or_code: &str) -> bool {
         let now = Instant::now();
         let mut guard = self.inner.state.write().expect("oauth state poisoned");
-        let Some(slot) = guard.pending_nonces.get_mut(nonce) else {
+        Self::cleanup_expired(&mut guard, now);
+
+        let Some(nonce) = Self::find_waiting_consent_nonce(&guard, nonce_or_code, now) else {
             return false;
         };
-        if !matches!(slot.resolution, ConsentResolution::Waiting) {
+        let Some(slot) = guard.pending_nonces.get_mut(&nonce) else {
             return false;
-        }
+        };
         let redirect_url = append_query_params(
             &slot.redirect_uri,
             &[
                 ("error", "access_denied"),
-                ("error_description", "Denied on local Waldo console"),
+                ("error_description", "Denied on Waldo management console"),
             ],
             slot.state.as_deref(),
         );
@@ -603,6 +666,71 @@ impl OAuthService {
         }
     }
 
+    /// Fast $O(C + A + R)$ management summary for remote Hub sync & CLI status without cloning or
+    /// base64-encoding full `OAuthTokenInfo` vectors.
+    pub fn management_summary(&self) -> (Vec<OAuthPendingInfo>, Vec<(OAuthClientInfo, usize, usize)>) {
+        let now = Instant::now();
+        self.maybe_cleanup_expired(now);
+        let guard = self.inner.state.read().expect("oauth state poisoned");
+
+        let mut access_counts: HashMap<&str, usize> = HashMap::with_capacity(guard.clients.len());
+        for rec in guard.access_tokens.values() {
+            if rec.expires_at > now {
+                *access_counts.entry(rec.client_id.as_str()).or_insert(0) += 1;
+            }
+        }
+        let mut refresh_counts: HashMap<&str, usize> = HashMap::with_capacity(guard.clients.len());
+        for rec in guard.refresh_tokens.values() {
+            if rec.expires_at > now {
+                *refresh_counts.entry(rec.client_id.as_str()).or_insert(0) += 1;
+            }
+        }
+
+        let mut clients: Vec<(OAuthClientInfo, usize, usize)> = guard
+            .clients
+            .iter()
+            .map(|(id, c)| {
+                let a = access_counts.get(id.as_str()).copied().unwrap_or(0);
+                let r = refresh_counts.get(id.as_str()).copied().unwrap_or(0);
+                (
+                    OAuthClientInfo {
+                        client_id: id.clone(),
+                        client_name: c.client_name.clone(),
+                        has_secret: c.client_secret.is_some(),
+                        is_dynamic: c.is_dynamic,
+                        redirect_uris: c.redirect_uris.clone(),
+                        created_at: c.created_at,
+                    },
+                    a,
+                    r,
+                )
+            })
+            .collect();
+        clients.sort_by(|a, b| a.0.client_id.cmp(&b.0.client_id));
+
+        let mut pending: Vec<OAuthPendingInfo> = guard
+            .pending_nonces
+            .iter()
+            .filter(|(_, p)| p.expires_at > now && matches!(p.resolution, ConsentResolution::Waiting))
+            .map(|(nonce, p)| OAuthPendingInfo {
+                nonce: nonce.clone(),
+                pairing_code: p.pairing_code.clone(),
+                client_id: p.client_id.clone(),
+                client_name: guard
+                    .clients
+                    .get(&p.client_id)
+                    .and_then(|c| c.client_name.clone()),
+                redirect_uri: p.redirect_uri.clone(),
+                scope: p.scope.clone(),
+                remaining_secs: p.expires_at.saturating_duration_since(now).as_secs(),
+                pre_approved: false,
+            })
+            .collect();
+        pending.sort_by_key(|a| std::cmp::Reverse(a.remaining_secs));
+
+        (pending, clients)
+    }
+
     /// Return a point-in-time snapshot of clients, active tokens, and pending consents for management UIs.
     /// Uses a shared read lock on the hot path with amortized background expiration pruning.
     pub fn snapshot(&self) -> OAuthSnapshot {
@@ -615,6 +743,7 @@ impl OAuthService {
             .iter()
             .map(|(id, c)| OAuthClientInfo {
                 client_id: id.clone(),
+                client_name: c.client_name.clone(),
                 has_secret: c.client_secret.is_some(),
                 is_dynamic: c.is_dynamic,
                 redirect_uris: c.redirect_uris.clone(),
@@ -627,14 +756,21 @@ impl OAuthService {
             .pending_nonces
             .iter()
             .filter(|(_, p)| p.expires_at > now && matches!(p.resolution, ConsentResolution::Waiting))
-            .map(|(nonce, p)| OAuthPendingInfo {
-                nonce: nonce.clone(),
-                pairing_code: p.pairing_code.clone(),
-                client_id: p.client_id.clone(),
-                redirect_uri: p.redirect_uri.clone(),
-                scope: p.scope.clone(),
-                remaining_secs: p.expires_at.saturating_duration_since(now).as_secs(),
-                pre_approved: false,
+            .map(|(nonce, p)| {
+                let cname = guard
+                    .clients
+                    .get(&p.client_id)
+                    .and_then(|c| c.client_name.clone());
+                OAuthPendingInfo {
+                    nonce: nonce.clone(),
+                    pairing_code: p.pairing_code.clone(),
+                    client_id: p.client_id.clone(),
+                    client_name: cname,
+                    redirect_uri: p.redirect_uri.clone(),
+                    scope: p.scope.clone(),
+                    remaining_secs: p.expires_at.saturating_duration_since(now).as_secs(),
+                    pre_approved: false,
+                }
             })
             .collect();
         pending_consents.sort_by_key(|a| std::cmp::Reverse(a.remaining_secs));
@@ -724,6 +860,7 @@ impl OAuthService {
         guard.clients.insert(
             id,
             RegisteredClient {
+                client_name: None,
                 client_secret: secret,
                 redirect_uris: uris,
                 is_dynamic: false,
@@ -1036,6 +1173,12 @@ pub async fn authorize_get_handler(
     State(oauth): State<OAuthService>,
     Query(q): Query<AuthorizeQuery>,
 ) -> Response {
+    if !oauth.is_enrollment_open() && !oauth.has_static_approve_password() {
+        return oauth_error_html(
+            StatusCode::FORBIDDEN,
+            "New OAuth 2.1 authorization requests are locked on this node (Management Node capability is disabled and no remote Management Node is paired).",
+        );
+    }
     let now = Instant::now();
     let mut guard = oauth.inner.state.write().expect("oauth state poisoned");
     OAuthService::cleanup_expired(&mut guard, now);
@@ -1109,6 +1252,9 @@ pub async fn authorize_get_handler(
 
     let nonce = random_token();
     let pairing_code = generate_pairing_code();
+    let local_mgmt = oauth.is_local_management_enabled();
+    let has_static_pw = guard.approve_password.is_some();
+    let terminal_secret = local_mgmt.then(generate_terminal_secret);
     let scope = q.scope.unwrap_or_else(|| DEFAULT_SCOPE.to_string());
     let host_display = parsed_redirect.host_str().unwrap_or("unknown");
     let pending = PendingConsent {
@@ -1119,6 +1265,7 @@ pub async fn authorize_get_handler(
         code_challenge,
         resource: q.resource.clone(),
         pairing_code: pairing_code.clone(),
+        terminal_secret: terminal_secret.clone(),
         expires_at: now + Duration::from_secs(NONCE_TTL_SECS),
         failed_attempts: 0,
         resolution: ConsentResolution::Waiting,
@@ -1127,12 +1274,23 @@ pub async fn authorize_get_handler(
     drop(guard);
     oauth.notify_changed();
 
-    tracing::info!(
-        client_id = %q.client_id,
-        redirect_host = %host_display,
-        pairing_code = %pairing_code,
-        "OAuth 2.1 authorization pending — click '本机批准接入' in Waldo Desktop or enter the one-time pairing code"
-    );
+    if let Some(ref term_sec) = terminal_secret {
+        tracing::info!(
+            client_id = %q.client_id,
+            redirect_host = %host_display,
+            pairing_code = %pairing_code,
+            terminal_approve_token = %term_sec,
+            "OAuth 2.1 authorization pending — approve in Waldo Desktop / `waldo oauth approve {}`, or enter `terminal_approve_token` in browser CLI fallback",
+            pairing_code
+        );
+    } else {
+        tracing::info!(
+            client_id = %q.client_id,
+            redirect_host = %host_display,
+            pairing_code = %pairing_code,
+            "OAuth 2.1 authorization pending — verify pairing_code on paired Management Node to approve"
+        );
+    }
 
     let (sec_mode, tools) = oauth
         .inner
@@ -1150,6 +1308,7 @@ pub async fn authorize_get_handler(
             &scope,
             sec_mode,
             &tools,
+            local_mgmt || has_static_pw,
             None,
         ),
     )
@@ -1210,9 +1369,9 @@ pub async fn authorize_poll_handler(
         }
         Some(_) => {
             let resolved = guard.pending_nonces.remove(&q.nonce).expect("checked Some");
-            let location = match resolved.resolution {
-                ConsentResolution::Approved { redirect_url }
-                | ConsentResolution::Denied { redirect_url } => redirect_url,
+            let (decision, location) = match resolved.resolution {
+                ConsentResolution::Approved { redirect_url } => ("approved", redirect_url),
+                ConsentResolution::Denied { redirect_url } => ("denied", redirect_url),
                 ConsentResolution::Waiting => unreachable!(),
             };
             (
@@ -1220,6 +1379,7 @@ pub async fn authorize_poll_handler(
                 [("cache-control", "no-store")],
                 Json(json!({
                     "status": "redirect",
+                    "decision": decision,
                     "location": location
                 })),
             )
@@ -1281,13 +1441,22 @@ pub async fn authorize_post_handler(
     }
 
     let provided = form.password.as_deref().unwrap_or("");
-    let matched_pairing = matches_pairing_code(provided, &pending.pairing_code);
+    // SECURITY INVARIANT: `pending.pairing_code` is rendered in the public HTML page solely for
+    // visual SAS verification against an authenticated Waldo console and MUST NEVER be accepted
+    // here! Public web form submission only accepts the out-of-band `terminal_secret` (printed
+    // exclusively to local server stderr when local management is enabled) or `approve_password`.
+    let matched_terminal_secret = oauth.is_local_management_enabled()
+        && pending
+            .terminal_secret
+            .as_deref()
+            .is_some_and(|ts| matches_pairing_code(provided, ts));
+    let has_static_pw = guard.approve_password.is_some();
     let matched_static_pw = guard
         .approve_password
         .as_deref()
         .is_some_and(|pw| constant_time_eq(provided.as_bytes(), pw.as_bytes()));
 
-    if !matched_pairing && !matched_static_pw {
+    if !matched_terminal_secret && !matched_static_pw {
         let attempts = pending.failed_attempts.saturating_add(1);
         if attempts >= MAX_APPROVE_ATTEMPTS {
             drop(guard);
@@ -1299,7 +1468,7 @@ pub async fn authorize_post_handler(
             );
             return oauth_error_html(
                 StatusCode::TOO_MANY_REQUESTS,
-                "一次性配对码或确认口令连续错误次数过多，本次授权会话已失效，请从客户端重新发起连接。",
+                "终端一次性审批令牌或确认口令连续错误次数过多，本次授权会话已失效，请从客户端重新发起连接。",
             );
         }
 
@@ -1312,6 +1481,7 @@ pub async fn authorize_post_handler(
         let client_id = pending.client_id.clone();
         let scope = pending.scope.clone();
         let pairing_code = pending.pairing_code.clone();
+        let show_cli = oauth.is_local_management_enabled() || has_static_pw;
         let remaining = MAX_APPROVE_ATTEMPTS - attempts;
         guard.pending_nonces.insert(
             new_nonce.clone(),
@@ -1330,7 +1500,7 @@ pub async fn authorize_post_handler(
             .expect("posture lock poisoned")
             .clone();
         let err_msg = format!(
-            "配对码校验未通过（剩余 {remaining} 次尝试机会）。推荐直接在本地 Waldo 桌面窗口点击「本机批准接入」。"
+            "终端审批令牌校验未通过（剩余 {remaining} 次尝试机会）。注意页面展示的 6 位配对码仅用于核对，请在 Waldo 管理界面点击批准或执行 `waldo oauth approve {pairing_code}`。"
         );
         return html_response_with_security_headers(
             StatusCode::UNAUTHORIZED,
@@ -1342,6 +1512,7 @@ pub async fn authorize_post_handler(
                 &scope,
                 sec_mode,
                 &tools,
+                show_cli,
                 Some(&err_msg),
             ),
         );
@@ -1656,6 +1827,16 @@ pub async fn register_handler(
     State(oauth): State<OAuthService>,
     Json(req): Json<DynamicRegisterRequest>,
 ) -> Response {
+    if !oauth.is_enrollment_open() && !oauth.has_static_approve_password() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "access_denied",
+                "error_description": "Dynamic client registration is locked because Management Node capability is disabled on this node"
+            })),
+        )
+            .into_response();
+    }
     let allow_dynamic = oauth
         .inner
         .policy
@@ -1678,6 +1859,7 @@ pub async fn register_handler(
     }
 
     let dummy_client = RegisteredClient {
+        client_name: None,
         client_secret: None,
         redirect_uris: None,
         is_dynamic: true,
@@ -1723,6 +1905,12 @@ pub async fn register_handler(
     guard.clients.insert(
         client_id.clone(),
         RegisteredClient {
+            client_name: req
+                .client_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from),
             client_secret: client_secret.clone(),
             redirect_uris: Some(req.redirect_uris.clone()),
             is_dynamic: true,
@@ -1959,15 +2147,9 @@ fn random_token() -> String {
     BASE64_URL.encode(bytes)
 }
 
+#[inline]
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    crate::cluster::crypto::constant_time_eq_bytes(a, b)
 }
 
 fn append_query_params(base: &str, params: &[(&str, &str)], state: Option<&str>) -> String {
@@ -2060,7 +2242,7 @@ fn html_escape(input: &str) -> String {
         .replace('\'', "&#x27;")
 }
 
-/// Generate a 6-character unambiguous human-verifiable pairing code (`XXX-XXX`), e.g. `K7M-9P2`.
+/// Generate a 6-character unambiguous human-verifiable visual SAS pairing code (`XXX-XXX`), e.g. `K7M-9P2`.
 fn generate_pairing_code() -> String {
     const ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
     let mut raw = [0u8; 6];
@@ -2068,6 +2250,22 @@ fn generate_pairing_code() -> String {
     let mut out = String::with_capacity(7);
     for (idx, b) in raw.iter().enumerate() {
         if idx == 3 {
+            out.push('-');
+        }
+        out.push(ALPHABET[(b & 0x1F) as usize] as char);
+    }
+    out
+}
+
+/// Generate an independent 12-character (60-bit CSPRNG) one-time terminal secret (`XXXX-XXXX-XXXX`)
+/// printed exclusively to local server logs (`stderr`) and NEVER included in HTML responses.
+fn generate_terminal_secret() -> String {
+    const ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let mut raw = [0u8; 12];
+    rand::rng().fill_bytes(&mut raw);
+    let mut out = String::with_capacity(14);
+    for (idx, b) in raw.iter().enumerate() {
+        if idx == 4 || idx == 8 {
             out.push('-');
         }
         out.push(ALPHABET[(b & 0x1F) as usize] as char);
@@ -2098,6 +2296,7 @@ fn render_approval_page(
     scope: &str,
     mode: SecurityMode,
     tools: &[String],
+    show_cli_form: bool,
     error_msg: Option<&str>,
 ) -> String {
     let safe_nonce = html_escape(nonce);
@@ -2107,6 +2306,19 @@ fn render_approval_page(
     let safe_scope = html_escape(scope);
     let safe_tools = html_escape(&tools.join(", "));
     let details_open = if error_msg.is_some() { " open" } else { "" };
+    let cli_details_html = if show_cli_form {
+        format!(
+            r##"<details{details_open} style="margin-bottom:14px;border:1px solid rgba(255,255,255,0.08);border-radius:10px;padding:10px 12px;background:#0f0f13;">
+        <summary id="w-cli-summary" style="font-size:12.5px;color:#a1a1aa;cursor:pointer;user-select:none;">无桌面端 / 容器日志模式：输入服务端终端打印的审批令牌</summary>
+        <div style="margin-top:10px;display:flex;gap:8px;">
+          <input id="w-cli-input" type="password" name="password" placeholder="输入服务端日志中的 terminal_approve_token" style="flex:1;box-sizing:border-box;padding:9px 11px;border-radius:9px;border:1px solid rgba(255,255,255,0.14);background:#09090b;color:#fafafa;font-size:13.5px;outline:none;">
+          <button id="w-cli-submit" type="submit" name="action" value="approve" style="padding:9px 16px;border-radius:9px;border:none;background:#fafafa;color:#09090b;font-weight:600;font-size:13.5px;cursor:pointer;white-space:nowrap;">验证批准</button>
+        </div>
+      </details>"##
+        )
+    } else {
+        String::new()
+    };
     let mode_label_zh = match mode {
         SecurityMode::ReadOnly => "read-only（仅只读）",
         SecurityMode::WorkspaceWrite => "workspace-write（工作区读写）",
@@ -2152,11 +2364,11 @@ fn render_approval_page(
     </div>
     <p id="w-desc" style="margin:0 0 16px 0;font-size:13.5px;color:#a1a1aa;line-height:1.6;">请核对下方配对码与本机 Waldo 弹窗一致，在桌面端点击「<strong style="color:#fafafa;">本机批准接入</strong>」后本页将自动完成跳转。</p>
     {error_html}
-    <div style="background:#0b0b0e;border:1px solid rgba(16,185,129,0.28);border-radius:14px;padding:16px;text-align:center;margin-bottom:16px;">
+    <div id="w-code-box" style="background:#0b0b0e;border:1px solid rgba(16,185,129,0.28);border-radius:14px;padding:16px;text-align:center;margin-bottom:16px;transition:border-color 0.18s ease;">
       <div id="w-code-label" style="font-size:11.5px;color:#8e8e98;letter-spacing:0.06em;margin-bottom:6px;">本次授权动态配对码</div>
       <div style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:28px;font-weight:700;letter-spacing:0.14em;color:#fafafa;">{safe_pairing}</div>
       <div id="waldo-poll-status" style="display:inline-flex;align-items:center;gap:7px;margin-top:10px;font-size:12.5px;color:#10b981;">
-        <span style="width:8px;height:8px;border-radius:50%;background:#10b981;display:inline-block;animation:waldoPulse 1.6s infinite;"></span>
+        <span id="w-poll-dot" style="width:8px;height:8px;border-radius:50%;background:#10b981;display:inline-block;animation:waldoPulse 1.6s infinite;"></span>
         <span id="w-poll-text">正在等待本机 Waldo 确认…</span>
       </div>
     </div>
@@ -2169,22 +2381,19 @@ fn render_approval_page(
     </div>
     <form method="post" action="/oauth/authorize">
       <input type="hidden" name="nonce" value="{safe_nonce}">
-      <details{details_open} style="margin-bottom:14px;border:1px solid rgba(255,255,255,0.08);border-radius:10px;padding:10px 12px;background:#0f0f13;">
-        <summary id="w-cli-summary" style="font-size:12.5px;color:#a1a1aa;cursor:pointer;user-select:none;">无桌面端 / SSH 命令行模式：输入终端一次性配对码</summary>
-        <div style="margin-top:10px;display:flex;gap:8px;">
-          <input id="w-cli-input" type="password" name="password" placeholder="输入终端打印的配对码" style="flex:1;box-sizing:border-box;padding:9px 11px;border-radius:9px;border:1px solid rgba(255,255,255,0.14);background:#09090b;color:#fafafa;font-size:13.5px;outline:none;">
-          <button id="w-cli-submit" type="submit" name="action" value="approve" style="padding:9px 16px;border-radius:9px;border:none;background:#fafafa;color:#09090b;font-weight:600;font-size:13.5px;cursor:pointer;white-space:nowrap;">验证批准</button>
-        </div>
-      </details>
+      {cli_details_html}
       <button id="w-deny-btn" type="submit" name="action" value="deny" formnovalidate style="width:100%;padding:10px;border-radius:10px;border:1px solid rgba(255,255,255,0.14);background:transparent;color:#d4d4d8;font-size:13.5px;cursor:pointer;">拒绝此次接入</button>
     </form>
   </div>
   <script>
     (function() {{
       const nonce = "{safe_nonce}";
+      const codeBoxEl = document.getElementById("w-code-box");
       const statusEl = document.getElementById("waldo-poll-status");
+      const dotEl = document.getElementById("w-poll-dot");
       const pollTextEl = document.getElementById("w-poll-text");
       const langBtn = document.getElementById("w-lang-btn");
+      const denyBtn = document.getElementById("w-deny-btn");
       let lang = "zh";
       try {{
         const saved = localStorage.getItem("waldo_oauth_lang");
@@ -2199,14 +2408,16 @@ fn render_approval_page(
           codeLabel: "本次授权动态配对码",
           waiting: "正在等待本机 Waldo 确认…",
           approved: "已在本机批准，正在跳转回客户端…",
+          denied: "已在本机拒绝此次接入，正在返回客户端…",
+          webDenied: "已拒绝此次接入，正在返回客户端…",
           expired: "授权会话已过期，请从 AI 客户端重新发起连接",
           client: "客户端 ID：",
           host: "回调域名：",
           scope: "权限范围：",
           mode: "安全模式：",
           tools: "开放工具：",
-          cliSummary: "无桌面端 / SSH 命令行模式：输入终端一次性配对码",
-          cliPlaceholder: "输入终端打印的配对码",
+          cliSummary: "无桌面端 / 容器日志模式：输入服务端终端打印的审批令牌",
+          cliPlaceholder: "输入服务端日志中的 terminal_approve_token",
           cliSubmit: "验证批准",
           deny: "拒绝此次接入"
         }},
@@ -2217,19 +2428,36 @@ fn render_approval_page(
           codeLabel: "ONE-TIME PAIRING CODE",
           waiting: "Waiting for local Waldo confirmation…",
           approved: "Approved locally — redirecting back to client…",
+          denied: "Denied on local Waldo — returning to client…",
+          webDenied: "Authorization denied — returning to client…",
           expired: "Authorization session expired. Please reconnect from your AI client.",
           client: "Client ID: ",
           host: "Callback Host: ",
           scope: "Scope: ",
           mode: "Security Mode: ",
           tools: "Enabled Tools: ",
-          cliSummary: "Headless / SSH CLI mode: enter terminal one-time pairing code",
-          cliPlaceholder: "Enter pairing code printed in terminal",
+          cliSummary: "Headless / container log mode: enter server terminal approval token",
+          cliPlaceholder: "Enter terminal_approve_token from server logs",
           cliSubmit: "Verify & Approve",
           deny: "Deny This Request"
         }}
       }};
       let stateKind = "waiting";
+      function setVisualTone(isError) {{
+        if (isError) {{
+          if (statusEl) statusEl.style.color = "#ef4444";
+          if (dotEl) {{ dotEl.style.background = "#ef4444"; dotEl.style.animation = "none"; }}
+          if (codeBoxEl) codeBoxEl.style.borderColor = "rgba(239,68,68,0.38)";
+        }} else {{
+          if (dotEl) dotEl.style.animation = "none";
+        }}
+      }}
+      function lockActions() {{
+        ["w-deny-btn", "w-cli-submit", "w-cli-input"].forEach(function(id) {{
+          const el = document.getElementById(id);
+          if (el) {{ el.disabled = true; el.style.opacity = "0.45"; el.style.cursor = "not-allowed"; }}
+        }});
+      }}
       function applyLang() {{
         const t = copy[lang];
         document.documentElement.lang = lang === "en" ? "en" : "zh-CN";
@@ -2262,6 +2490,27 @@ fn render_approval_page(
       }}
       applyLang();
       let stopped = false;
+      let denyTimer = null;
+      if (denyBtn) {{
+        denyBtn.addEventListener("click", function() {{
+          stopped = true;
+          stateKind = "webDenied";
+          setVisualTone(true);
+          if (pollTextEl) pollTextEl.textContent = copy[lang].webDenied;
+          if (denyTimer) clearTimeout(denyTimer);
+          denyTimer = setTimeout(function() {{
+            if (stateKind === "webDenied") {{
+              stopped = false;
+              stateKind = "waiting";
+              if (statusEl) statusEl.style.color = "#10b981";
+              if (dotEl) {{ dotEl.style.background = "#10b981"; dotEl.style.animation = "waldoPulse 1.6s infinite"; }}
+              if (codeBoxEl) codeBoxEl.style.borderColor = "rgba(16,185,129,0.28)";
+              if (pollTextEl) pollTextEl.textContent = copy[lang].waiting;
+              poll();
+            }}
+          }}, 6000);
+        }});
+      }}
       async function poll() {{
         if (stopped) return;
         try {{
@@ -2270,15 +2519,24 @@ fn render_approval_page(
             const data = await res.json();
             if (data.status === "redirect" && data.location) {{
               stopped = true;
-              stateKind = "approved";
-              if (pollTextEl) pollTextEl.textContent = copy[lang].approved;
+              const isDenied = data.decision
+                ? data.decision === "denied"
+                : (function() {{
+                    try {{ return new URL(data.location, window.location.origin).searchParams.has("error"); }}
+                    catch (_) {{ return false; }}
+                  }})();
+              stateKind = isDenied ? "denied" : "approved";
+              setVisualTone(isDenied);
+              lockActions();
+              if (pollTextEl) pollTextEl.textContent = copy[lang][stateKind];
               window.location.replace(data.location);
               return;
             }}
             if (data.status === "expired") {{
               stopped = true;
               stateKind = "expired";
-              if (statusEl) statusEl.style.color = '#ef4444';
+              setVisualTone(true);
+              lockActions();
               if (pollTextEl) pollTextEl.textContent = copy[lang].expired;
               return;
             }}

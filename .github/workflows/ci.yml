@@ -44,5 +44,5 @@ jobs:
         run: rustup update stable --no-self-update
       - name: Run unit and integration tests
         run: cargo test
-      - name: Verify headless CLI build (--no-default-features)
-        run: cargo check --no-default-features
+      - name: Verify headless CLI build & tests (--no-default-features)
+        run: cargo test --no-default-features
