@@ -4,6 +4,7 @@
 )]
 
 use anyhow::{Context, Result};
+#[cfg(any(not(feature = "gui"), target_os = "linux"))]
 use clap::CommandFactory;
 use clap::{Parser, Subcommand, ValueEnum};
 use std::io::{IsTerminal, Write};
@@ -390,7 +391,7 @@ fn main() -> Result<()> {
         waldo::update::wait_for_old_desktop()?;
     }
 
-    #[cfg(feature = "gui")]
+    #[cfg(all(feature = "gui", target_os = "linux"))]
     let explicit_gui = matches!(cli.command, Some(Commands::Gui { .. }));
 
     #[cfg(feature = "gui")]
@@ -2101,7 +2102,7 @@ fn run_cli_update(
 
 /// Extracts the primary absolute executable path from an XDG Desktop Entry `Exec=` value,
 /// handling Desktop Entry two-stage unescaping, quoted paths with spaces, and trailing arguments.
-#[cfg(any(all(target_os = "linux", not(feature = "gui")), test))]
+#[cfg(all(target_os = "linux", any(not(feature = "gui"), test)))]
 fn parse_desktop_exec_program(exec_rhs: &str) -> Option<PathBuf> {
     // Stage 1: Desktop Entry `string` value unescaping (`\\` -> `\`, `\s` -> `' '`, etc.).
     let mut unescaped = String::with_capacity(exec_rhs.len());
@@ -2163,7 +2164,7 @@ fn parse_desktop_exec_program(exec_rhs: &str) -> Option<PathBuf> {
     path.is_absolute().then_some(path)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 

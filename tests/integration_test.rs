@@ -2709,14 +2709,15 @@ async fn distributed_worker_node_e2ee_sas_airlock_multi_node_mcp_routing_and_sec
         "from-local-gateway\n"
     );
 
-    // 9. Gateway Capability Ceiling blocks `bash` (`WorkspaceWrite` ceiling < Worker's `Full`), then allows when raised!
+    // 9. Gateway Capability Ceiling blocks shell execution (`WorkspaceWrite` ceiling < Worker's `Full`), then allows when raised!
+    let shell_tool = if cfg!(windows) { "powershell" } else { "bash" };
     let (_, ceiling_blocked) = mcp_call(
         Some(&sid),
         json!({
             "jsonrpc": "2.0",
             "id": 9,
             "method": "tools/call",
-            "params": { "name": "bash", "arguments": { "command": "echo remote-shell-ok" } }
+            "params": { "name": shell_tool, "arguments": { "command": "echo remote-shell-ok" } }
         }),
     )
     .await;
@@ -2729,7 +2730,7 @@ async fn distributed_worker_node_e2ee_sas_airlock_multi_node_mcp_routing_and_sec
             "jsonrpc": "2.0",
             "id": 10,
             "method": "tools/call",
-            "params": { "name": "bash", "arguments": { "command": "echo remote-shell-ok" } }
+            "params": { "name": shell_tool, "arguments": { "command": "echo remote-shell-ok" } }
         }),
     )
     .await;
@@ -3105,11 +3106,12 @@ async fn worker_node_lan_knock_ssrf_local_admin_auth_alias_expose_and_per_ip_rat
         .unwrap();
     assert_eq!(forged_out.audit_status, "denied");
 
-    // Verify directly forging a `bash` tunnel RPC on `shared-repo` (which is ReadOnly on Worker, even though Gateway ceiling is Full!) is blocked locally by Worker!
+    // Verify directly forging a shell tunnel RPC on `shared-repo` (which is ReadOnly on Worker, even though Gateway ceiling is Full!) is blocked locally by Worker!
+    let shell_tool = if cfg!(windows) { "powershell" } else { "bash" };
     let (forged_bash, _) = gw_cluster
         .call_remote_tool(
             "worker-two",
-            "bash",
+            shell_tool,
             json!({
                 "workspace": "shared-repo",
                 "command": "echo should-not-run"
