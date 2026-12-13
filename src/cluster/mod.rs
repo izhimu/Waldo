@@ -53,7 +53,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::Message as TungMessage;
@@ -271,7 +271,9 @@ pub enum PeerConnectionPhase {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerCapabilitiesSnapshot {
-    pub mcp_enabled: bool,
+    pub mcp_http_enabled: bool,
+    pub mcp_stdio_enabled: bool,
+    pub supports_split_mcp: bool,
     pub oauth_enabled: bool,
     pub expose_local_workspaces: bool,
     pub management_enabled: bool,
@@ -302,7 +304,8 @@ pub struct PeerMeshNodeSnapshot {
 #[derive(Debug, Clone)]
 pub struct ClusterSnapshot {
     pub enabled: bool,
-    pub mcp_enabled: bool,
+    pub mcp_http_enabled: bool,
+    pub mcp_stdio_enabled: bool,
     pub expose_local_workspaces: bool,
     pub management_enabled: bool,
     pub local_node_id: String,
@@ -367,6 +370,7 @@ pub struct ClusterManager {
     identity: Arc<NodeIdentity>,
     local_registry: Arc<ToolRegistry>,
     local_audit: Arc<AuditLogger>,
+    dispatcher: RwLock<Weak<crate::mcp::McpDispatcher>>,
     oauth: RwLock<Option<OAuthService>>,
     oauth_bridge_gen: AtomicU64,
     mcp_auth_ready: AtomicBool,
@@ -427,6 +431,7 @@ impl ClusterManager {
             identity,
             local_registry,
             local_audit,
+            dispatcher: RwLock::new(Weak::new()),
             oauth: RwLock::new(None),
             oauth_bridge_gen: AtomicU64::new(0),
             mcp_auth_ready: AtomicBool::new(true),
@@ -461,6 +466,17 @@ impl ClusterManager {
             discovery: Mutex::new(None),
             notify_tx,
         })
+    }
+
+    pub fn attach_dispatcher(&self, dispatcher: Weak<crate::mcp::McpDispatcher>) {
+        *self.dispatcher.write().expect("cluster dispatcher lock") = dispatcher;
+    }
+
+    pub fn dispatcher(&self) -> Option<Arc<crate::mcp::McpDispatcher>> {
+        self.dispatcher
+            .read()
+            .expect("cluster dispatcher lock")
+            .upgrade()
     }
 
     /// Attach or update the node's `OAuthService` so pending OAuth 2.1 authorization requests and
@@ -629,25 +645,49 @@ impl ClusterManager {
         self.config.read().expect("cluster config lock").clone()
     }
 
-    pub fn mcp_enabled(&self) -> bool {
+    pub fn mcp_http_enabled(&self) -> bool {
         self.config
             .read()
             .expect("cluster config lock")
             .server
-            .mcp_enabled
+            .mcp_http_enabled
+    }
+
+    pub fn mcp_stdio_enabled(&self) -> bool {
+        self.config
+            .read()
+            .expect("cluster config lock")
+            .server
+            .mcp_stdio_enabled
     }
 
     pub fn set_mcp_auth_ready(&self, ready: bool) {
         self.mcp_auth_ready.store(ready, Ordering::Relaxed);
     }
 
-    pub fn set_mcp_enabled_runtime(&self, enabled: bool) {
+    pub fn set_mcp_http_enabled_runtime(&self, enabled: bool) {
         let changed = {
             let mut cfg = self.config.write().expect("cluster config lock");
-            if cfg.server.mcp_enabled == enabled {
+            if cfg.server.mcp_http_enabled == enabled {
                 false
             } else {
-                cfg.server.mcp_enabled = enabled;
+                cfg.server.mcp_http_enabled = enabled;
+                true
+            }
+        };
+        if changed {
+            self.push_management_sync_to_managers();
+            self.notify_changed();
+        }
+    }
+
+    pub fn set_mcp_stdio_enabled_runtime(&self, enabled: bool) {
+        let changed = {
+            let mut cfg = self.config.write().expect("cluster config lock");
+            if cfg.server.mcp_stdio_enabled == enabled {
+                false
+            } else {
+                cfg.server.mcp_stdio_enabled = enabled;
                 true
             }
         };
@@ -1937,7 +1977,8 @@ impl ClusterManager {
 
         ClusterSnapshot {
             enabled: cfg.cluster.enabled,
-            mcp_enabled: cfg.server.mcp_enabled,
+            mcp_http_enabled: cfg.server.mcp_http_enabled,
+            mcp_stdio_enabled: cfg.server.mcp_stdio_enabled,
             expose_local_workspaces: cfg.server.expose_local_workspaces,
             management_enabled: cfg.cluster.management_enabled,
             local_node_id: cfg.cluster.node_id,
@@ -1966,7 +2007,8 @@ impl ClusterManager {
         let (
             hub_node_id,
             hub_alias,
-            mcp_enabled,
+            mcp_http_enabled,
+            mcp_stdio_enabled,
             expose_local_workspaces,
             management_enabled,
             lan_discovery,
@@ -1978,7 +2020,8 @@ impl ClusterManager {
             (
                 cfg.cluster.node_id.clone(),
                 cfg.cluster.node_alias.clone(),
-                cfg.server.mcp_enabled,
+                cfg.server.mcp_http_enabled,
+                cfg.server.mcp_stdio_enabled,
                 cfg.server.expose_local_workspaces,
                 cfg.cluster.management_enabled,
                 cfg.cluster.lan_discovery,
@@ -2089,7 +2132,9 @@ impl ClusterManager {
             hub_node_id,
             hub_alias,
             hub_pubkey_fp: self.identity.fingerprint().to_string(),
-            mcp_enabled,
+            mcp_enabled: mcp_http_enabled,
+            mcp_http_enabled: Some(mcp_http_enabled),
+            mcp_stdio_enabled: Some(mcp_stdio_enabled),
             oauth_enabled,
             expose_local_workspaces,
             management_enabled,
@@ -2514,10 +2559,46 @@ impl ClusterManager {
                     );
                 }
                 match self.apply_remote_config_update(|cfg| {
-                    cfg.server.mcp_enabled = enabled;
+                    cfg.server.set_all_mcp_enabled(enabled);
                     Ok(())
                 }) {
                     Ok(_) => mk_resp(true, format!("MCP service set to {enabled}"), None, None),
+                    Err(err) => mk_resp(false, err.to_string(), None, None),
+                }
+            }
+            RemoteAdminAction::SetMcpHttpEnabled { enabled } => {
+                if enabled && !self.mcp_auth_ready.load(Ordering::Relaxed) {
+                    return mk_resp(
+                        false,
+                        "HTTP MCP authentication is not configured on this node".to_string(),
+                        None,
+                        None,
+                    );
+                }
+                match self.apply_remote_config_update(|cfg| {
+                    cfg.server.mcp_http_enabled = enabled;
+                    Ok(())
+                }) {
+                    Ok(_) => mk_resp(
+                        true,
+                        format!("HTTP MCP service set to {enabled}"),
+                        None,
+                        None,
+                    ),
+                    Err(err) => mk_resp(false, err.to_string(), None, None),
+                }
+            }
+            RemoteAdminAction::SetMcpStdioEnabled { enabled } => {
+                match self.apply_remote_config_update(|cfg| {
+                    cfg.server.mcp_stdio_enabled = enabled;
+                    Ok(())
+                }) {
+                    Ok(_) => mk_resp(
+                        true,
+                        format!("Stdio MCP service set to {enabled}"),
+                        None,
+                        None,
+                    ),
                     Err(err) => mk_resp(false, err.to_string(), None, None),
                 }
             }
@@ -5520,7 +5601,9 @@ pub async fn cluster_local_admin_status_handler(
             "local_node_id": snap.local_node_id,
             "local_node_alias": snap.local_node_alias,
             "local_pubkey_fp": snap.local_pubkey_fp,
-            "mcp_enabled": snap.mcp_enabled,
+            "mcp_enabled": snap.mcp_http_enabled || snap.mcp_stdio_enabled,
+            "mcp_http_enabled": snap.mcp_http_enabled,
+            "mcp_stdio_enabled": snap.mcp_stdio_enabled,
             "management_enabled": snap.management_enabled,
             "expose_local_workspaces": snap.expose_local_workspaces,
             "active_invite": snap.active_invite,
@@ -5536,6 +5619,115 @@ pub async fn cluster_local_admin_status_handler(
         })),
     )
         .into_response()
+}
+
+pub async fn cluster_local_admin_stdio_mcp_post_handler(
+    State(cluster): State<Arc<ClusterManager>>,
+    headers: HeaderMap,
+    req: axum::extract::Request,
+) -> Response {
+    let conn = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(a)| *a);
+    if let Err((code, msg)) = verify_local_admin_auth(&cluster, &headers, conn) {
+        return (code, Json(json!({ "error": msg }))).into_response();
+    }
+    let session_id = headers
+        .get("x-waldo-stdio-session")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .unwrap_or("stdio")
+        .to_string();
+
+    let bytes =
+        match axum::body::to_bytes(req.into_body(), crate::mcp::http::MAX_MCP_BODY_BYTES).await {
+            Ok(b) => b,
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(crate::mcp::JsonRpcResponse::err(
+                        Value::Null,
+                        -32600,
+                        "Invalid Request: body exceeded maximum size",
+                    )),
+                )
+                    .into_response();
+            }
+        };
+
+    let rpc_req: crate::mcp::JsonRpcRequest = match serde_json::from_slice(&bytes) {
+        Ok(r) => r,
+        Err(err) => {
+            return (
+                StatusCode::OK,
+                Json(crate::mcp::JsonRpcResponse::err(
+                    Value::Null,
+                    -32700,
+                    format!("Parse error: {err}"),
+                )),
+            )
+                .into_response();
+        }
+    };
+
+    if !cluster.mcp_stdio_enabled() {
+        return match rpc_req.id {
+            Some(id) => (
+                StatusCode::OK,
+                Json(crate::mcp::JsonRpcResponse::err(
+                    id,
+                    -32000,
+                    crate::mcp::stdio::STDIO_DISABLED_MESSAGE,
+                )),
+            )
+                .into_response(),
+            None => StatusCode::NO_CONTENT.into_response(),
+        };
+    }
+
+    let dispatcher = cluster.dispatcher().unwrap_or_else(|| {
+        let d = Arc::new(crate::mcp::McpDispatcher::new(
+            cluster.local_registry.clone(),
+            cluster.local_audit.clone(),
+        ));
+        d.set_mcp_http_enabled(cluster.mcp_http_enabled());
+        d.set_mcp_stdio_enabled(cluster.mcp_stdio_enabled());
+        d
+    });
+
+    match dispatcher.handle_request(rpc_req, Some(&session_id)).await {
+        Some(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        None => StatusCode::NO_CONTENT.into_response(),
+    }
+}
+
+pub async fn cluster_local_admin_stdio_mcp_delete_handler(
+    State(cluster): State<Arc<ClusterManager>>,
+    headers: HeaderMap,
+    req: axum::extract::Request,
+) -> Response {
+    let conn = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(a)| *a);
+    if let Err((code, msg)) = verify_local_admin_auth(&cluster, &headers, conn) {
+        return (code, Json(json!({ "error": msg }))).into_response();
+    }
+    if let Some(session_id) = headers
+        .get("x-waldo-stdio-session")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+    {
+        if let Some(dispatcher) = cluster.dispatcher() {
+            dispatcher.clear_session(session_id);
+        } else {
+            cluster.local_registry.clear_session(session_id);
+        }
+    }
+    StatusCode::NO_CONTENT.into_response()
 }
 
 pub async fn cluster_local_admin_invite_handler(
@@ -6090,7 +6282,9 @@ fn build_unified_peer_mesh(
                 entry.admin_route_id = Some(route_id.clone());
             }
             entry.capabilities = Some(PeerCapabilitiesSnapshot {
-                mcp_enabled: hub.mcp_enabled,
+                mcp_http_enabled: hub.effective_mcp_http_enabled(),
+                mcp_stdio_enabled: hub.effective_mcp_stdio_enabled(),
+                supports_split_mcp: hub.supports_split_mcp(),
                 oauth_enabled: hub.oauth_enabled,
                 expose_local_workspaces: hub.expose_local_workspaces,
                 management_enabled: hub.management_enabled,

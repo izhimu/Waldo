@@ -1035,7 +1035,7 @@ impl WaldoGuiView {
                 g.config.cluster.node_id.clone(),
                 g.config.cluster.node_alias.clone(),
                 g.oauth.is_some(),
-                g.config.server.mcp_enabled,
+                g.config.server.mcp_http_enabled,
                 peer_oauth,
                 g.has_legacy_static_secrets(),
                 g.unified_oauth_clients(),
@@ -1951,10 +1951,20 @@ impl WaldoGuiView {
         wide: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (lang, auth_token_env, bearer_val, allow_unauth, server_error) = {
+        let (
+            lang,
+            mcp_http_enabled,
+            mcp_stdio_enabled,
+            auth_token_env,
+            bearer_val,
+            allow_unauth,
+            server_error,
+        ) = {
             let g = self.app.lock().expect("app lock");
             (
                 g.language,
+                g.config.server.mcp_http_enabled,
+                g.config.server.mcp_stdio_enabled,
                 g.config.server.auth_token_env.clone(),
                 g.settings_draft.auth_token.clone(),
                 g.settings_draft.allow_unauthenticated,
@@ -2090,6 +2100,35 @@ impl WaldoGuiView {
                             .text_color(t.text.to_hsla())
                             .child(tr.settings_server_card),
                     )
+                    .child(render_toggle_option_card(
+                        t,
+                        "settings_mcp_http_card",
+                        mcp_http_enabled,
+                        tr.settings_mcp_http_title,
+                        Some((tr.settings_mcp_http_badge, ToggleBadgeTone::Success)),
+                        tr.settings_mcp_http_desc,
+                        None,
+                        cx.listener(|this, _, _, cx| {
+                            this.app.lock().expect("app lock").toggle_mcp_http_feature();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(render_toggle_option_card(
+                        t,
+                        "settings_mcp_stdio_card",
+                        mcp_stdio_enabled,
+                        tr.settings_mcp_stdio_title,
+                        Some((tr.settings_mcp_stdio_badge, ToggleBadgeTone::Success)),
+                        tr.settings_mcp_stdio_desc,
+                        None,
+                        cx.listener(|this, _, _, cx| {
+                            this.app
+                                .lock()
+                                .expect("app lock")
+                                .toggle_mcp_stdio_feature();
+                            cx.notify();
+                        }),
+                    ))
                     .child(
                         div()
                             .w_full()

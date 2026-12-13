@@ -35,7 +35,7 @@ use waldo::mcp::http::{
     HttpState, SessionStore, serve_cluster_http_with_shutdown, serve_http,
     serve_mcp_only_http_with_shutdown, shutdown_signal,
 };
-use waldo::mcp::stdio::serve_stdio;
+use waldo::mcp::stdio::{StdioRuntimeOptions, serve_stdio_with_options};
 use waldo::oauth::OAuthService;
 use waldo::tools::ToolRegistry;
 use waldo::update::{EditionSwitch, RELEASES_PAGE, UpdatePhase, Updater, format_bytes};
@@ -106,12 +106,24 @@ enum Commands {
         /// Override dedicated Cluster mesh bind address (e.g. 10.8.0.1:8788, isolated from public MCP bind)
         #[arg(long)]
         cluster_bind: Option<String>,
-        /// Explicitly enable the MCP Server feature
+        /// Explicitly enable both HTTP and Stdio MCP Server surfaces
         #[arg(long, conflicts_with = "no_mcp")]
         mcp: bool,
-        /// Disable the MCP Server feature (run as a pure Peer Worker and/or Management Node)
+        /// Disable both HTTP and Stdio MCP Server surfaces (run as a pure Peer Worker and/or Management Node)
         #[arg(long, conflicts_with = "mcp")]
         no_mcp: bool,
+        /// Explicitly enable the HTTP MCP Server (`server.mcp_http_enabled`)
+        #[arg(long, conflicts_with = "no_http_mcp")]
+        http_mcp: bool,
+        /// Disable the HTTP MCP Server (`server.mcp_http_enabled`)
+        #[arg(long, conflicts_with = "http_mcp")]
+        no_http_mcp: bool,
+        /// Explicitly enable the Stdio MCP Server (`server.mcp_stdio_enabled`)
+        #[arg(long, conflicts_with = "no_stdio_mcp")]
+        stdio_mcp: bool,
+        /// Disable the Stdio MCP Server (`server.mcp_stdio_enabled`)
+        #[arg(long, conflicts_with = "stdio_mcp")]
+        no_stdio_mcp: bool,
         /// Explicitly enable the Management Node feature
         #[arg(long, conflicts_with = "no_management")]
         management: bool,
@@ -133,6 +145,18 @@ enum Commands {
         /// Allow unauthenticated HTTP access (local debugging ONLY)
         #[arg(long)]
         allow_unauthenticated: bool,
+    },
+    /// Start Waldo in local Stdio MCP mode (shortcut for `waldo serve --transport stdio`)
+    Stdio {
+        /// Path to TOML configuration file (defaults to user config ~/.config/waldo/waldo.toml)
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        /// Override security mode
+        #[arg(long)]
+        mode: Option<CliSecurityMode>,
+        /// Override allowed workspace root directories (repeatable)
+        #[arg(long = "root")]
+        roots: Vec<PathBuf>,
     },
     /// Launch the native GPUI desktop console for OAuth, status, worker nodes, audit logs, and settings
     Gui {
@@ -508,11 +532,15 @@ fn try_main() -> Result<()> {
             );
             println!("  Data Dir      : {}", user_data_dir().display());
             println!(
-                "  MCP Server    : enabled={} (transport={:?}, expose_local_workspaces={})",
-                cfg.server.mcp_enabled, cfg.server.transport, cfg.server.expose_local_workspaces
+                "  MCP (HTTP)    : enabled={} (bind={})",
+                cfg.server.mcp_http_enabled, cfg.server.bind
             );
-            if cfg.server.mcp_enabled && cfg.server.transport == TransportMode::Http {
-                println!("  MCP Bind      : {}", cfg.server.bind);
+            println!("  MCP (Stdio)   : enabled={}", cfg.server.mcp_stdio_enabled);
+            println!(
+                "  Local Share   : expose_local_workspaces={}",
+                cfg.server.expose_local_workspaces
+            );
+            if cfg.server.mcp_http_enabled {
                 println!("  Auth          : {auth_status}");
             }
             if let Some(ref cb) = cfg.cluster.cluster_bind {
@@ -610,7 +638,6 @@ fn try_main() -> Result<()> {
             }
 
             let (mut cfg, resolved_path, _secrets) = resolve_cli_config_and_secrets(config)?;
-            cfg.server.transport = TransportMode::Http;
             apply_overrides(&mut cfg, None, bind, mode, roots, allow_unauthenticated);
             let _ = cfg.recover_missing_workspaces_for_gui();
             cfg.validate()?;
@@ -646,6 +673,30 @@ fn try_main() -> Result<()> {
                 ),
             }
         }
+        Commands::Stdio {
+            config,
+            mode,
+            roots,
+        } => {
+            let has_custom_overrides = mode.is_some() || !roots.is_empty();
+            let (mut cfg, resolved_path, secrets) = resolve_cli_config_and_secrets(config)?;
+            apply_overrides(
+                &mut cfg,
+                Some(CliTransport::Stdio),
+                None,
+                mode,
+                roots,
+                false,
+            );
+            cfg.validate()?;
+            init_tracing(TransportMode::Stdio);
+
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .context("Failed to initialize Tokio runtime")?;
+            rt.block_on(run_serve(cfg, resolved_path, secrets, has_custom_overrides))
+        }
         Commands::Serve {
             config,
             transport,
@@ -653,6 +704,10 @@ fn try_main() -> Result<()> {
             cluster_bind,
             mcp,
             no_mcp,
+            http_mcp,
+            no_http_mcp,
+            stdio_mcp,
+            no_stdio_mcp,
             management,
             no_management,
             no_accept_workers,
@@ -661,6 +716,15 @@ fn try_main() -> Result<()> {
             roots,
             allow_unauthenticated,
         } => {
+            let has_custom_overrides = mode.is_some()
+                || !roots.is_empty()
+                || mcp
+                || no_mcp
+                || http_mcp
+                || no_http_mcp
+                || stdio_mcp
+                || no_stdio_mcp
+                || no_local_workspaces;
             let (mut cfg, resolved_path, secrets) = resolve_cli_config_and_secrets(config)?;
             apply_overrides(
                 &mut cfg,
@@ -675,9 +739,19 @@ fn try_main() -> Result<()> {
                 cfg.cluster.cluster_bind = (!trimmed.is_empty()).then_some(trimmed);
             }
             if mcp {
-                cfg.server.mcp_enabled = true;
+                cfg.server.set_all_mcp_enabled(true);
             } else if no_mcp {
-                cfg.server.mcp_enabled = false;
+                cfg.server.set_all_mcp_enabled(false);
+            }
+            if http_mcp {
+                cfg.server.mcp_http_enabled = true;
+            } else if no_http_mcp {
+                cfg.server.mcp_http_enabled = false;
+            }
+            if stdio_mcp {
+                cfg.server.mcp_stdio_enabled = true;
+            } else if no_stdio_mcp {
+                cfg.server.mcp_stdio_enabled = false;
             }
             if management {
                 cfg.cluster.management_enabled = true;
@@ -697,7 +771,7 @@ fn try_main() -> Result<()> {
                 .enable_all()
                 .build()
                 .context("Failed to initialize Tokio runtime")?;
-            rt.block_on(run_serve(cfg, resolved_path, secrets))
+            rt.block_on(run_serve(cfg, resolved_path, secrets, has_custom_overrides))
         }
     }
 }
@@ -740,7 +814,12 @@ fn apply_overrides(
     }
 }
 
-async fn run_serve(cfg: Config, config_path: PathBuf, mut secrets: PersistedSecrets) -> Result<()> {
+async fn run_serve(
+    cfg: Config,
+    config_path: PathBuf,
+    mut secrets: PersistedSecrets,
+    has_custom_cli_overrides: bool,
+) -> Result<()> {
     let enabled_tools = cfg.effective_enabled_tools();
     let registry = Arc::new(ToolRegistry::from_config(
         &cfg,
@@ -754,9 +833,15 @@ async fn run_serve(cfg: Config, config_path: PathBuf, mut secrets: PersistedSecr
         let _ = secrets.save_to_file(&secrets_path_for_config(&config_path));
     }
     let node_fp = node_identity.fingerprint().to_string();
+    let node_identity = Arc::new(node_identity);
+    let is_stdio_surface = cfg.server.transport == TransportMode::Stdio;
+    let mut cluster_cfg = cfg.clone();
+    if is_stdio_surface {
+        cluster_cfg.cluster.lan_discovery = false;
+    }
     let cluster = ClusterManager::new(
-        &cfg,
-        Arc::new(node_identity),
+        &cluster_cfg,
+        node_identity.clone(),
         &secrets.trusted_workers,
         registry.clone(),
         audit.clone(),
@@ -765,11 +850,41 @@ async fn run_serve(cfg: Config, config_path: PathBuf, mut secrets: PersistedSecr
     cluster.set_fallback_oauth_clients(&secrets.oauth_clients);
     let secrets_io_lock = cluster.secrets_io_lock();
     registry.attach_cluster(Arc::downgrade(&cluster));
-    let dispatcher = Arc::new(McpDispatcher::new(registry, audit));
-    dispatcher.set_mcp_enabled(cfg.server.mcp_enabled);
+    let dispatcher = Arc::new(McpDispatcher::new(registry.clone(), audit));
+    dispatcher.set_mcp_http_enabled(cfg.server.mcp_http_enabled);
+    dispatcher.set_mcp_stdio_enabled(cfg.server.mcp_stdio_enabled);
+    cluster.attach_dispatcher(Arc::downgrade(&dispatcher));
 
-    let need_http_mcp = cfg.server.mcp_enabled && cfg.server.transport == TransportMode::Http;
-    let need_stdio_mcp = cfg.server.mcp_enabled && cfg.server.transport == TransportMode::Stdio;
+    if is_stdio_surface {
+        // Stdio MCP never acquires the exclusive daemon lock or binds listening TCP ports, so
+        // multiple IDE/CLI sessions can run concurrently alongside `waldo gui` / `waldo serve`.
+        let resident_daemon_active = match InstanceLock::acquire_for_config(&config_path) {
+            Ok(probe_lock) => {
+                drop(probe_lock);
+                false
+            }
+            Err(_) => true,
+        };
+        if !resident_daemon_active && cfg.cluster.enabled && !cfg.cluster.upstreams.is_empty() {
+            cluster.sync_background_runtime();
+        }
+        let daemon_bridge = (!has_custom_cli_overrides)
+            .then(|| local_admin_endpoint_for_config(&cfg, &node_identity));
+        let watch_config_path = (!has_custom_cli_overrides).then(|| config_path.clone());
+        let res = serve_stdio_with_options(
+            dispatcher,
+            StdioRuntimeOptions {
+                daemon_bridge,
+                watch_config_path,
+                local_registry: Some(registry),
+            },
+        )
+        .await;
+        cluster.stop_background_tasks();
+        return res;
+    }
+
+    let need_http_mcp = cfg.server.mcp_http_enabled;
     let need_inbound_cluster = cfg.cluster.enabled
         && (cfg.cluster.accept_workers
             || cfg.cluster.management_enabled
@@ -783,7 +898,8 @@ async fn run_serve(cfg: Config, config_path: PathBuf, mut secrets: PersistedSecr
         node_id = %cfg.cluster.node_id,
         node_alias = %cfg.cluster.node_alias,
         node_fp = %node_fp,
-        mcp_enabled = cfg.server.mcp_enabled,
+        mcp_http_enabled = cfg.server.mcp_http_enabled,
+        mcp_stdio_enabled = cfg.server.mcp_stdio_enabled,
         management_enabled = cfg.cluster.management_enabled,
         accept_workers = cfg.cluster.accept_workers,
         expose_local_workspaces = cfg.server.expose_local_workspaces,
@@ -792,12 +908,8 @@ async fn run_serve(cfg: Config, config_path: PathBuf, mut secrets: PersistedSecr
         "Waldo peer node initialized"
     );
 
-    // Acquire exclusive instance lock for persistent daemons (skipping pure stateless local stdio).
-    let _instance_lock = if need_http_mcp || need_inbound_cluster || !need_stdio_mcp {
-        Some(InstanceLock::acquire_for_config(&config_path)?)
-    } else {
-        None
-    };
+    // Acquire exclusive instance lock for persistent daemons.
+    let _instance_lock = Some(InstanceLock::acquire_for_config(&config_path)?);
 
     let shared_secrets = Arc::new(std::sync::Mutex::new(secrets.clone()));
     if cfg.cluster.enabled {
@@ -860,8 +972,7 @@ async fn run_serve(cfg: Config, config_path: PathBuf, mut secrets: PersistedSecr
         .map(str::trim)
         .filter(|b| !b.is_empty() && *b != cfg.server.bind.trim())
         .map(String::from);
-    let need_http_surface =
-        cfg.server.transport == TransportMode::Http && (need_http_mcp || need_inbound_cluster);
+    let need_http_surface = need_http_mcp || need_inbound_cluster;
 
     if need_http_surface {
         let oauth = match cfg.resolve_oauth_secrets_with_store(Some(&secrets))? {
@@ -931,7 +1042,7 @@ async fn run_serve(cfg: Config, config_path: PathBuf, mut secrets: PersistedSecr
         cluster.sync_background_runtime();
 
         let mut auth_cfg = cfg.clone();
-        auth_cfg.server.mcp_enabled = true;
+        auth_cfg.server.mcp_http_enabled = true;
         let auth_token = match auth_cfg.resolve_auth_token_with_store(Some(&secrets)) {
             Ok(token) => token,
             Err(_) if !need_http_mcp => None,
@@ -953,7 +1064,13 @@ async fn run_serve(cfg: Config, config_path: PathBuf, mut secrets: PersistedSecr
             sessions: SessionStore::new(),
         };
 
-        let res = if let Some(c_bind) = split_cluster_bind.filter(|_| cfg.cluster.enabled) {
+        let res = if !need_http_mcp
+            && let Some(c_bind) = split_cluster_bind
+                .as_deref()
+                .filter(|_| cfg.cluster.enabled)
+        {
+            serve_cluster_http_with_shutdown(c_bind, cluster.clone(), shutdown_signal()).await
+        } else if let Some(c_bind) = split_cluster_bind.filter(|_| cfg.cluster.enabled) {
             let (stop_tx, stop_rx1) = tokio::sync::watch::channel(false);
             let mut stop_rx2 = stop_rx1.clone();
             let mut stop_rx1_mut = stop_rx1;
@@ -972,41 +1089,6 @@ async fn run_serve(cfg: Config, config_path: PathBuf, mut secrets: PersistedSecr
         } else {
             serve_http(&cfg.server.bind, state).await
         };
-        cluster.stop_background_tasks();
-        res
-    } else if need_stdio_mcp {
-        if cfg.cluster.enabled && (!cfg.cluster.upstreams.is_empty() || need_inbound_cluster) {
-            cluster.sync_background_runtime();
-        }
-        let bg_cluster_stop = if need_inbound_cluster {
-            let c_bind = split_cluster_bind.unwrap_or_else(|| cfg.server.bind.clone());
-            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-            let cluster_srv = cluster.clone();
-            tokio::spawn(async move {
-                let _ = serve_cluster_http_with_shutdown(&c_bind, cluster_srv, async move {
-                    let _ = rx.await;
-                })
-                .await;
-            });
-            Some(tx)
-        } else {
-            None
-        };
-        let res = serve_stdio(dispatcher).await;
-        if let Some(tx) = bg_cluster_stop {
-            let _ = tx.send(());
-        }
-        cluster.stop_background_tasks();
-        res
-    } else if need_inbound_cluster {
-        cluster.sync_background_runtime();
-        let c_bind = split_cluster_bind.unwrap_or_else(|| cfg.server.bind.clone());
-        tracing::info!(
-            cluster_bind = %c_bind,
-            "MCP Server disabled; running Cluster / Management listener only"
-        );
-        let res =
-            serve_cluster_http_with_shutdown(&c_bind, cluster.clone(), shutdown_signal()).await;
         cluster.stop_background_tasks();
         res
     } else {
@@ -1039,9 +1121,9 @@ fn run_cli_node_command(action: NodeCommands) -> Result<()> {
             );
             println!("  Ed25519 Key   : {fp}");
             println!(
-                "  Capabilities  : mcp_enabled={} ({:?}), management={}, accept_workers={}, lan_discovery={}",
-                cfg.server.mcp_enabled,
-                cfg.server.transport,
+                "  Capabilities  : mcp_http={}, mcp_stdio={}, management={}, accept_workers={}, lan_discovery={}",
+                cfg.server.mcp_http_enabled,
+                cfg.server.mcp_stdio_enabled,
                 cfg.cluster.management_enabled,
                 cfg.cluster.accept_workers,
                 cfg.cluster.lan_discovery
@@ -1769,16 +1851,8 @@ fn run_cli_oauth_command(action: OauthCommands) -> Result<()> {
     }
 }
 
-fn resolve_local_admin_endpoint(explicit_config: Option<PathBuf>) -> Result<(String, String)> {
-    let (cfg, cfg_path, secrets, _, _) = resolve_cli_config_and_secrets_readonly(explicit_config)?;
-    let pkcs8_b64 = secrets.node_identity_pkcs8_b64.as_deref().ok_or_else(|| {
-        anyhow::anyhow!(
-            "No initialized node identity found for {} — start `waldo serve` or `waldo gui` first",
-            cfg_path.display()
-        )
-    })?;
-    let (identity, _) = NodeIdentity::from_pkcs8_b64_or_generate(Some(pkcs8_b64))?;
-    let bind_addr = if cfg.server.mcp_enabled && cfg.server.transport == TransportMode::Http {
+fn local_admin_endpoint_for_config(cfg: &Config, identity: &NodeIdentity) -> (String, String) {
+    let bind_addr = if cfg.server.mcp_http_enabled {
         cfg.server.bind.as_str()
     } else {
         cfg.cluster
@@ -1800,10 +1874,22 @@ fn resolve_local_admin_endpoint(explicit_config: Option<PathBuf>) -> Result<(Str
         _ if bind_addr.trim().starts_with('[') => format!("[::1]:{port}"),
         _ => format!("127.0.0.1:{port}"),
     };
-    Ok((
+    (
         format!("http://{host}"),
         identity.local_admin_token().to_string(),
-    ))
+    )
+}
+
+fn resolve_local_admin_endpoint(explicit_config: Option<PathBuf>) -> Result<(String, String)> {
+    let (cfg, cfg_path, secrets, _, _) = resolve_cli_config_and_secrets_readonly(explicit_config)?;
+    let pkcs8_b64 = secrets.node_identity_pkcs8_b64.as_deref().ok_or_else(|| {
+        anyhow::anyhow!(
+            "No initialized node identity found for {} — start `waldo serve` or `waldo gui` first",
+            cfg_path.display()
+        )
+    })?;
+    let (identity, _) = NodeIdentity::from_pkcs8_b64_or_generate(Some(pkcs8_b64))?;
+    Ok(local_admin_endpoint_for_config(&cfg, &identity))
 }
 
 fn call_local_admin_json(

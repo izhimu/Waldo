@@ -384,7 +384,15 @@ pub struct RemoteHubManagementSnapshot {
     pub hub_node_id: String,
     pub hub_alias: String,
     pub hub_pubkey_fp: String,
+    /// Legacy single-boolean field retained on the wire for backwards compatibility with `v0.2.2` peers.
+    #[serde(default)]
     pub mcp_enabled: bool,
+    /// Split HTTP MCP switch (`Some(...)` on upgraded nodes; `None` on legacy `v0.2.2` nodes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_http_enabled: Option<bool>,
+    /// Split Stdio MCP switch (`Some(...)` on upgraded nodes; `None` on legacy `v0.2.2` nodes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_stdio_enabled: Option<bool>,
     pub oauth_enabled: bool,
     #[serde(default = "crate::config::default_true")]
     pub expose_local_workspaces: bool,
@@ -410,6 +418,20 @@ pub struct RemoteHubManagementSnapshot {
     pub client_workspaces: std::collections::BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub client_mcp_nodes: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+impl RemoteHubManagementSnapshot {
+    pub fn effective_mcp_http_enabled(&self) -> bool {
+        self.mcp_http_enabled.unwrap_or(self.mcp_enabled)
+    }
+
+    pub fn effective_mcp_stdio_enabled(&self) -> bool {
+        self.mcp_stdio_enabled.unwrap_or(self.mcp_enabled)
+    }
+
+    pub fn supports_split_mcp(&self) -> bool {
+        self.mcp_http_enabled.is_some() || self.mcp_stdio_enabled.is_some()
+    }
 }
 
 /// Administrative actions signed by a trusted Management Node and executed on a connected Hub.
@@ -464,6 +486,12 @@ pub enum RemoteAdminAction {
         visited_nodes: Vec<String>,
     },
     SetMcpEnabled {
+        enabled: bool,
+    },
+    SetMcpHttpEnabled {
+        enabled: bool,
+    },
+    SetMcpStdioEnabled {
         enabled: bool,
     },
     SetExposeLocalWorkspaces {

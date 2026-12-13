@@ -2,7 +2,7 @@
 //! Enrollment Invite Ticket Modal, Connect Peer Modal, and Peer Remove Alert Dialog.
 
 use crate::cluster::{PeerConnectionPhase, protocol::RemoteAdminAction};
-use crate::config::{SecurityMode, TransportMode, WorkspaceProfile};
+use crate::config::{SecurityMode, WorkspaceProfile};
 use crate::gui::components::{
     ButtonSize, ButtonVariant, render_access_toggle_chip, render_alert_dialog_overlay,
     render_hero_surface_with_glow, render_modal_overlay, render_pill_item,
@@ -26,16 +26,7 @@ impl WaldoGuiView {
         wide: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (
-            lang,
-            subtab,
-            server_status,
-            snap,
-            local_workspaces,
-            registered_clients,
-            transport_mode,
-            expanded_set,
-        ) = {
+        let (lang, subtab, server_status, snap, local_workspaces, registered_clients, expanded_set) = {
             let mut g = self.app.lock().expect("app lock");
             g.config.ensure_workspaces_populated();
             let clients = g.unified_registered_client_ids();
@@ -46,7 +37,6 @@ impl WaldoGuiView {
                 g.cluster_snapshot.clone(),
                 g.config.workspaces.clone(),
                 clients,
-                g.config.server.transport,
                 g.expanded_worker_nodes.clone(),
             )
         };
@@ -634,10 +624,6 @@ impl WaldoGuiView {
 
         let metric_divider = theme_color(t, Color::hex(0xc9d8c6), Color::hex(0x273839));
         let fp_for_copy = snap.local_pubkey_fp.clone();
-        let mcp_cap_label = match transport_mode {
-            TransportMode::Http => tr.nodes_cap_mcp_http,
-            TransportMode::Stdio => tr.nodes_cap_mcp_stdio,
-        };
 
         let kpi_items: [(&'static str, String, &'static str, Color, NodesSubTab, bool); 3] = [
             (
@@ -941,18 +927,36 @@ impl WaldoGuiView {
                         )
                         .child(
                             div()
-                                .id("nodes-cap-mcp-wrap")
-                                .tooltip(text_tooltip(tr.nodes_cap_mcp_tip))
+                                .id("nodes-cap-mcp-http-wrap")
+                                .tooltip(text_tooltip(tr.nodes_cap_mcp_http_tip))
                                 .child(render_access_toggle_chip(
                                     t,
-                                    "nodes-mcp-feature-chip",
-                                    mcp_cap_label.to_string(),
-                                    snap.mcp_enabled,
+                                    "nodes-mcp-http-feature-chip",
+                                    tr.nodes_cap_mcp_http.to_string(),
+                                    snap.mcp_http_enabled,
                                     cx.listener(|this, _, _, cx| {
                                         this.app
                                             .lock()
                                             .expect("app lock")
-                                            .toggle_mcp_server_feature();
+                                            .toggle_mcp_http_feature();
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id("nodes-cap-mcp-stdio-wrap")
+                                .tooltip(text_tooltip(tr.nodes_cap_mcp_stdio_tip))
+                                .child(render_access_toggle_chip(
+                                    t,
+                                    "nodes-mcp-stdio-feature-chip",
+                                    tr.nodes_cap_mcp_stdio.to_string(),
+                                    snap.mcp_stdio_enabled,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.app
+                                            .lock()
+                                            .expect("app lock")
+                                            .toggle_mcp_stdio_feature();
                                         cx.notify();
                                     }),
                                 )),
@@ -1389,14 +1393,17 @@ impl WaldoGuiView {
                 if snap.management_enabled
                     && let Some(ref route_id) = peer.admin_route_id
                 {
-                    let up_mcp = route_id.clone();
+                    let up_mcp_http = route_id.clone();
+                    let up_mcp_stdio = route_id.clone();
                     let up_share = route_id.clone();
                     let up_management = route_id.clone();
                     let up_lan = route_id.clone();
                     let up_workspace = route_id.clone();
                     let up_mint = route_id.clone();
                     let workspace_hub_alias = peer.alias.clone();
-                    let next_mcp = !caps.mcp_enabled;
+                    let supports_split = caps.supports_split_mcp;
+                    let next_mcp_http = !caps.mcp_http_enabled;
+                    let next_mcp_stdio = !caps.mcp_stdio_enabled;
                     let next_share = !caps.expose_local_workspaces;
                     let next_mgmt = !caps.management_enabled;
                     let next_lan = !caps.lan_discovery;
@@ -1416,22 +1423,53 @@ impl WaldoGuiView {
                                 .gap(px(6.0))
                                 .child(render_access_toggle_chip(
                                     t,
-                                    ("peer-cap-mcp", p_idx),
-                                    "MCP".to_string(),
-                                    caps.mcp_enabled,
+                                    ("peer-cap-mcp-http", p_idx),
+                                    if supports_split {
+                                        tr.nodes_peer_cap_mcp_http.to_string()
+                                    } else {
+                                        "MCP".to_string()
+                                    },
+                                    caps.mcp_http_enabled,
                                     cx.listener(move |this, _, _, cx| {
+                                        let action = if supports_split {
+                                            RemoteAdminAction::SetMcpHttpEnabled {
+                                                enabled: next_mcp_http,
+                                            }
+                                        } else {
+                                            RemoteAdminAction::SetMcpEnabled {
+                                                enabled: next_mcp_http,
+                                            }
+                                        };
                                         this.app
                                             .lock()
                                             .expect("app lock")
                                             .dispatch_remote_hub_action(
-                                                up_mcp.clone(),
-                                                RemoteAdminAction::SetMcpEnabled {
-                                                    enabled: next_mcp,
-                                                },
+                                                up_mcp_http.clone(),
+                                                action,
                                             );
                                         cx.notify();
                                     }),
                                 ))
+                                .when(supports_split, |row| {
+                                    row.child(render_access_toggle_chip(
+                                        t,
+                                        ("peer-cap-mcp-stdio", p_idx),
+                                        tr.nodes_peer_cap_mcp_stdio.to_string(),
+                                        caps.mcp_stdio_enabled,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.app
+                                                .lock()
+                                                .expect("app lock")
+                                                .dispatch_remote_hub_action(
+                                                    up_mcp_stdio.clone(),
+                                                    RemoteAdminAction::SetMcpStdioEnabled {
+                                                        enabled: next_mcp_stdio,
+                                                    },
+                                                );
+                                            cx.notify();
+                                        }),
+                                    ))
+                                })
                                 .child(render_access_toggle_chip(
                                     t,
                                     ("peer-cap-share", p_idx),
@@ -1546,12 +1584,16 @@ impl WaldoGuiView {
                         )
                         .into_any_element()
                 } else {
-                    let badge_items = [
-                        ("MCP", caps.mcp_enabled),
-                        (tr.nodes_feat_local_ws_chip, caps.expose_local_workspaces),
-                        (tr.nodes_cap_mgmt, caps.management_enabled),
-                        (tr.nodes_cap_lan, caps.lan_discovery),
-                    ];
+                    let mut badge_items: Vec<(&str, bool)> = Vec::with_capacity(5);
+                    if caps.supports_split_mcp {
+                        badge_items.push((tr.nodes_peer_cap_mcp_http, caps.mcp_http_enabled));
+                        badge_items.push((tr.nodes_peer_cap_mcp_stdio, caps.mcp_stdio_enabled));
+                    } else {
+                        badge_items.push(("MCP", caps.mcp_http_enabled));
+                    }
+                    badge_items.push((tr.nodes_feat_local_ws_chip, caps.expose_local_workspaces));
+                    badge_items.push((tr.nodes_cap_mgmt, caps.management_enabled));
+                    badge_items.push((tr.nodes_cap_lan, caps.lan_discovery));
                     div()
                         .w_full()
                         .flex()
@@ -1579,7 +1621,18 @@ impl WaldoGuiView {
                 !is_pending_handshake && (!peer.workspaces.is_empty() || peer_caps_bar.is_some());
             let has_direct_link =
                 peer.inbound_worker_id.is_some() || peer.outbound_upstream_id.is_some();
-            let peer_provides_mcp = peer.capabilities.as_ref().is_some_and(|c| c.mcp_enabled);
+            let peer_provides_http_mcp = peer
+                .capabilities
+                .as_ref()
+                .is_some_and(|c| c.mcp_http_enabled);
+            let peer_provides_stdio_mcp = peer
+                .capabilities
+                .as_ref()
+                .is_some_and(|c| c.supports_split_mcp && c.mcp_stdio_enabled);
+            let peer_split_mcp = peer
+                .capabilities
+                .as_ref()
+                .is_some_and(|c| c.supports_split_mcp);
             let card_icon = if is_pending_handshake {
                 IconName::Link
             } else {
@@ -1662,7 +1715,7 @@ impl WaldoGuiView {
                                                                     ),
                                                             )
                                                         })
-                                                        .when(peer_provides_mcp, |row| {
+                                                        .when(peer_provides_http_mcp, |row| {
                                                             row.child(
                                                                 div()
                                                                     .px(px(6.5))
@@ -1674,7 +1727,28 @@ impl WaldoGuiView {
                                                                         FontWeight::SEMIBOLD,
                                                                     )
                                                                     .text_color(t.accent.to_hsla())
-                                                                    .child("MCP"),
+                                                                    .child(if peer_split_mcp {
+                                                                        tr.overview_chip_mcp_http
+                                                                    } else {
+                                                                        "MCP"
+                                                                    }),
+                                                            )
+                                                        })
+                                                        .when(peer_provides_stdio_mcp, |row| {
+                                                            row.child(
+                                                                div()
+                                                                    .px(px(6.5))
+                                                                    .py(px(1.5))
+                                                                    .rounded(px(6.0))
+                                                                    .bg(t.selection)
+                                                                    .text_size(px(10.0))
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(t.accent.to_hsla())
+                                                                    .child(
+                                                                        tr.overview_chip_mcp_stdio,
+                                                                    ),
                                                             )
                                                         })
                                                         .child(render_status_dot(

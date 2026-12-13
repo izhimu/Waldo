@@ -233,8 +233,8 @@ waldo init                     # 在用户配置目录生成 0600 私有权限�
 waldo check                    # 校验配置文件、工作区沙箱边界、启用工具与 OAuth/鉴权就绪状态
 waldo update                   # 查询 GitHub Releases 并经 SHA-256 校验在线升级（支持 --check 与 -y/--yes）
 waldo gui                      # 显式启动原生桌面控制台（支持 --bind / --mode / --root 覆盖）
-waldo serve                    # 启动无头 MCP 服务端（支持 --transport http|stdio）
-waldo serve --transport stdio  # 以 Stdio 模式供本地 MCP 客户端直接拉起
+waldo serve                    # 启动无头 MCP 服务端（支持 --http-mcp/--no-http-mcp 与 --stdio-mcp/--no-stdio-mcp 独立开关）
+waldo stdio                    # 以本地 Stdio 模式供 IDE / CLI 客户端直接拉起（等价于 waldo serve --transport stdio，可与桌面端并行运行）
 ```
 
 #### 多工作区与按客户端隔离示例（`waldo.toml`）
@@ -270,7 +270,7 @@ waldo-gemini = ["vps-mcp", "linux-workstation"]
 
 Waldo 采用统一的**对等节点（Peer Node）架构**：每个实例本质对等（均可持有本地工作区并主动向外建立加密反向隧道），各项能力可独立开关，且**不绑定任何特定 VPN SDK**（原生兼容公网 `wss://`、局域网、WireGuard、Tailscale、ZeroTier 或企业专线）：
 
-- **MCP 服务器（`server.mcp_enabled`）**：支持远端 Streamable HTTP（`/mcp`）与本地 `stdio`（`--transport stdio`，可与后台集群管理监听并行运行）；关闭后 `/mcp` 立即下线，但不影响通过节点隧道共享本机目录。`list_nodes` / `list_workspaces` 可发现整个已同步节点网络，并通过 `node` + `workspace` 调用相应工作区。
+- **HTTP / Stdio 独立 MCP 开关（`server.mcp_http_enabled` / `server.mcp_stdio_enabled`）**：将远端 Streamable HTTP（`/mcp`）与本地 `stdio`（`waldo stdio` / `waldo serve --transport stdio`）拆分为两个完全独立的开关（兼容旧版 `mcp_enabled` 自动迁移）。关闭 HTTP MCP 后 `/mcp` 立即下线，但不影响本机 Stdio 客户端与节点互联；关闭 Stdio MCP 后立即拒绝本机 Stdio 调用，不影响远端 HTTP/OAuth 服务。`waldo stdio` 在桌面端或后台守护进程运行时会自动通过回环安全复用已建立的节点网格隧道与实时审计日志，无锁冲突与端口冲突。
 - **本机目录共享（`server.expose_local_workspaces`）**：独立控制本机工作区是否提供给 MCP 客户端和已配对节点；设为 `false` 可让公网 VPS 纯做路由汇聚而不暴露宿主机目录。
 - **对等网络管理（`cluster.management_enabled`）**：每个节点独立启用网络管理职能，任意方向的已配对隧道都可双向下发 **6 位 SAS 接入审批、MCP OAuth 2.1 客户端新建 / 删除、一次性配对码授权审批及令牌吊销**，并可远程设置 MCP、目录共享、审批管理和局域网发现，或创建远程工作区。管理命令使用 `Ed25519` 签名并经端到端加密传输；节点可以互相管理整个网络，不要求上级网关或特定连接方向。
 - **物理分端口与标准 CIDR 白名单**：通过 `cluster.cluster_bind` 可将 `/cluster/*` 节点互联端点从公网 MCP 端口剥离至内网/虚拟网卡 IP，并配合 `cluster.cluster_allow_cidrs` 实施标准 IPv4/IPv6 网段过滤。
@@ -280,7 +280,8 @@ Waldo 采用统一的**对等节点（Peer Node）架构**：每个实例本质�
 1. **公网 VPS（无头版：纯 HTTP MCP 汇聚网关，0 本机工作区，双端口物理隔离）**
    ```toml
    [server]
-   mcp_enabled = true
+   mcp_http_enabled = true
+   mcp_stdio_enabled = false            # 公网汇聚节点可按需关闭本机 Stdio 入口
    bind = "127.0.0.1:8787"              # 由反向代理/HTTPS 暴露 /mcp 与 /oauth/*
    expose_local_workspaces = false      # 隐藏 VPS 宿主机文件系统
 

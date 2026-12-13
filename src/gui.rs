@@ -660,7 +660,9 @@ impl WaldoGuiApp {
         let expanded_worker_nodes: HashSet<String> = HashSet::new();
         let join_upstream_form = JoinUpstreamForm::with_all_local_workspaces(&config);
         let dispatcher = Arc::new(McpDispatcher::new(registry.clone(), audit.clone()));
-        dispatcher.set_mcp_enabled(config.server.mcp_enabled);
+        dispatcher.set_mcp_http_enabled(config.server.mcp_http_enabled);
+        dispatcher.set_mcp_stdio_enabled(config.server.mcp_stdio_enabled);
+        cluster.attach_dispatcher(Arc::downgrade(&dispatcher));
         let sessions = SessionStore::new();
 
         let mut oauth_init_warning = None;
@@ -1654,8 +1656,10 @@ impl WaldoGuiApp {
         if matches!(self.server_status, ServerStatus::Running { .. }) {
             return;
         }
-        let mcp_enabled = self.config.server.mcp_enabled;
-        self.dispatcher.set_mcp_enabled(mcp_enabled);
+        let mcp_http_enabled = self.config.server.mcp_http_enabled;
+        let mcp_stdio_enabled = self.config.server.mcp_stdio_enabled;
+        self.dispatcher.set_mcp_http_enabled(mcp_http_enabled);
+        self.dispatcher.set_mcp_stdio_enabled(mcp_stdio_enabled);
 
         let need_inbound_cluster = self.config.cluster.enabled
             && (self.config.cluster.accept_workers
@@ -1667,7 +1671,7 @@ impl WaldoGuiApp {
                     .as_deref()
                     .is_some_and(|s| !s.trim().is_empty()));
 
-        if !mcp_enabled && !need_inbound_cluster {
+        if !mcp_http_enabled && !need_inbound_cluster {
             self.server_error_is_auth_unready = false;
             self.server_status = ServerStatus::Stopped;
             return;
@@ -1678,7 +1682,7 @@ impl WaldoGuiApp {
                 || self.auth_token.is_some()
                 || self.config.server.allow_unauthenticated,
         );
-        if mcp_enabled
+        if mcp_http_enabled
             && self.oauth.is_none()
             && self.auth_token.is_none()
             && !self.config.server.allow_unauthenticated
@@ -1714,7 +1718,7 @@ impl WaldoGuiApp {
             .cluster_bind
             .as_deref()
             .map(str::trim)
-            .filter(|b| !b.is_empty() && (!mcp_enabled || *b != bind.trim()))
+            .filter(|b| !b.is_empty() && (!mcp_http_enabled || *b != bind.trim()))
             .map(String::from);
         let cluster = self.cluster.clone();
         let cluster_enabled = self.config.cluster.enabled;
@@ -1729,7 +1733,7 @@ impl WaldoGuiApp {
 
         if let Some(rt) = &self.runtime {
             rt.spawn(async move {
-                let res = if !mcp_enabled {
+                let res = if !mcp_http_enabled {
                     let c_bind = split_cluster_bind.unwrap_or(bind);
                     serve_cluster_http_with_shutdown(&c_bind, cluster, async move {
                         let _ = shutdown_rx.await;
@@ -2189,11 +2193,14 @@ impl WaldoGuiApp {
 
     pub(crate) fn refresh_cluster_snapshot(&mut self) {
         let cluster_config = self.cluster.config_snapshot();
-        let mcp_changed = self.config.server.mcp_enabled != cluster_config.server.mcp_enabled;
+        let mcp_http_changed =
+            self.config.server.mcp_http_enabled != cluster_config.server.mcp_http_enabled;
         let workspaces_changed = self.config.workspaces != cluster_config.workspaces;
         self.config = cluster_config;
         self.dispatcher
-            .set_mcp_enabled(self.config.server.mcp_enabled);
+            .set_mcp_http_enabled(self.config.server.mcp_http_enabled);
+        self.dispatcher
+            .set_mcp_stdio_enabled(self.config.server.mcp_stdio_enabled);
         if let Some(ref svc) = self.oauth {
             svc.set_client_mcp_node_policy(
                 &self.config.cluster.node_id,
@@ -2276,10 +2283,10 @@ impl WaldoGuiApp {
         }
 
         self.cluster_snapshot = snap;
-        if mcp_changed {
+        if mcp_http_changed {
             if matches!(self.server_status, ServerStatus::Running { .. }) {
                 self.restart_server();
-            } else if self.config.server.mcp_enabled {
+            } else if self.config.server.mcp_http_enabled {
                 self.start_server();
             }
         }
@@ -2299,25 +2306,59 @@ impl WaldoGuiApp {
         local + remote
     }
 
-    pub(crate) fn toggle_mcp_server_feature(&mut self) {
-        self.config.server.mcp_enabled = !self.config.server.mcp_enabled;
+    pub(crate) fn toggle_mcp_http_feature(&mut self) {
+        self.config.server.mcp_http_enabled = !self.config.server.mcp_http_enabled;
         self.dispatcher
-            .set_mcp_enabled(self.config.server.mcp_enabled);
+            .set_mcp_http_enabled(self.config.server.mcp_http_enabled);
+        self.auth_token = self
+            .config
+            .resolve_auth_token_with_store(Some(&self.secrets))
+            .ok()
+            .flatten();
         {
             let _enter = self.runtime.as_ref().map(|rt| rt.enter());
             self.cluster.reload_config(&self.config);
         }
         let _ = self.persist_config();
         self.refresh_cluster_snapshot();
-        if self.config.server.mcp_enabled && matches!(self.server_status, ServerStatus::Stopped) {
-            self.start_server();
-        } else if !self.config.server.mcp_enabled {
+        if self.config.server.mcp_http_enabled {
+            if matches!(self.server_status, ServerStatus::Running { .. }) {
+                self.restart_server();
+            } else {
+                self.start_server();
+            }
+        } else {
             let need_inbound = self.config.cluster.enabled
-                && (self.config.cluster.accept_workers || self.config.cluster.management_enabled);
-            if !need_inbound {
+                && (self.config.cluster.accept_workers
+                    || self.config.cluster.management_enabled
+                    || self
+                        .config
+                        .cluster
+                        .cluster_bind
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty()));
+            if need_inbound {
+                if matches!(self.server_status, ServerStatus::Running { .. }) {
+                    self.restart_server();
+                } else if matches!(self.server_status, ServerStatus::Error(_)) {
+                    self.start_server();
+                }
+            } else {
                 self.stop_server();
             }
         }
+    }
+
+    pub(crate) fn toggle_mcp_stdio_feature(&mut self) {
+        self.config.server.mcp_stdio_enabled = !self.config.server.mcp_stdio_enabled;
+        self.dispatcher
+            .set_mcp_stdio_enabled(self.config.server.mcp_stdio_enabled);
+        {
+            let _enter = self.runtime.as_ref().map(|rt| rt.enter());
+            self.cluster.reload_config(&self.config);
+        }
+        let _ = self.persist_config();
+        self.refresh_cluster_snapshot();
     }
 
     pub(crate) fn toggle_expose_local_workspaces(&mut self) {
@@ -3126,7 +3167,12 @@ impl WaldoGuiApp {
         {
             return format_client_display_name(cid);
         }
-        if item.entry.session_id.as_deref() == Some("stdio") {
+        if item
+            .entry
+            .session_id
+            .as_deref()
+            .is_some_and(|s| s == "stdio" || s.starts_with("stdio:"))
+        {
             return "Stdio".to_string();
         }
         if let Some(ref snap) = self.oauth_snapshot {
@@ -3276,7 +3322,8 @@ impl WaldoGuiApp {
             return Err(tr.err_invalid_bind_format.to_string());
         }
         let token = self.settings_draft.auth_token.trim().to_string();
-        if token.is_empty()
+        if self.config.server.mcp_http_enabled
+            && token.is_empty()
             && !self.config.oauth.enabled
             && !self.settings_draft.allow_unauthenticated
         {
@@ -5354,5 +5401,49 @@ mod tests {
             app.config.oauth.client_id.as_deref(),
             Some("primary-gui-client")
         );
+    }
+
+    #[test]
+    fn gui_toggles_mcp_http_and_stdio_independently_and_persists_split_flags() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let cfg_path = tmp.path().join("waldo.toml");
+        let mut cfg = Config::default();
+        cfg.audit.log_file = None;
+        cfg.server.allow_unauthenticated = true;
+        cfg.cluster.lan_discovery = false;
+        cfg.save_to_file(&cfg_path).expect("save initial config");
+
+        let mut app = WaldoGuiApp::new(cfg, Some(cfg_path.clone()), false).expect("init app");
+        assert!(app.config.server.mcp_http_enabled);
+        assert!(app.config.server.mcp_stdio_enabled);
+        assert!(app.dispatcher.is_mcp_http_enabled());
+        assert!(app.dispatcher.is_mcp_stdio_enabled());
+
+        // Turn OFF HTTP MCP while keeping Stdio MCP ON
+        app.toggle_mcp_http_feature();
+        assert!(!app.config.server.mcp_http_enabled);
+        assert!(app.config.server.mcp_stdio_enabled);
+        assert!(!app.dispatcher.is_mcp_http_enabled());
+        assert!(app.dispatcher.is_mcp_stdio_enabled());
+        assert!(!app.cluster_snapshot.mcp_http_enabled);
+        assert!(app.cluster_snapshot.mcp_stdio_enabled);
+
+        let disk_after_http_off = Config::load_from_file(&cfg_path).expect("reload disk");
+        assert!(!disk_after_http_off.server.mcp_http_enabled);
+        assert!(disk_after_http_off.server.mcp_stdio_enabled);
+
+        // Turn OFF Stdio MCP and turn ON HTTP MCP independently
+        app.toggle_mcp_stdio_feature();
+        app.toggle_mcp_http_feature();
+        assert!(app.config.server.mcp_http_enabled);
+        assert!(!app.config.server.mcp_stdio_enabled);
+        assert!(app.dispatcher.is_mcp_http_enabled());
+        assert!(!app.dispatcher.is_mcp_stdio_enabled());
+
+        let disk_after_swap = Config::load_from_file(&cfg_path).expect("reload disk 2");
+        assert!(disk_after_swap.server.mcp_http_enabled);
+        assert!(!disk_after_swap.server.mcp_stdio_enabled);
+
+        app.shutdown_all();
     }
 }

@@ -98,7 +98,8 @@ impl JsonRpcResponse {
 pub struct McpDispatcher {
     tools: Arc<ToolRegistry>,
     audit: Arc<AuditLogger>,
-    mcp_enabled: AtomicBool,
+    mcp_http_enabled: AtomicBool,
+    mcp_stdio_enabled: AtomicBool,
 }
 
 impl McpDispatcher {
@@ -106,21 +107,46 @@ impl McpDispatcher {
         Self {
             tools,
             audit,
-            mcp_enabled: AtomicBool::new(true),
+            mcp_http_enabled: AtomicBool::new(true),
+            mcp_stdio_enabled: AtomicBool::new(true),
         }
     }
 
+    /// Set both HTTP and Stdio MCP surfaces together.
     pub fn set_mcp_enabled(&self, enabled: bool) {
-        self.mcp_enabled.store(enabled, Ordering::Relaxed);
+        self.set_mcp_http_enabled(enabled);
+        self.set_mcp_stdio_enabled(enabled);
+    }
+
+    /// Returns `true` when either HTTP or Stdio MCP is enabled.
+    pub fn is_mcp_enabled(&self) -> bool {
+        self.is_mcp_http_enabled() || self.is_mcp_stdio_enabled()
+    }
+
+    pub fn set_mcp_http_enabled(&self, enabled: bool) {
+        self.mcp_http_enabled.store(enabled, Ordering::Relaxed);
         if let Some(cluster) = self.cluster() {
-            cluster.set_mcp_enabled_runtime(enabled);
+            cluster.set_mcp_http_enabled_runtime(enabled);
         }
     }
 
-    pub fn is_mcp_enabled(&self) -> bool {
+    pub fn is_mcp_http_enabled(&self) -> bool {
         self.cluster()
-            .map(|cluster| cluster.mcp_enabled())
-            .unwrap_or_else(|| self.mcp_enabled.load(Ordering::Relaxed))
+            .map(|cluster| cluster.mcp_http_enabled())
+            .unwrap_or_else(|| self.mcp_http_enabled.load(Ordering::Relaxed))
+    }
+
+    pub fn set_mcp_stdio_enabled(&self, enabled: bool) {
+        self.mcp_stdio_enabled.store(enabled, Ordering::Relaxed);
+        if let Some(cluster) = self.cluster() {
+            cluster.set_mcp_stdio_enabled_runtime(enabled);
+        }
+    }
+
+    pub fn is_mcp_stdio_enabled(&self) -> bool {
+        self.cluster()
+            .map(|cluster| cluster.mcp_stdio_enabled())
+            .unwrap_or_else(|| self.mcp_stdio_enabled.load(Ordering::Relaxed))
     }
 
     pub fn cluster(&self) -> Option<Arc<crate::cluster::ClusterManager>> {

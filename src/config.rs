@@ -197,21 +197,80 @@ pub enum TransportMode {
     Stdio,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ServerConfig {
-    /// Enable the MCP Server feature on this peer node (`http` or `stdio`).
-    /// When `false`, this instance exposes no MCP endpoint and operates purely as a Peer Worker and/or Management Node.
-    #[serde(default = "default_true")]
-    pub mcp_enabled: bool,
+    /// Enable the Streamable HTTP MCP Server endpoint (`POST /mcp` on `server.bind`).
+    /// Independent of `mcp_stdio_enabled` and peer mesh workspace sharing.
+    pub mcp_http_enabled: bool,
+    /// Enable the local Stdio MCP Server (`waldo serve --transport stdio` / `waldo stdio`).
+    /// Independent of `mcp_http_enabled` and peer mesh workspace sharing.
+    pub mcp_stdio_enabled: bool,
     pub transport: TransportMode,
     pub bind: String,
     pub auth_token_env: String,
     pub allow_unauthenticated: bool,
-    /// Share local workspaces with MCP clients and paired peers, independently of `mcp_enabled`.
+    /// Share local workspaces with MCP clients and paired peers, independently of MCP transport switches.
     /// Set `false` on a dedicated MCP Hub / public VPS to route exclusively to paired remote worker nodes.
-    #[serde(default = "default_true")]
     pub expose_local_workspaces: bool,
+}
+
+impl ServerConfig {
+    pub fn any_mcp_enabled(&self) -> bool {
+        self.mcp_http_enabled || self.mcp_stdio_enabled
+    }
+
+    pub fn set_all_mcp_enabled(&mut self, enabled: bool) {
+        self.mcp_http_enabled = enabled;
+        self.mcp_stdio_enabled = enabled;
+    }
+}
+
+#[derive(Deserialize)]
+struct RawServerConfig {
+    mcp_http_enabled: Option<bool>,
+    mcp_stdio_enabled: Option<bool>,
+    /// Legacy unified switch (`waldo <= 0.2.2`), migrated transparently when split keys are absent.
+    mcp_enabled: Option<bool>,
+    transport: Option<TransportMode>,
+    bind: Option<String>,
+    auth_token_env: Option<String>,
+    allow_unauthenticated: Option<bool>,
+    expose_local_workspaces: Option<bool>,
+}
+
+impl<'de> Deserialize<'de> for ServerConfig {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = RawServerConfig::deserialize(deserializer)?;
+        let defaults = Self::default();
+        let transport = raw.transport.unwrap_or(defaults.transport);
+        let mcp_http_enabled = match raw.mcp_http_enabled {
+            Some(v) => v,
+            None => match raw.mcp_enabled {
+                Some(legacy) => legacy && transport == TransportMode::Http,
+                None => defaults.mcp_http_enabled,
+            },
+        };
+        let mcp_stdio_enabled = match raw.mcp_stdio_enabled {
+            Some(v) => v,
+            None => raw.mcp_enabled.unwrap_or(defaults.mcp_stdio_enabled),
+        };
+        Ok(Self {
+            mcp_http_enabled,
+            mcp_stdio_enabled,
+            transport,
+            bind: raw.bind.unwrap_or(defaults.bind),
+            auth_token_env: raw.auth_token_env.unwrap_or(defaults.auth_token_env),
+            allow_unauthenticated: raw
+                .allow_unauthenticated
+                .unwrap_or(defaults.allow_unauthenticated),
+            expose_local_workspaces: raw
+                .expose_local_workspaces
+                .unwrap_or(defaults.expose_local_workspaces),
+        })
+    }
 }
 
 pub const DEFAULT_HTTP_PORT: u16 = 8787;
@@ -220,7 +279,8 @@ pub const DEFAULT_HTTP_BIND: &str = "127.0.0.1:8787";
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            mcp_enabled: true,
+            mcp_http_enabled: true,
+            mcp_stdio_enabled: true,
             transport: TransportMode::Http,
             bind: DEFAULT_HTTP_BIND.to_string(),
             auth_token_env: "WALDO_AUTH_TOKEN".to_string(),
@@ -737,10 +797,8 @@ impl PersistedSecrets {
     pub fn ensure_initialized(&mut self, cfg: &Config) -> bool {
         let mut dirty = false;
 
-        let needs_fallback_bearer = cfg.server.mcp_enabled
-            && !cfg.oauth.enabled
-            && !cfg.server.allow_unauthenticated
-            && cfg.server.transport == TransportMode::Http;
+        let needs_fallback_bearer =
+            cfg.server.mcp_http_enabled && !cfg.oauth.enabled && !cfg.server.allow_unauthenticated;
 
         if self
             .auth_token
@@ -1641,7 +1699,7 @@ impl Config {
         &self,
         secrets: Option<&PersistedSecrets>,
     ) -> Result<Option<String>> {
-        if !self.server.mcp_enabled || self.server.transport == TransportMode::Stdio {
+        if !self.server.mcp_http_enabled {
             return Ok(None);
         }
         if let Ok(val) = std::env::var(&self.server.auth_token_env)
@@ -2121,5 +2179,49 @@ mod tests {
         drop(listener);
         assert!(!gui_wake_path_for_config(&cfg_path).exists());
         assert!(!try_wake_running_gui_instance(&cfg_path));
+    }
+
+    #[test]
+    fn server_config_splits_http_and_stdio_and_migrates_legacy_mcp_enabled() {
+        let fresh: Config = toml::from_str("").expect("default config");
+        assert!(fresh.server.mcp_http_enabled);
+        assert!(fresh.server.mcp_stdio_enabled);
+
+        let legacy_off: Config = toml::from_str(
+            r#"
+            [server]
+            mcp_enabled = false
+            transport = "http"
+            "#,
+        )
+        .expect("legacy disabled");
+        assert!(!legacy_off.server.mcp_http_enabled);
+        assert!(!legacy_off.server.mcp_stdio_enabled);
+
+        let legacy_stdio: Config = toml::from_str(
+            r#"
+            [server]
+            mcp_enabled = true
+            transport = "stdio"
+            "#,
+        )
+        .expect("legacy stdio");
+        assert!(!legacy_stdio.server.mcp_http_enabled);
+        assert!(legacy_stdio.server.mcp_stdio_enabled);
+
+        let split: Config = toml::from_str(
+            r#"
+            [server]
+            mcp_http_enabled = false
+            mcp_stdio_enabled = true
+            "#,
+        )
+        .expect("split config");
+        assert!(!split.server.mcp_http_enabled);
+        assert!(split.server.mcp_stdio_enabled);
+        let serialized = toml::to_string_pretty(&split).expect("serialize");
+        assert!(serialized.contains("mcp_http_enabled = false"));
+        assert!(serialized.contains("mcp_stdio_enabled = true"));
+        assert!(!serialized.contains("\nmcp_enabled ="));
     }
 }

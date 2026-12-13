@@ -1,7 +1,9 @@
 [server]
-# 是否启用本节点的「MCP 服务器」特性（关闭后不对外提供 MCP 入口，不影响节点互联与本机目录共享）
-mcp_enabled = true
-# MCP 传输模式: "http" | "stdio"
+# 是否启用本节点的「HTTP MCP 服务」（Streamable HTTP: POST /mcp，关闭后立即下线 HTTP MCP 入口，不影响节点互联与 Stdio）
+mcp_http_enabled = true
+# 是否启用本节点的「Stdio MCP 服务」（供本机 IDE / CLI 通过 `waldo stdio` 或 `waldo serve --transport stdio` 直连）
+mcp_stdio_enabled = true
+# 无头 `waldo serve` 默认启动传输表面: "http" | "stdio"
 transport = "http"
 # MCP / OAuth HTTP 监听地址（默认仅绑定本机回环，可通过反向代理对外提供 HTTPS）
 bind = "127.0.0.1:8787"

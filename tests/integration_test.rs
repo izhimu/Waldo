@@ -3194,7 +3194,8 @@ async fn three_node_peer_mesh_split_bind_remote_oauth_and_node_approval_e2e() {
     let priv_addr = priv_listener.local_addr().unwrap();
 
     let mut vps_cfg = Config::default();
-    vps_cfg.server.mcp_enabled = true;
+    vps_cfg.server.mcp_http_enabled = true;
+    vps_cfg.server.mcp_stdio_enabled = true;
     vps_cfg.server.bind = pub_addr.to_string();
     vps_cfg.server.expose_local_workspaces = false;
     vps_cfg.workspaces.clear();
@@ -3329,7 +3330,7 @@ async fn three_node_peer_mesh_split_bind_remote_oauth_and_node_approval_e2e() {
     .unwrap();
 
     let mut laptop_cfg = Config::default();
-    laptop_cfg.server.mcp_enabled = false;
+    laptop_cfg.server.set_all_mcp_enabled(false);
     laptop_cfg.cluster.enabled = true;
     laptop_cfg.cluster.management_enabled = true;
     laptop_cfg.cluster.accept_workers = false;
@@ -3415,7 +3416,7 @@ async fn three_node_peer_mesh_split_bind_remote_oauth_and_node_approval_e2e() {
     .unwrap();
 
     let mut intra_cfg = Config::default();
-    intra_cfg.server.mcp_enabled = false;
+    intra_cfg.server.set_all_mcp_enabled(false);
     intra_cfg.cluster.enabled = true;
     intra_cfg.cluster.management_enabled = false;
     intra_cfg.cluster.accept_workers = false;
@@ -3932,19 +3933,39 @@ async fn three_node_peer_mesh_split_bind_remote_oauth_and_node_approval_e2e() {
     vps_cluster
         .send_remote_admin_action(
             "Ubuntu-Laptop",
-            RemoteAdminAction::SetMcpEnabled { enabled: true },
+            RemoteAdminAction::SetMcpHttpEnabled { enabled: true },
         )
         .await
         .unwrap();
-    assert!(laptop_cluster.config_snapshot().server.mcp_enabled);
+    assert!(laptop_cluster.config_snapshot().server.mcp_http_enabled);
+    assert!(!laptop_cluster.config_snapshot().server.mcp_stdio_enabled);
     vps_cluster
         .send_remote_admin_action(
             "Ubuntu-Laptop",
-            RemoteAdminAction::SetMcpEnabled { enabled: false },
+            RemoteAdminAction::SetMcpStdioEnabled { enabled: true },
         )
         .await
         .unwrap();
-    assert!(!laptop_cluster.config_snapshot().server.mcp_enabled);
+    assert!(laptop_cluster.config_snapshot().server.mcp_http_enabled);
+    assert!(laptop_cluster.config_snapshot().server.mcp_stdio_enabled);
+    vps_cluster
+        .send_remote_admin_action(
+            "Ubuntu-Laptop",
+            RemoteAdminAction::SetMcpHttpEnabled { enabled: false },
+        )
+        .await
+        .unwrap();
+    assert!(!laptop_cluster.config_snapshot().server.mcp_http_enabled);
+    assert!(laptop_cluster.config_snapshot().server.mcp_stdio_enabled);
+    vps_cluster
+        .send_remote_admin_action(
+            "Ubuntu-Laptop",
+            RemoteAdminAction::SetMcpStdioEnabled { enabled: false },
+        )
+        .await
+        .unwrap();
+    assert!(!laptop_cluster.config_snapshot().server.mcp_http_enabled);
+    assert!(!laptop_cluster.config_snapshot().server.mcp_stdio_enabled);
     assert!(
         laptop_cluster
             .config_snapshot()
@@ -4590,7 +4611,7 @@ async fn three_node_peer_mesh_split_bind_remote_oauth_and_node_approval_e2e() {
         .unwrap();
     let late_tmp = TempDir::new().unwrap();
     let mut late_cfg = Config::default();
-    late_cfg.server.mcp_enabled = false;
+    late_cfg.server.set_all_mcp_enabled(false);
     late_cfg.cluster.enabled = true;
     late_cfg.cluster.management_enabled = false;
     late_cfg.cluster.accept_workers = false;
@@ -4978,4 +4999,150 @@ fn urlencoding_simple(raw: &str) -> String {
         }
     }
     out
+}
+
+#[tokio::test]
+async fn mcp_http_and_stdio_switches_operate_independently() {
+    use axum::extract::ConnectInfo;
+    use std::net::SocketAddr;
+    use waldo::cluster::{ClusterManager, crypto::NodeIdentity};
+    use waldo::config::{Config, WorkspaceProfile};
+    use waldo::file_queue::FileMutationQueue;
+    use waldo::mcp::http::{HttpState, SessionStore, build_router};
+
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("hello.txt"), "split-mcp-ok").unwrap();
+
+    let mut cfg = Config::default();
+    cfg.server.mcp_http_enabled = false;
+    cfg.server.mcp_stdio_enabled = true;
+    cfg.server.allow_unauthenticated = false;
+    cfg.cluster.enabled = true;
+    cfg.cluster.lan_discovery = false;
+    cfg.workspaces = vec![WorkspaceProfile {
+        id: "demo".to_string(),
+        alias: "Demo".to_string(),
+        path: tmp.path().to_path_buf(),
+        mode: SecurityMode::ReadOnly,
+        require_git_repo_for_write: false,
+    }];
+
+    let reg =
+        Arc::new(ToolRegistry::from_config(&cfg, Arc::new(FileMutationQueue::new())).unwrap());
+    let audit = Arc::new(AuditLogger::from_config(&cfg.audit));
+    let (identity, _) = NodeIdentity::from_pkcs8_b64_or_generate(None).unwrap();
+    let local_admin_token = identity.local_admin_token().to_string();
+    let cluster = ClusterManager::new(&cfg, Arc::new(identity), &[], reg.clone(), audit.clone());
+    reg.attach_cluster(Arc::downgrade(&cluster));
+
+    let dispatcher = Arc::new(McpDispatcher::new(reg, audit));
+    dispatcher.set_mcp_http_enabled(false);
+    dispatcher.set_mcp_stdio_enabled(true);
+    cluster.attach_dispatcher(Arc::downgrade(&dispatcher));
+
+    let app = build_router(HttpState {
+        dispatcher: dispatcher.clone(),
+        auth_token: Some("http-bearer-secret".to_string()),
+        oauth: None,
+        security_mode: SecurityMode::ReadOnly,
+        sessions: SessionStore::new(),
+    });
+
+    // 1. HTTP MCP is OFF while Stdio MCP is ON:
+    //    - HTTP POST /mcp returns 503 Service Unavailable
+    //    - Loopback Stdio bridge returns 200 OK with tools/list
+    let http_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("authorization", "Bearer http-bearer-secret")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+                        .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(http_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let loopback: SocketAddr = "127.0.0.1:54321".parse().unwrap();
+    let mut stdio_req = Request::builder()
+        .method("POST")
+        .uri("/cluster/local-admin/stdio-mcp")
+        .header("authorization", format!("Bearer {local_admin_token}"))
+        .header("content-type", "application/json")
+        .header("x-waldo-stdio-session", "stdio:test-1")
+        .body(Body::from(
+            serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
+                .unwrap(),
+        ))
+        .unwrap();
+    stdio_req.extensions_mut().insert(ConnectInfo(loopback));
+    let stdio_resp = app.clone().oneshot(stdio_req).await.unwrap();
+    assert_eq!(stdio_resp.status(), StatusCode::OK);
+    let stdio_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(stdio_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(stdio_json["result"]["tools"].is_array());
+
+    // 2. Flip HTTP MCP ON and Stdio MCP OFF:
+    //    - HTTP POST /mcp now succeeds (200 OK)
+    //    - Loopback Stdio bridge returns JSON-RPC error -32000 (Stdio disabled)
+    dispatcher.set_mcp_http_enabled(true);
+    dispatcher.set_mcp_stdio_enabled(false);
+
+    let http_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("authorization", "Bearer http-bearer-secret")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}))
+                        .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(http_ok.status(), StatusCode::OK);
+
+    let mut stdio_blocked_req = Request::builder()
+        .method("POST")
+        .uri("/cluster/local-admin/stdio-mcp")
+        .header("authorization", format!("Bearer {local_admin_token}"))
+        .header("content-type", "application/json")
+        .header("x-waldo-stdio-session", "stdio:test-1")
+        .body(Body::from(
+            serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}))
+                .unwrap(),
+        ))
+        .unwrap();
+    stdio_blocked_req
+        .extensions_mut()
+        .insert(ConnectInfo(loopback));
+    let stdio_blocked = app.clone().oneshot(stdio_blocked_req).await.unwrap();
+    assert_eq!(stdio_blocked.status(), StatusCode::OK);
+    let blocked_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(stdio_blocked.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(blocked_json["error"]["code"], -32000);
+    assert!(
+        blocked_json["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Stdio MCP")
+    );
 }

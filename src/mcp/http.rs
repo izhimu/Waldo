@@ -31,7 +31,7 @@ const MCP_PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
 const SESSION_IDLE_TTL_MS: u64 = 3_600_000; // 1 hour
 const SESSION_PRUNE_INTERVAL_MS: u64 = 60_000; // Amortize expired-session scans to once per minute
 const MAX_ACTIVE_SESSIONS: usize = 512;
-const MAX_MCP_BODY_BYTES: usize = 16 * 1024 * 1024; // 16 MB JSON-RPC payload cap
+pub(crate) const MAX_MCP_BODY_BYTES: usize = 16 * 1024 * 1024; // 16 MB JSON-RPC payload cap
 const MAX_PARALLEL_BATCH_CONCURRENCY: usize = 8;
 const DEFAULT_MCP_RATE_LIMIT_PER_WINDOW: u32 = 600;
 const DEFAULT_OAUTH_RATE_LIMIT_PER_WINDOW: u32 = 60;
@@ -357,9 +357,19 @@ fn build_cluster_routes(
             local_admin_limiter,
             rate_limit_middleware,
         ))
+        .with_state(cluster.clone());
+
+    let local_stdio_bridge_routes = Router::new()
+        .route(
+            "/cluster/local-admin/stdio-mcp",
+            post(crate::cluster::cluster_local_admin_stdio_mcp_post_handler)
+                .delete(crate::cluster::cluster_local_admin_stdio_mcp_delete_handler),
+        )
         .with_state(cluster);
 
-    router.merge(cluster_admin_routes)
+    router
+        .merge(cluster_admin_routes)
+        .merge(local_stdio_bridge_routes)
 }
 
 /// Build a dedicated Cluster-only router (no `/mcp` or `/oauth/*`) for `cluster.cluster_bind`
@@ -577,7 +587,8 @@ where
 /// Public `/health` check omits sensitive tool/posture inventory unless valid credentials are supplied.
 async fn health_handler(State(state): State<HttpState>, headers: HeaderMap) -> Json<Value> {
     let _ = state.security_mode;
-    let mcp_enabled = state.dispatcher.is_mcp_enabled();
+    let mcp_http_enabled = state.dispatcher.is_mcp_http_enabled();
+    let mcp_stdio_enabled = state.dispatcher.is_mcp_stdio_enabled();
     let is_unauth_server = state.auth_token.is_none() && state.oauth.is_none();
     let authorized = !is_unauth_server && authorize_request(&headers, &state).is_ok();
     if authorized || is_unauth_server {
@@ -585,7 +596,9 @@ async fn health_handler(State(state): State<HttpState>, headers: HeaderMap) -> J
             "status": "ok",
             "name": "waldo",
             "version": env!("CARGO_PKG_VERSION"),
-            "mcpEnabled": mcp_enabled,
+            "mcpEnabled": mcp_http_enabled,
+            "mcpHttpEnabled": mcp_http_enabled,
+            "mcpStdioEnabled": mcp_stdio_enabled,
             "securityMode": state.dispatcher.security_mode(),
             "oauthEnabled": state.oauth.is_some(),
             "tools": state.dispatcher.tool_names()
@@ -595,7 +608,9 @@ async fn health_handler(State(state): State<HttpState>, headers: HeaderMap) -> J
             "status": "ok",
             "name": "waldo",
             "version": env!("CARGO_PKG_VERSION"),
-            "mcpEnabled": mcp_enabled,
+            "mcpEnabled": mcp_http_enabled,
+            "mcpHttpEnabled": mcp_http_enabled,
+            "mcpStdioEnabled": mcp_stdio_enabled,
             "oauthEnabled": state.oauth.is_some()
         }))
     }
@@ -607,14 +622,14 @@ fn mcp_disabled_response() -> Response {
         [("cache-control", "no-store")],
         Json(json!({
             "error": "mcp_server_disabled",
-            "error_description": "MCP Server feature is currently disabled on this peer node."
+            "error_description": "HTTP MCP Server feature is currently disabled on this peer node."
         })),
     )
         .into_response()
 }
 
 async fn mcp_get_handler(State(state): State<HttpState>, headers: HeaderMap) -> Response {
-    if !state.dispatcher.is_mcp_enabled() {
+    if !state.dispatcher.is_mcp_http_enabled() {
         return mcp_disabled_response();
     }
     if let Err(resp) = validate_mcp_origin(&headers, &state) {
@@ -641,7 +656,7 @@ async fn mcp_get_handler(State(state): State<HttpState>, headers: HeaderMap) -> 
 }
 
 async fn mcp_delete_handler(State(state): State<HttpState>, headers: HeaderMap) -> Response {
-    if !state.dispatcher.is_mcp_enabled() {
+    if !state.dispatcher.is_mcp_http_enabled() {
         return mcp_disabled_response();
     }
     if let Err(resp) = validate_mcp_origin(&headers, &state) {
@@ -673,7 +688,7 @@ async fn mcp_post_handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !state.dispatcher.is_mcp_enabled() {
+    if !state.dispatcher.is_mcp_http_enabled() {
         return mcp_disabled_response();
     }
     if let Err(resp) = validate_mcp_origin(&headers, &state) {

@@ -7,8 +7,8 @@ use crate::config::{
 };
 use crate::gui::components::{
     ButtonSize, ButtonVariant, WindowChromeTone, apply_corners, inner_window_corner_radii,
-    render_custom_button, render_hero_surface_with_glow, render_inline_link,
-    render_permission_radio_card, render_pill_item, render_sidebar_nav_item,
+    render_access_toggle_chip, render_custom_button, render_hero_surface_with_glow,
+    render_inline_link, render_permission_radio_card, render_pill_item, render_sidebar_nav_item,
     render_sidebar_nav_track, render_sliding_pill_group, render_status_dot, render_toast_overlay,
     render_waldo_logo, render_window_controls, render_window_resize_handles, surface_card,
     surface_card_stretch, text_tooltip, waldo_button, window_corner_radii,
@@ -3144,6 +3144,8 @@ impl WaldoGuiView {
         let (
             lang,
             server_status,
+            mcp_http_enabled,
+            mcp_stdio_enabled,
             bind,
             endpoint,
             active_sessions,
@@ -3158,6 +3160,8 @@ impl WaldoGuiView {
             (
                 g.language,
                 g.server_status.clone(),
+                g.config.server.mcp_http_enabled,
+                g.config.server.mcp_stdio_enabled,
                 g.config.server.bind.clone(),
                 g.mcp_endpoint_url(),
                 g.sessions.active_count(),
@@ -3177,6 +3181,9 @@ impl WaldoGuiView {
 
         let tr = lang.tr();
         let is_running = matches!(server_status, ServerStatus::Running { .. });
+        let is_stdio_only_active = !mcp_http_enabled && mcp_stdio_enabled;
+        let is_effective_ready = !matches!(server_status, ServerStatus::Error(_))
+            && (is_running || is_stdio_only_active);
         let is_dark = t.is_dark();
         let glow_time = pulse.map(|_| self.pulse_origin.elapsed().as_secs_f32());
 
@@ -3187,7 +3194,8 @@ impl WaldoGuiView {
         let pause_border = theme_color(t, Color::hex(0xb5cab2), Color::hex(0x32424d));
         let metric_divider = theme_color(t, Color::hex(0xc9d8c6), Color::hex(0x273839));
 
-        let (eyebrow, eyebrow_color) = match server_status {
+        let (eyebrow, eyebrow_color) = match &server_status {
+            ServerStatus::Error(_) => ("ATTENTION REQUIRED", t.warning),
             ServerStatus::Running { .. } => (
                 "ALL SYSTEMS NORMAL",
                 if is_dark {
@@ -3196,22 +3204,35 @@ impl WaldoGuiView {
                     Color::hex(0x356940)
                 },
             ),
+            ServerStatus::Stopped if is_stdio_only_active => (
+                "STDIO MCP READY",
+                if is_dark {
+                    Color::hex(0x57d6a6)
+                } else {
+                    Color::hex(0x356940)
+                },
+            ),
             ServerStatus::Stopped => ("SERVICE PAUSED", t.muted),
-            ServerStatus::Error(_) => ("ATTENTION REQUIRED", t.warning),
         };
-        let hero_title = match server_status {
-            ServerStatus::Running { .. } => tr.hero_ready_title,
-            ServerStatus::Stopped => tr.hero_paused_title,
+        let hero_title = match &server_status {
             ServerStatus::Error(_) => tr.hero_setup_title,
+            ServerStatus::Running { .. } => tr.hero_ready_title,
+            ServerStatus::Stopped if is_stdio_only_active => tr.hero_ready_title,
+            ServerStatus::Stopped => tr.hero_paused_title,
         };
         let hero_sub = match &server_status {
-            ServerStatus::Running { started_at } => {
+            ServerStatus::Running { started_at } if mcp_http_enabled => {
                 let secs = Utc::now()
                     .signed_duration_since(*started_at)
                     .num_seconds()
                     .max(0) as u64;
                 lang.fmt_hero_uptime_scope(secs, &bind)
             }
+            ServerStatus::Running { .. } if mcp_stdio_enabled => {
+                tr.overview_stdio_only_sub.to_string()
+            }
+            ServerStatus::Running { .. } => tr.overview_mcp_disabled_hint.to_string(),
+            ServerStatus::Stopped if is_stdio_only_active => tr.overview_stdio_only_sub.to_string(),
             ServerStatus::Stopped => tr.hero_paused_sub.to_string(),
             ServerStatus::Error(_) => tr.hero_setup_sub.to_string(),
         };
@@ -3221,15 +3242,24 @@ impl WaldoGuiView {
             (tr.btn_start_server, IconName::Play)
         };
 
-        let endpoint_for_copy = endpoint.clone();
+        let (display_endpoint, can_copy_endpoint) = if mcp_http_enabled {
+            (endpoint, true)
+        } else if mcp_stdio_enabled {
+            ("waldo stdio".to_string(), true)
+        } else {
+            (tr.overview_mcp_disabled_hint.to_string(), false)
+        };
+        let endpoint_for_copy = display_endpoint.clone();
         let copy_accent = t.accent;
         let copy_accent_hov = t.accent_hover;
         let copy_success = t.success;
         let copy_fg = t.on_accent;
         let copy_label = if copied_active {
             tr.btn_copied
-        } else {
+        } else if mcp_http_enabled {
             tr.btn_copy_endpoint
+        } else {
+            tr.btn_copy_stdio_cmd
         };
         let copy_icon = if copied_active {
             IconName::Check
@@ -3274,7 +3304,11 @@ impl WaldoGuiView {
                                     .flex()
                                     .items_center()
                                     .gap(px(8.0))
-                                    .child(render_status_dot(eyebrow_color, pulse, is_running))
+                                    .child(render_status_dot(
+                                        eyebrow_color,
+                                        pulse,
+                                        is_effective_ready,
+                                    ))
                                     .child(
                                         div()
                                             .font_family("monospace")
@@ -3298,38 +3332,87 @@ impl WaldoGuiView {
                                     .child(hero_sub),
                             ),
                     )
-                    .child(render_custom_button(
-                        "wide-hero-pause-btn",
-                        is_dark,
-                        pause_label,
-                        Some(pause_icon),
-                        None,
-                        36.0,
-                        15.0,
-                        9.0,
-                        pause_bg,
-                        pause_hover,
-                        Some(pause_border),
-                        t.text,
-                        12.5,
-                        false,
-                        false,
-                        cx.listener(move |this, _, _, cx| {
-                            let mut g = this.app.lock().expect("app lock");
-                            let tr = g.language.tr();
-                            if is_running {
-                                g.stop_server();
-                                g.show_toast(tr.toast_server_paused);
-                            } else {
-                                g.start_server();
-                                if matches!(g.server_status, ServerStatus::Running { .. }) {
-                                    g.show_toast(tr.toast_server_started);
-                                }
-                            }
-                            drop(g);
-                            cx.notify();
-                        }),
-                    )),
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("overview-mcp-http-chip-wrap")
+                                    .tooltip(text_tooltip(tr.nodes_cap_mcp_http_tip))
+                                    .child(render_access_toggle_chip(
+                                        t,
+                                        "overview-mcp-http-chip",
+                                        tr.overview_chip_mcp_http.to_string(),
+                                        mcp_http_enabled,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.app
+                                                .lock()
+                                                .expect("app lock")
+                                                .toggle_mcp_http_feature();
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("overview-mcp-stdio-chip-wrap")
+                                    .tooltip(text_tooltip(tr.nodes_cap_mcp_stdio_tip))
+                                    .child(render_access_toggle_chip(
+                                        t,
+                                        "overview-mcp-stdio-chip",
+                                        tr.overview_chip_mcp_stdio.to_string(),
+                                        mcp_stdio_enabled,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.app
+                                                .lock()
+                                                .expect("app lock")
+                                                .toggle_mcp_stdio_feature();
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )
+                            .when(mcp_http_enabled || is_running, |row| {
+                                row.child(render_custom_button(
+                                    "wide-hero-pause-btn",
+                                    is_dark,
+                                    pause_label,
+                                    Some(pause_icon),
+                                    None,
+                                    36.0,
+                                    15.0,
+                                    9.0,
+                                    pause_bg,
+                                    pause_hover,
+                                    Some(pause_border),
+                                    t.text,
+                                    12.5,
+                                    false,
+                                    false,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let mut g = this.app.lock().expect("app lock");
+                                        let tr = g.language.tr();
+                                        if is_running {
+                                            g.stop_server();
+                                            g.show_toast(tr.toast_server_paused);
+                                        } else {
+                                            g.start_server();
+                                            if matches!(
+                                                g.server_status,
+                                                ServerStatus::Running { .. }
+                                            ) {
+                                                g.show_toast(tr.toast_server_started);
+                                            }
+                                        }
+                                        drop(g);
+                                        cx.notify();
+                                    }),
+                                ))
+                            }),
+                    ),
             )
             // Conditional Error Row
             .when_some(
@@ -3403,7 +3486,9 @@ impl WaldoGuiView {
                                     .font_family("monospace")
                                     .text_size(px(13.0))
                                     .text_color(
-                                        if is_dark {
+                                        if !can_copy_endpoint {
+                                            t.muted
+                                        } else if is_dark {
                                             Color::hex(0xd6e4e1)
                                         } else {
                                             Color::hex(0x213226)
@@ -3411,39 +3496,41 @@ impl WaldoGuiView {
                                         .to_hsla(),
                                     )
                                     .truncate()
-                                    .child(endpoint),
+                                    .child(display_endpoint),
                             ),
                     )
-                    .child(animated_bool(
-                        "wide_copy_btn_morph",
-                        copied_active,
-                        DURATION_FAST,
-                        ease_out_cubic,
-                        move |copy_t| {
-                            let c_bg = copy_accent.mix(copy_success, copy_t);
-                            let c_hov = copy_accent_hov.mix(copy_success, copy_t);
-                            let on_copy = std::rc::Rc::clone(&on_copy);
-                            render_custom_button(
-                                "wide-copy-endpoint-btn",
-                                is_dark,
-                                copy_label,
-                                Some(copy_icon),
-                                None,
-                                42.0,
-                                18.0,
-                                10.0,
-                                c_bg,
-                                c_hov,
-                                None,
-                                copy_fg,
-                                13.0,
-                                true,
-                                false,
-                                move |ev, win, cx| on_copy(ev, win, cx),
-                            )
-                            .into_any_element()
-                        },
-                    )),
+                    .when(can_copy_endpoint, |row| {
+                        row.child(animated_bool(
+                            "wide_copy_btn_morph",
+                            copied_active,
+                            DURATION_FAST,
+                            ease_out_cubic,
+                            move |copy_t| {
+                                let c_bg = copy_accent.mix(copy_success, copy_t);
+                                let c_hov = copy_accent_hov.mix(copy_success, copy_t);
+                                let on_copy = std::rc::Rc::clone(&on_copy);
+                                render_custom_button(
+                                    "wide-copy-endpoint-btn",
+                                    is_dark,
+                                    copy_label,
+                                    Some(copy_icon),
+                                    None,
+                                    42.0,
+                                    18.0,
+                                    10.0,
+                                    c_bg,
+                                    c_hov,
+                                    None,
+                                    copy_fg,
+                                    13.0,
+                                    true,
+                                    false,
+                                    move |ev, win, cx| on_copy(ev, win, cx),
+                                )
+                                .into_any_element()
+                            },
+                        ))
+                    }),
             )
             // 4-Column Typographic Metrics Strip
             .child(
@@ -4079,13 +4166,25 @@ impl WaldoGuiView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (lang, server_status, endpoint, connected, current_mode, top_logs, copied_active) = {
+        let (
+            lang,
+            server_status,
+            mcp_http_enabled,
+            mcp_stdio_enabled,
+            endpoint,
+            connected,
+            current_mode,
+            top_logs,
+            copied_active,
+        ) = {
             let mut g = self.app.lock().expect("app lock");
             let copied = g.check_endpoint_copy_feedback();
             let top: Vec<_> = g.logs.iter().take(3).cloned().collect();
             (
                 g.language,
                 g.server_status.clone(),
+                g.config.server.mcp_http_enabled,
+                g.config.server.mcp_stdio_enabled,
                 g.mcp_endpoint_url(),
                 g.connected_client_count(),
                 g.config.security.mode,
@@ -4099,6 +4198,9 @@ impl WaldoGuiView {
 
         let tr = lang.tr();
         let is_running = matches!(server_status, ServerStatus::Running { .. });
+        let is_stdio_only_active = !mcp_http_enabled && mcp_stdio_enabled;
+        let is_effective_ready = !matches!(server_status, ServerStatus::Error(_))
+            && (is_running || is_stdio_only_active);
         let is_dark = t.is_dark();
         let now_utc = Utc::now();
         let glow_time = pulse.map(|_| self.pulse_origin.elapsed().as_secs_f32());
@@ -4113,24 +4215,38 @@ impl WaldoGuiView {
         } else {
             Color::hex(0x3a6a44)
         };
-        let (line1, line2) = if is_running {
+        let (line1, line2) = if is_effective_ready {
             (tr.compact_headline_ready_1, tr.compact_headline_2)
         } else {
             (tr.compact_headline_paused_1, tr.compact_headline_2)
         };
         let status_text = match &server_status {
-            ServerStatus::Running { started_at } => {
+            ServerStatus::Running { started_at } if mcp_http_enabled => {
                 let secs = Utc::now()
                     .signed_duration_since(*started_at)
                     .num_seconds()
                     .max(0) as u64;
                 lang.fmt_compact_running_pill(secs)
             }
+            ServerStatus::Running { .. } if mcp_stdio_enabled => "Stdio Ready".to_string(),
+            ServerStatus::Running { .. } => tr.compact_pill_paused.to_string(),
+            ServerStatus::Stopped if is_stdio_only_active => "Stdio Ready".to_string(),
             ServerStatus::Stopped => tr.compact_pill_paused.to_string(),
             ServerStatus::Error(_) => tr.compact_pill_setup.to_string(),
         };
-        let dot_color = if is_running { status_green } else { t.warning };
-        let endpoint_for_copy = endpoint.clone();
+        let dot_color = if is_effective_ready {
+            status_green
+        } else {
+            t.warning
+        };
+        let (display_endpoint, can_copy_endpoint) = if mcp_http_enabled {
+            (endpoint, true)
+        } else if mcp_stdio_enabled {
+            ("waldo stdio".to_string(), true)
+        } else {
+            (tr.overview_mcp_disabled_hint.to_string(), false)
+        };
+        let endpoint_for_copy = display_endpoint.clone();
         let copy_accent = t.accent;
         let copy_accent_hov = t.accent_hover;
         let copy_success = t.success;
@@ -4194,7 +4310,7 @@ impl WaldoGuiView {
                                 drop(g);
                                 cx.notify();
                             }))
-                            .child(render_status_dot(dot_color, pulse, is_running))
+                            .child(render_status_dot(dot_color, pulse, is_effective_ready))
                             .child(
                                 div()
                                     .text_size(px(12.5))
@@ -4202,6 +4318,37 @@ impl WaldoGuiView {
                                     .text_color(dot_color.to_hsla())
                                     .child(status_text),
                             ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(6.0))
+                            .child(render_access_toggle_chip(
+                                t,
+                                "compact-mcp-http-chip",
+                                tr.overview_chip_mcp_http.to_string(),
+                                mcp_http_enabled,
+                                cx.listener(|this, _, _, cx| {
+                                    this.app.lock().expect("app lock").toggle_mcp_http_feature();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(render_access_toggle_chip(
+                                t,
+                                "compact-mcp-stdio-chip",
+                                tr.overview_chip_mcp_stdio.to_string(),
+                                mcp_stdio_enabled,
+                                cx.listener(|this, _, _, cx| {
+                                    this.app
+                                        .lock()
+                                        .expect("app lock")
+                                        .toggle_mcp_stdio_feature();
+                                    cx.notify();
+                                }),
+                            )),
                     ),
             )
             .child(
@@ -4215,7 +4362,7 @@ impl WaldoGuiView {
                             .text_size(px(20.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(t.text.to_hsla())
-                            .child(if is_running {
+                            .child(if is_effective_ready {
                                 tr.compact_hero_ready
                             } else {
                                 tr.compact_hero_paused
@@ -4282,41 +4429,46 @@ impl WaldoGuiView {
                                 div()
                                     .font_family("monospace")
                                     .text_size(px(13.0))
-                                    .text_color(t.text.to_hsla())
+                                    .text_color(
+                                        (if can_copy_endpoint { t.text } else { t.muted })
+                                            .to_hsla(),
+                                    )
                                     .truncate()
-                                    .child(endpoint),
+                                    .child(display_endpoint),
                             ),
                     )
-                    .child(animated_bool(
-                        "compact_copy_btn_morph",
-                        copied_active,
-                        DURATION_FAST,
-                        ease_out_cubic,
-                        move |copy_t| {
-                            let c_bg = copy_accent.mix(copy_success, copy_t);
-                            let c_hov = copy_accent_hov.mix(copy_success, copy_t);
-                            let on_copy = std::rc::Rc::clone(&on_copy);
-                            render_custom_button(
-                                "compact-copy-endpoint-btn",
-                                is_dark,
-                                copy_label,
-                                Some(copy_icon),
-                                None,
-                                42.0,
-                                18.0,
-                                13.0,
-                                c_bg,
-                                c_hov,
-                                None,
-                                copy_fg,
-                                13.5,
-                                true,
-                                false,
-                                move |ev, win, cx| on_copy(ev, win, cx),
-                            )
-                            .into_any_element()
-                        },
-                    )),
+                    .when(can_copy_endpoint, |row| {
+                        row.child(animated_bool(
+                            "compact_copy_btn_morph",
+                            copied_active,
+                            DURATION_FAST,
+                            ease_out_cubic,
+                            move |copy_t| {
+                                let c_bg = copy_accent.mix(copy_success, copy_t);
+                                let c_hov = copy_accent_hov.mix(copy_success, copy_t);
+                                let on_copy = std::rc::Rc::clone(&on_copy);
+                                render_custom_button(
+                                    "compact-copy-endpoint-btn",
+                                    is_dark,
+                                    copy_label,
+                                    Some(copy_icon),
+                                    None,
+                                    42.0,
+                                    18.0,
+                                    13.0,
+                                    c_bg,
+                                    c_hov,
+                                    None,
+                                    copy_fg,
+                                    13.5,
+                                    true,
+                                    false,
+                                    move |ev, win, cx| on_copy(ev, win, cx),
+                                )
+                                .into_any_element()
+                            },
+                        ))
+                    }),
             );
 
         let radio_cards = [
