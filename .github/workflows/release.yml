@@ -203,16 +203,16 @@ jobs:
       - name: Verify installed MSI payload and CLI
         timeout-minutes: 5
         run: |
+          . ./packaging/windows/invoke-cli.ps1
           $version = $env:RELEASE_TAG.Substring(1)
           $installDir = "$env:ProgramFiles/Waldo"
           $binary = "$installDir/waldo.exe"
           foreach ($f in @("waldo.exe", "waldo.ico", "waldo.example.toml", "README.md", "LICENSE", "licenses/gpui-input-APACHE-2.0.txt")) {
             if (!(Test-Path "$installDir/$f")) { throw "Missing installed MSI file: $f" }
           }
-          $ver = (& $binary --version).Trim()
-          if ($LASTEXITCODE -ne 0 -or $ver -ne "waldo $version") { throw "Installed MSI version mismatch: $ver" }
-          & $binary --has-gui
-          if ($LASTEXITCODE -ne 0) { throw "Installed MSI binary missing GUI feature ($LASTEXITCODE)" }
+          $ver = Invoke-WaldoCli -FilePath $binary -Arguments @("--version")
+          if ($ver -ne "waldo $version") { throw "Installed MSI version mismatch: $ver" }
+          [void](Invoke-WaldoCli -FilePath $binary -Arguments @("--has-gui"))
       - name: Uninstall MSI
         if: always() && steps.install-msi.outcome == 'success'
         timeout-minutes: 5
@@ -225,6 +225,7 @@ jobs:
       - name: Verify Setup.exe installer, portable ZIP, and headless ZIP
         timeout-minutes: 8
         run: |
+          . ./packaging/windows/invoke-cli.ps1
           $version = $env:RELEASE_TAG.Substring(1)
           $prefix = "target/dist/waldo-$version-windows-x86_64"
           $binary = "$env:ProgramFiles/Waldo/waldo.exe"
@@ -234,8 +235,8 @@ jobs:
           $result = Start-Process $setup -ArgumentList "/install /quiet /norestart" -Wait -PassThru
           if ($result.ExitCode -ne 0) { throw "Setup.exe install failed ($($result.ExitCode))" }
           try {
-            $sver = (& $binary --version).Trim()
-            if ($LASTEXITCODE -ne 0 -or $sver -ne "waldo $version") { throw "Setup.exe installed version mismatch: $sver" }
+            $sver = Invoke-WaldoCli -FilePath $binary -Arguments @("--version")
+            if ($sver -ne "waldo $version") { throw "Setup.exe installed version mismatch: $sver" }
           } finally {
             $result = Start-Process $setup -ArgumentList "/uninstall /quiet /norestart" -Wait -PassThru
             if ($result.ExitCode -ne 0 -or (Test-Path $binary)) { throw "Setup.exe uninstall failed ($($result.ExitCode))" }
@@ -247,7 +248,7 @@ jobs:
           foreach ($f in @("waldo.exe", "waldo.ico", "waldo.example.toml", "README.md", "LICENSE", "licenses/gpui-input-APACHE-2.0.txt")) {
             if (!(Test-Path "$extract/$f")) { throw "Missing portable ZIP file: $f" }
           }
-          $pver = (& "$extract/waldo.exe" --version).Trim()
+          $pver = Invoke-WaldoCli -FilePath "$extract/waldo.exe" -Arguments @("--version")
           if ($pver -ne "waldo $version") { throw "Unexpected portable version: $pver" }
 
           $hextract = "$env:RUNNER_TEMP/Waldo-Headless"
@@ -256,7 +257,7 @@ jobs:
           foreach ($f in @("waldo.exe", "waldo.example.toml", "README.md", "LICENSE")) {
             if (!(Test-Path "$hextract/$f")) { throw "Missing headless ZIP file: $f" }
           }
-          $hver = (& "$hextract/waldo.exe" --version).Trim()
+          $hver = Invoke-WaldoCli -FilePath "$hextract/waldo.exe" -Arguments @("--version")
           if ($hver -ne "waldo $version") { throw "Unexpected headless version: $hver" }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

@@ -6,6 +6,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "invoke-cli.ps1")
 $RootDir = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 Push-Location $RootDir
 
@@ -41,8 +42,8 @@ try {
         }
 
         $HeadlessBin = (Resolve-Path "target\$Target\release\waldo.exe").Path
-        $ActualVer = (& $HeadlessBin --version).Trim()
-        if ($LASTEXITCODE -ne 0 -or $ActualVer -ne "waldo $Version") {
+        $ActualVer = Invoke-WaldoCli -FilePath $HeadlessBin -Arguments @("--version")
+        if ($ActualVer -ne "waldo $Version") {
             throw "Headless executable version mismatch: $ActualVer (expected waldo $Version)"
         }
 
@@ -87,10 +88,11 @@ try {
     }
 
     $GuiBin = (Resolve-Path "target\$Target\release\waldo.exe").Path
-    $ActualVer = (& $GuiBin --version).Trim()
-    if ($LASTEXITCODE -ne 0 -or $ActualVer -ne "waldo $Version") {
+    $ActualVer = Invoke-WaldoCli -FilePath $GuiBin -Arguments @("--version")
+    if ($ActualVer -ne "waldo $Version") {
         throw "Desktop executable version mismatch: $ActualVer (expected waldo $Version)"
     }
+    [void](Invoke-WaldoCli -FilePath $GuiBin -Arguments @("--has-gui"))
 
     $StageDir = Join-Path $RootDir "target\windows-dist\Waldo"
     if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }

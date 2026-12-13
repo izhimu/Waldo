@@ -1886,18 +1886,31 @@ fn attach_windows_parent_console_if_cli() {
 
     // SAFETY: Standard Win32 `kernel32` handle inspection & restoration around `AttachConsole`.
     unsafe {
-        let saved: [(u32, *mut core::ffi::c_void); 3] =
-            [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|slot| {
-                let h = GetStdHandle(slot);
-                let valid =
-                    !h.is_null() && (h as isize) != -1 && GetFileType(h) != FILE_TYPE_UNKNOWN;
-                (slot, if valid { h } else { core::ptr::null_mut() })
-            });
+        let is_valid_handle = |h: *mut core::ffi::c_void| -> bool {
+            !h.is_null() && (h as isize) != -1 && GetFileType(h) != FILE_TYPE_UNKNOWN
+        };
+        let saved_in = GetStdHandle(STD_INPUT_HANDLE);
+        let saved_out = GetStdHandle(STD_OUTPUT_HANDLE);
+        let saved_err = GetStdHandle(STD_ERROR_HANDLE);
+        let has_in = is_valid_handle(saved_in);
+        let has_out = is_valid_handle(saved_out);
+        let has_err = is_valid_handle(saved_err);
+
+        // When a caller explicitly redirects both stdout and stderr pipes (e.g. `ProcessStartInfo`
+        // or test harnesses), keep those pipes untouched without attaching to the parent console.
+        if has_out && has_err {
+            return;
+        }
+
         if AttachConsole(ATTACH_PARENT_PROCESS) != 0 {
-            for (slot, handle) in saved {
-                if !handle.is_null() {
-                    let _ = SetStdHandle(slot, handle);
-                }
+            if has_in {
+                let _ = SetStdHandle(STD_INPUT_HANDLE, saved_in);
+            }
+            if has_out {
+                let _ = SetStdHandle(STD_OUTPUT_HANDLE, saved_out);
+            }
+            if has_err {
+                let _ = SetStdHandle(STD_ERROR_HANDLE, saved_err);
             }
         }
     }
