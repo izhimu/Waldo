@@ -121,7 +121,7 @@ enum Commands {
         /// Reject inbound worker node tunnel connections (outbound worker tunnels only)
         #[arg(long)]
         no_accept_workers: bool,
-        /// Do not expose local host workspaces to MCP clients (route exclusively to paired remote workers)
+        /// Do not share local host workspaces with MCP clients or paired peers
         #[arg(long)]
         no_local_workspaces: bool,
         /// Override security mode
@@ -265,7 +265,7 @@ enum NodeCommands {
         /// Explicit external WebSocket Gateway URL (e.g. `wss://waldo.example.com/cluster/tunnel`)
         #[arg(long)]
         url: Option<String>,
-        /// Authorize the joining node as a trusted remote Management Node (capable of approving OAuth & node joins)
+        /// Legacy manager-role metadata (current paired peers can manage in either direction)
         #[arg(long)]
         grant_management: bool,
         /// Pre-approve the single-use ticket so pairing completes without an extra interactive SAS confirmation step
@@ -530,7 +530,7 @@ fn try_main() -> Result<()> {
                 if cfg.server.expose_local_workspaces {
                     ""
                 } else {
-                    " (local exposure disabled for MCP)"
+                    " (local sharing disabled for MCP and peers)"
                 }
             );
             for ws in &workspaces {
@@ -761,6 +761,9 @@ async fn run_serve(cfg: Config, config_path: PathBuf, mut secrets: PersistedSecr
         registry.clone(),
         audit.clone(),
     );
+    cluster.attach_config_path(config_path.clone());
+    cluster.set_fallback_oauth_clients(&secrets.oauth_clients);
+    let secrets_io_lock = cluster.secrets_io_lock();
     registry.attach_cluster(Arc::downgrade(&cluster));
     let dispatcher = Arc::new(McpDispatcher::new(registry, audit));
     dispatcher.set_mcp_enabled(cfg.server.mcp_enabled);
@@ -802,8 +805,7 @@ async fn run_serve(cfg: Config, config_path: PathBuf, mut secrets: PersistedSecr
         let cluster_bg = cluster.clone();
         let secrets_ref = shared_secrets.clone();
         let secrets_file = secrets_path_for_config(&config_path);
-        let cfg_file = config_path.clone();
-        let mut cfg_copy = cfg.clone();
+        let sec_io = secrets_io_lock.clone();
         tokio::spawn(async move {
             loop {
                 match cluster_rx.recv().await {
@@ -814,40 +816,35 @@ async fn run_serve(cfg: Config, config_path: PathBuf, mut secrets: PersistedSecr
                             Ok(()) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
                         ) {}
                         let next_workers = cluster_bg.export_trusted_workers();
+                        let next_fb_clients = cluster_bg.export_fallback_oauth_clients();
+                        let oauth_cfg_enabled = cfg.oauth.enabled;
                         let snap_secrets = {
                             let mut g = secrets_ref.lock().expect("secrets lock");
+                            let mut dirty = false;
                             if g.trusted_workers != next_workers {
                                 g.trusted_workers = next_workers;
-                                Some(g.clone())
-                            } else {
-                                None
+                                dirty = true;
                             }
+                            if !oauth_cfg_enabled && g.oauth_clients != next_fb_clients {
+                                g.oauth_clients = next_fb_clients;
+                                dirty = true;
+                            }
+                            dirty.then(|| g.clone())
                         };
                         if let Some(s) = snap_secrets {
                             let p = secrets_file.clone();
+                            let io_lock = sec_io.clone();
                             let _ = tokio::task::spawn_blocking(move || {
+                                let _guard = io_lock.lock().expect("secrets io lock");
                                 let _ = s.save_to_file(&p);
                             })
                             .await;
                         }
-                        let next_ceilings = cluster_bg.export_worker_ceilings();
-                        let next_upstreams = cluster_bg.export_upstreams();
-                        if cfg_copy.cluster.worker_ceilings != next_ceilings
-                            || cfg_copy.cluster.upstreams != next_upstreams
-                        {
-                            cfg_copy.cluster.worker_ceilings = next_ceilings.clone();
-                            cfg_copy.cluster.upstreams = next_upstreams.clone();
-                            let fallback_cfg = cfg_copy.clone();
-                            let cp = cfg_file.clone();
-                            let _ = tokio::task::spawn_blocking(move || {
-                                let mut merged =
-                                    Config::load_from_file(&cp).unwrap_or(fallback_cfg);
-                                merged.cluster.worker_ceilings = next_ceilings;
-                                merged.cluster.upstreams = next_upstreams;
-                                let _ = merged.save_to_file(&cp);
-                            })
-                            .await;
-                        }
+                        let cluster_persist = cluster_bg.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            cluster_persist.persist_live_cluster_routing();
+                        })
+                        .await;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -861,10 +858,12 @@ async fn run_serve(cfg: Config, config_path: PathBuf, mut secrets: PersistedSecr
         .cluster_bind
         .as_deref()
         .map(str::trim)
-        .filter(|b| !b.is_empty() && (!need_http_mcp || *b != cfg.server.bind.trim()))
+        .filter(|b| !b.is_empty() && *b != cfg.server.bind.trim())
         .map(String::from);
+    let need_http_surface =
+        cfg.server.transport == TransportMode::Http && (need_http_mcp || need_inbound_cluster);
 
-    if need_http_mcp {
+    if need_http_surface {
         let oauth = match cfg.resolve_oauth_secrets_with_store(Some(&secrets))? {
             Some((client_secret, approve_password)) => {
                 let svc = OAuthService::new(
@@ -912,7 +911,9 @@ async fn run_serve(cfg: Config, config_path: PathBuf, mut secrets: PersistedSecr
                                     persisted.clone()
                                 };
                                 let path = secrets_file.clone();
+                                let io_lock = secrets_io_lock.clone();
                                 let _ = tokio::task::spawn_blocking(move || {
+                                    let _guard = io_lock.lock().expect("secrets io lock");
                                     let _ = snapshot.save_to_file(&path);
                                 })
                                 .await;
@@ -929,8 +930,17 @@ async fn run_serve(cfg: Config, config_path: PathBuf, mut secrets: PersistedSecr
         cluster.attach_oauth(oauth.clone());
         cluster.sync_background_runtime();
 
-        let auth_token = cfg.resolve_auth_token_with_store(Some(&secrets))?;
-        if auth_token.is_none() && oauth.is_none() {
+        let mut auth_cfg = cfg.clone();
+        auth_cfg.server.mcp_enabled = true;
+        let auth_token = match auth_cfg.resolve_auth_token_with_store(Some(&secrets)) {
+            Ok(token) => token,
+            Err(_) if !need_http_mcp => None,
+            Err(err) => return Err(err),
+        };
+        cluster.set_mcp_auth_ready(
+            auth_token.is_some() || oauth.is_some() || cfg.server.allow_unauthenticated,
+        );
+        if need_http_mcp && auth_token.is_none() && oauth.is_none() {
             tracing::warn!(
                 "Running HTTP server WITHOUT authentication. Never expose an unauthenticated server to the public internet."
             );

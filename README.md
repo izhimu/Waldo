@@ -14,10 +14,10 @@
 
 Waldo 基于 **Rust** 与 **GPUI** 构建，通过 **单一可执行文件（原生桌面控制台 + 托盘常驻 + 无头服务端 + Stdio CLI）**，配合 **OAuth 2.1 + PKCE 本机实时批准**、**多工作区隔离**与 **脱敏 JSONL 审计日志**，实现零长效静态密钥的本地远程 MCP（Model Context Protocol）接入。
 
-[0.2.1 更新日志](CHANGELOG.md) · [主要功能](#主要功能) · [系统架构](#系统架构) · [工具集设计](#工具集设计) · [安装与快速开始](#安装与快速开始) · [发行与软件升级](docs/release-updates.md) · [安全与合规边界](#安全与合规边界) · [从源码开发](#从源码开发) · [路线图](#路线图) · [赞助支持](#赞助支持)
+[0.2.2 更新日志](CHANGELOG.md) · [主要功能](#主要功能) · [系统架构](#系统架构) · [工具集设计](#工具集设计) · [安装与快速开始](#安装与快速开始) · [发行与软件升级](docs/release-updates.md) · [安全与合规边界](#安全与合规边界) · [从源码开发](#从源码开发) · [路线图](#路线图) · [赞助支持](#赞助支持)
 
 > [!NOTE]
-> Waldo 源自科幻经典中用于远程精密操控的机械手 *Waldo*。当前 `v0.2.1` 已完整实现 Streamable HTTP / Stdio 双传输、内置 OAuth 2.1 + PKCE 授权网关、请求速率限制、多工作区按客户端隔离、参考 `pi-agent` 的核心工具集、审计凭据脱敏与自动轮转、统一对等节点与端到端加密（E2EE）分布式网格、基于 `perch-ui` + GPUI 的跨平台原生桌面控制台（Windows `Setup.exe` / `MSI` 安装版与便携版、macOS `DMG`、Linux 四种发行包）、无 GUI 纯服务端发行版，以及经 SHA-256 校验的桌面端与 CLI 在线软件升级；高危操作交互式二次确认见[路线图](#路线图)。
+> Waldo 源自科幻经典中用于远程精密操控的机械手 *Waldo*。当前 `v0.2.2` 已完整实现 Streamable HTTP / Stdio 双传输、内置 OAuth 2.1 + PKCE 授权网关、全网统一客户端与接入节点精细控制、请求速率限制、跨节点多工作区按客户端隔离、参考 `pi-agent` 的核心工具集、审计凭据脱敏与自动轮转、统一对等节点与端到端加密（E2EE）分布式网格、基于 `perch-ui` + GPUI 的跨平台原生桌面控制台（Windows `Setup.exe` / `MSI` 安装版与便携版、macOS `DMG`、Linux 四种发行包）、无 GUI 纯服务端发行版，以及经 SHA-256 校验的桌面端与 CLI 在线软件升级；高危操作交互式二次确认见[路线图](#路线图)。
 
 ![Waldo 桌面控制台总览](docs/screenshots/overview.png)
 
@@ -177,7 +177,7 @@ cargo install --git https://github.com/izhimu/Waldo --no-default-features
 waldo serve                                    # 启动无头对等节点（默认启用 Streamable HTTP MCP + 管理节点）
 waldo serve --no-local-workspaces --no-management --cluster-bind 10.0.0.1:18787  # 纯 MCP 汇聚网关（隐藏本机文件、管理面委托给远程桌面端、双端口物理隔离）
 waldo serve --no-mcp --no-management --no-accept-workers  # 纯出站工作节点（0 监听端口，仅通过加密反向隧道向上游提供工作区）
-waldo node invite --grant-management --pre-approve        # 签发一次性「管理节点认领码」（供远程桌面端/CLI 认领管理权限）
+waldo node invite --pre-approve                           # 签发一次性对等节点邀请链接
 waldo node join "waldo://join/<ticket>"        # 通过出站 E2EE 反向隧道接入远程对等节点（支持穿透任意 NAT/VPN/公网）
 waldo node pending                             # 查看本机及所有受管远程 Hub 上待核验的 6 位 SAS 节点配对请求
 waldo node approve <SAS> --hub vps-mcp --ceiling workspace-write  # 跨节点远程批准新工作节点接入指定 Hub
@@ -194,7 +194,7 @@ waldo update --gui --yes                       # （Linux 便携版）保留全�
 
 ### 2. 启动桌面控制台并暴露 HTTPS 隧道
 
-首次直接运行 `waldo` 时，会在系统用户目录自动完成配置与零静态密钥 OAuth 2.1 初始化，并打开 5 页签原生桌面控制台（**概览 / 工作区 / 活动记录 / 访问与授权 / 设置**）：
+首次直接运行 `waldo` 时，会在系统用户目录自动完成配置与零静态密钥 OAuth 2.1 初始化，并打开 6 页签原生桌面控制台（**概览 / 工作区 / 节点 / 活动记录 / 访问与授权 / 设置**）：
 
 ```sh
 # 启动原生桌面控制台（默认监听 127.0.0.1:8787）
@@ -254,8 +254,11 @@ path = "/path/to/Notes"
 mode = "read-only"
 
 [client_workspaces]
-waldo-gemini = ["waldo", "notes"]
+waldo-gemini = ["waldo", "intranet-srv/notes"]
 waldo-chatgpt = ["notes"]
+
+[client_mcp_nodes]
+waldo-gemini = ["vps-mcp", "linux-workstation"]
 ```
 
 完整配置说明见 [waldo.example.toml](waldo.example.toml)。如仅用于本地脚本直连，也可在「设置」或配置文件中使用环境变量 `WALDO_AUTH_TOKEN` 启用静态 Bearer Token。
@@ -265,10 +268,11 @@ waldo-chatgpt = ["notes"]
 <details>
 <summary>对等节点（Peer Node）特性开关与多机异构组网（公网 VPS + 内网工作节点 + 桌面端远程管理）</summary>
 
-Waldo 采用统一的**对等节点（Peer Node）架构**：每个实例本质对等（均可持有本地工作区并主动向外建立加密反向隧道），同时支持按需独立开关两项核心能力，且**不绑定任何特定 VPN SDK**（原生兼容公网 `wss://`、局域网、WireGuard、Tailscale、ZeroTier 或企业专线）：
+Waldo 采用统一的**对等节点（Peer Node）架构**：每个实例本质对等（均可持有本地工作区并主动向外建立加密反向隧道），各项能力可独立开关，且**不绑定任何特定 VPN SDK**（原生兼容公网 `wss://`、局域网、WireGuard、Tailscale、ZeroTier 或企业专线）：
 
-- **MCP 服务器（`server.mcp_enabled`）**：支持远端 Streamable HTTP（`/mcp`）与本地 `stdio`（`--transport stdio`，可与后台集群管理监听并行运行）；关闭后 `/mcp` 立即下线，配合 `server.expose_local_workspaces = false` 可让公网 VPS 纯做路由汇聚而不向 AI 暴露宿主机任何目录。
-- **管理节点（`cluster.management_enabled`）**：统一管控**其他对等节点的 6 位 SAS 接入审批**与 **MCP OAuth 2.1 一次性配对码授权审批 / 令牌吊销**。支持基于 `Ed25519` 签名的**跨节点委托远程管理**：公网无头 VPS 关闭本地管理面后，内网桌面 GUI 节点只需一条出站反向隧道即可在图形界面实时弹窗审核 VPS 收到的节点接入申请与公网 MCP OAuth 授权请求（未绑定任何管理节点时新注册自动熔断锁定 `403`）。
+- **MCP 服务器（`server.mcp_enabled`）**：支持远端 Streamable HTTP（`/mcp`）与本地 `stdio`（`--transport stdio`，可与后台集群管理监听并行运行）；关闭后 `/mcp` 立即下线，但不影响通过节点隧道共享本机目录。`list_nodes` / `list_workspaces` 可发现整个已同步节点网络，并通过 `node` + `workspace` 调用相应工作区。
+- **本机目录共享（`server.expose_local_workspaces`）**：独立控制本机工作区是否提供给 MCP 客户端和已配对节点；设为 `false` 可让公网 VPS 纯做路由汇聚而不暴露宿主机目录。
+- **对等网络管理（`cluster.management_enabled`）**：每个节点独立启用网络管理职能，任意方向的已配对隧道都可双向下发 **6 位 SAS 接入审批、MCP OAuth 2.1 客户端新建 / 删除、一次性配对码授权审批及令牌吊销**，并可远程设置 MCP、目录共享、审批管理和局域网发现，或创建远程工作区。管理命令使用 `Ed25519` 签名并经端到端加密传输；节点可以互相管理整个网络，不要求上级网关或特定连接方向。
 - **物理分端口与标准 CIDR 白名单**：通过 `cluster.cluster_bind` 可将 `/cluster/*` 节点互联端点从公网 MCP 端口剥离至内网/虚拟网卡 IP，并配合 `cluster.cluster_allow_cidrs` 实施标准 IPv4/IPv6 网段过滤。
 
 #### 典型三节点配置与配对流程
@@ -288,18 +292,18 @@ Waldo 采用统一的**对等节点（Peer Node）架构**：每个实例本质�
    enabled = true
    node_id = "vps-mcp"
    node_alias = "Public-VPS-MCP"
-   management_enabled = false           # 关闭本地开放审批，委托给受信任管理节点
+   management_enabled = true            # 启用本节点的对等网络管理职能
    accept_workers = true
    lan_discovery = false
    cluster_bind = "10.10.0.1:18787"     # 仅在内网/VPN 网卡监听 /cluster/tunnel（或用公网 wss://）
    cluster_allow_cidrs = ["10.10.0.0/16", "100.64.0.0/10"]
    ```
-   启动 `waldo serve` 后，在 VPS 终端签发一次性管理节点认领码：
+   启动 `waldo serve` 后，在 VPS 终端签发一次性对等节点邀请码：
    ```sh
-   waldo node invite --grant-management --pre-approve --url ws://10.10.0.1:18787/cluster/tunnel
+   waldo node invite --pre-approve --url ws://10.10.0.1:18787/cluster/tunnel
    ```
-2. **个人笔记本电脑（GUI 桌面版：提供本地工作区 + 作为全局图形化管理节点）**
-   打开桌面端 **「工作节点」** 页签，确保 **「管理节点」** 已启用，粘贴上述 `waldo://join/...` 认领链接接入 VPS。此后在笔记本 GUI 的「远程受管中心」卡片即可直接为 VPS 一键复制新工作节点邀请码，并实时图形化审核内网服务器的 SAS 接入请求与云端 AI 平台发往 VPS 的 OAuth 2.1 配对请求。
+2. **个人笔记本电脑（GUI 桌面版：提供本地工作区 + 对等网络管理）**
+   打开桌面端 **「节点」** 页签，启用网络管理职能，粘贴上述 `waldo://join/...` 邀请链接连接 VPS。两端完成配对后，任意一方都可以沿现有隧道管理另一方；笔记本可远程设置 VPS 的 MCP、目录共享、审批管理与局域网发现，并创建远程工作区。OAuth 客户端与访问策略在 **「访问与授权」** 单一列表中全网统一管理：新建或删除客户端（含原配置文件中的 `oauth.client_id`）、勾选跨节点 **「工作区授权」**（`<node>/<workspace>`）以及限定允许接入的 **「接入节点」**（`[client_mcp_nodes]`）都会自动同步到全网所有节点（后上线或重连的节点也会自动对齐客户端与策略），而实际签发的 Access / Refresh Token 仅保存在完成授权的各个 MCP 节点本地 `secrets.json` 中，绝不跨网传输。
 3. **内网服务器（无头版：0 监听端口的纯出站工作节点）**
    在 `waldo.toml` 配置好代码工作区后，无需开放任何入站端口：
    ```sh

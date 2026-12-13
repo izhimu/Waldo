@@ -196,10 +196,7 @@ impl ToolRegistry {
     pub fn reload_from_config(&self, cfg: &Config) -> Result<()> {
         let (file_queue, existing_pool) = {
             let guard = self.state.read().expect("tool registry lock poisoned");
-            let pool = guard
-                .workspaces
-                .first()
-                .map(|w| w.security.overflow_pool());
+            let pool = guard.workspaces.first().map(|w| w.security.overflow_pool());
             (guard.file_queue.clone(), pool)
         };
         let next_state = Self::build_state_from_config(cfg, file_queue, existing_pool)?;
@@ -307,7 +304,8 @@ impl ToolRegistry {
 
     fn compile_descriptors(enabled_names: &[String]) -> (HashSet<String>, Arc<[ToolDescriptor]>) {
         let mut enabled = HashSet::new();
-        let mut descriptors = Vec::with_capacity(enabled_names.len() + BUILTIN_DISCOVERY_TOOLS.len());
+        let mut descriptors =
+            Vec::with_capacity(enabled_names.len() + BUILTIN_DISCOVERY_TOOLS.len());
 
         // Always expose node/workspace discovery & session binding tools first so Agents see them upfront.
         for builtin in BUILTIN_DISCOVERY_TOOLS {
@@ -382,9 +380,7 @@ impl ToolRegistry {
                 None
             }
         };
-        let remote_max = self
-            .cluster()
-            .and_then(|c| c.max_remote_effective_mode());
+        let remote_max = self.cluster().and_then(|c| c.max_remote_effective_mode());
         match (local_max, remote_max) {
             (Some(l), Some(r)) => l.max(r),
             (Some(l), None) => l,
@@ -616,10 +612,8 @@ impl ToolRegistry {
         }
 
         let mut multi_node_active = !local_only && !expose_local;
-        if !local_only
-            && let Some(ref cluster) = cluster_opt
-        {
-            let workers = cluster.workers_snapshot();
+        if !local_only && let Some(ref cluster) = cluster_opt {
+            let workers = cluster.mcp_workers_snapshot();
             if !workers.is_empty() {
                 multi_node_active = true;
             }
@@ -717,7 +711,7 @@ impl ToolRegistry {
         }
 
         if let Some(cluster) = cluster_opt {
-            for worker in cluster.workers_snapshot() {
+            for worker in cluster.mcp_workers_snapshot() {
                 let auth_count = worker
                     .workspaces
                     .iter()
@@ -793,7 +787,10 @@ impl ToolRegistry {
             .await
     }
 
-    fn parse_node_and_workspace_args<'a>(&self, arguments: &'a Value) -> (Option<&'a str>, Option<&'a str>) {
+    fn parse_node_and_workspace_args<'a>(
+        &self,
+        arguments: &'a Value,
+    ) -> (Option<&'a str>, Option<&'a str>) {
         let explicit_node = arguments
             .get("node")
             .and_then(Value::as_str)
@@ -1245,7 +1242,9 @@ impl ToolRegistry {
                                 Some(&reason),
                             ),
                             audit_status: "error",
-                            audit_error: Some("node parameter required in multi-node cluster".to_string()),
+                            audit_error: Some(
+                                "node parameter required in multi-node cluster".to_string(),
+                            ),
                             workspace_alias: None,
                             node_id: None,
                             tunnel_rtt_ms: None,
@@ -1478,7 +1477,9 @@ impl ToolRegistry {
                 .iter()
                 .find(|w| w.id == target_entry.id)
                 .cloned()
-                .ok_or_else(|| anyhow::anyhow!("Local workspace '{}' no longer exists", target_entry.id))?;
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Local workspace '{}' no longer exists", target_entry.id)
+                })?;
             (
                 ws,
                 guard.file_queue.clone(),

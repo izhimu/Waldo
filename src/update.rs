@@ -201,7 +201,12 @@ pub fn check() -> Result<Check> {
 pub fn check_for_edition(edition: Option<EditionSwitch>) -> Result<Check> {
     let raw_build = option_env!("WALDO_RELEASE_BUILD");
     let (effective_build, allow_same_version) = resolve_edition_build_target(raw_build, edition)?;
-    check_at(&client()?, LATEST_RELEASE, effective_build, allow_same_version)
+    check_at(
+        &client()?,
+        LATEST_RELEASE,
+        effective_build,
+        allow_same_version,
+    )
 }
 
 pub(crate) fn resolve_edition_build_target(

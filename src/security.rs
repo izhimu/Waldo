@@ -133,7 +133,11 @@ impl SecurityGuard {
             if !canonical.is_dir() {
                 anyhow::bail!("allowed_root is not a directory: {}", canonical.display());
             }
-            let initial_git_stamp = if canonical.join(".git").exists() { 1 } else { 0 };
+            let initial_git_stamp = if canonical.join(".git").exists() {
+                1
+            } else {
+                0
+            };
             root_git_verified_ms.push(AtomicU64::new(initial_git_stamp));
             allowed_roots.push(canonical);
         }
@@ -325,7 +329,9 @@ impl SecurityGuard {
             return Err(SecurityError::CommandBlocked("rm -rf /".to_string()));
         }
         if is_raw_block_device_write(&normalized) {
-            return Err(SecurityError::CommandBlocked("raw block device write".to_string()));
+            return Err(SecurityError::CommandBlocked(
+                "raw block device write".to_string(),
+            ));
         }
         if is_shell_fork_bomb(command) {
             return Err(SecurityError::CommandBlocked("fork bomb".to_string()));
@@ -475,10 +481,7 @@ fn normalize_slashes(path: &Path) -> Cow<'_, str> {
 
 fn normalize_command_for_check(raw: &str) -> String {
     raw.split_whitespace()
-        .map(|tok| {
-            tok.trim_matches(['"', '\'', '\\'])
-                .to_lowercase()
-        })
+        .map(|tok| tok.trim_matches(['"', '\'', '\\']).to_lowercase())
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -488,7 +491,10 @@ fn is_root_rm_rf(normalized: &str) -> bool {
     for segment in normalized.split([';', '&', '|', '\n', '`', '(']) {
         let tokens: Vec<&str> = segment.split_whitespace().collect();
         let Some(rm_pos) = tokens.iter().position(|&t| {
-            matches!(t, "rm" | "/bin/rm" | "/usr/bin/rm" | "usr/bin/rm" | "bin/rm")
+            matches!(
+                t,
+                "rm" | "/bin/rm" | "/usr/bin/rm" | "usr/bin/rm" | "bin/rm"
+            )
         }) else {
             continue;
         };
@@ -666,8 +672,16 @@ mod tests {
             let guard = make_guard(tmp.path(), SecurityMode::Full, false);
             guard.register_overflow_file(overflow_file.clone());
             assert!(guard.is_overflow_file(&overflow_file));
-            assert!(guard.check_command("command \\rm -rf --no-preserve-root /").is_err());
-            assert!(guard.check_command("boom() { boom | boom & }; boom").is_err());
+            assert!(
+                guard
+                    .check_command("command \\rm -rf --no-preserve-root /")
+                    .is_err()
+            );
+            assert!(
+                guard
+                    .check_command("boom() { boom | boom & }; boom")
+                    .is_err()
+            );
             assert!(guard.check_command("cat zero > /dev/sda").is_err());
         }
         assert!(

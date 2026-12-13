@@ -10,9 +10,12 @@ use gpui::{
 };
 use perch_ui::{
     Color,
+    color::palette_color,
     components::{NavBadgeTone, WindowChromeLabels},
+    motion::{DURATION_FAST, animated_bool, ease_out_cubic},
     ui_length,
 };
+use std::rc::Rc;
 
 pub use perch_ui::components::{
     ButtonSize, ButtonVariant, ToggleBadgeTone, WindowChromeTone, active_window_resize_edges,
@@ -136,7 +139,7 @@ pub fn render_sidebar_nav_item(
     badge: Option<usize>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let nav_badge = badge.map(|count| (format!("{count}"), NavBadgeTone::Amber));
+    let nav_badge = badge.map(|count| (format!("{count}"), NavBadgeTone::Accent));
     perch_ui::components::sidebar_nav_item(t, id, label, icon, active, nav_badge, on_click)
 }
 
@@ -162,9 +165,94 @@ pub fn render_pill_item(
     font_size: f32,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    perch_ui::components::segmented_pill_item_sized(
-        t, id, label, None, active, badge, true, px_pad, py_pad, font_size, on_click,
-    )
+    let Some(count) = badge else {
+        return perch_ui::components::segmented_pill_item_sized(
+            t, id, label, None, active, None, true, px_pad, py_pad, font_size, on_click,
+        );
+    };
+
+    let el_id: ElementId = id.into();
+    let anim_id = (el_id.clone(), "waldo-pill-item-t");
+    let hover_bg = t.theme_color(
+        Color::hex_alpha(0x09090b, 0.04),
+        Color::hex_alpha(0xffffff, 0.045),
+    );
+    let press_bg = t.theme_color(
+        Color::hex_alpha(0x09090b, 0.075),
+        Color::hex_alpha(0xffffff, 0.085),
+    );
+    let muted_fg = t.muted;
+    let active_fg = t.text;
+    let idle_badge_bg = t.theme_color(
+        Color::hex_alpha(0x09090b, 0.065),
+        Color::hex_alpha(0xffffff, 0.085),
+    );
+    let active_badge_bg = t.accent.alpha(0.15);
+    let idle_badge_fg = t.muted;
+    let active_badge_fg = t.accent;
+    let badge_text = format!("{count}");
+    let label: SharedString = label.into();
+    let on_click = Rc::new(on_click);
+
+    div()
+        .flex_1()
+        .min_w_0()
+        .child(animated_bool(
+            anim_id,
+            active,
+            DURATION_FAST,
+            ease_out_cubic,
+            move |item_t| {
+                let text_color = palette_color(item_t, muted_fg, active_fg);
+                let badge_bg = palette_color(item_t, idle_badge_bg, active_badge_bg);
+                let badge_fg = palette_color(item_t, idle_badge_fg, active_badge_fg);
+                let on_click = Rc::clone(&on_click);
+                let label = label.clone();
+                let badge_text = badge_text.clone();
+                let el_id = el_id.clone();
+
+                div()
+                    .id(el_id)
+                    .w_full()
+                    .px(ui_length(px_pad))
+                    .py(ui_length(py_pad))
+                    .gap(ui_length(6.0))
+                    .rounded(ui_length(7.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |s| if active { s } else { s.bg(hover_bg) })
+                    .active(move |s| s.bg(press_bg))
+                    .on_click(move |ev, win, cx| on_click(ev, win, cx))
+                    .child(
+                        div()
+                            .text_size(ui_length(font_size))
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(text_color.to_hsla())
+                            .whitespace_nowrap()
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .px(ui_length(6.0))
+                            .py(ui_length(1.0))
+                            .rounded(ui_length(6.0))
+                            .bg(badge_bg)
+                            .font_family("monospace")
+                            .text_size(ui_length(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(badge_fg.to_hsla())
+                            .child(badge_text),
+                    )
+                    .into_any_element()
+            },
+        ))
+        .into_any_element()
 }
 
 /// Structured option toggle card with spring-animated pill switch, contextual badge,

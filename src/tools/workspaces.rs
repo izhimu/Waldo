@@ -107,9 +107,7 @@ impl ClusterWorkspaceEntry {
         if q.is_empty() {
             return false;
         }
-        self.id.eq_ignore_ascii_case(q)
-            || self.alias.eq_ignore_ascii_case(q)
-            || self.path == q
+        self.id.eq_ignore_ascii_case(q) || self.alias.eq_ignore_ascii_case(q) || self.path == q
     }
 
     pub fn matches_node_query(&self, query: &str) -> bool {
@@ -239,9 +237,7 @@ pub fn format_list_nodes_output(
         "activeCoordinate": active.map(WorkspaceCoordinate::qualified_id),
         "nodes": items,
     });
-    ToolOutput::text(
-        serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string()),
-    )
+    ToolOutput::text(serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string()))
 }
 
 pub fn format_list_workspaces_output(
@@ -262,8 +258,7 @@ pub fn format_list_workspaces_output(
             .find(|e| e.node_id == coord.node_id && e.id == coord.workspace_id)
     });
 
-    let selection_required =
-        (multi_node_active || authorized.len() > 1) && active_entry.is_none();
+    let selection_required = (multi_node_active || authorized.len() > 1) && active_entry.is_none();
 
     let items: Vec<Value> = authorized
         .iter()
@@ -305,9 +300,7 @@ pub fn format_list_workspaces_output(
         "workspaces": items,
     });
 
-    ToolOutput::text(
-        serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string()),
-    )
+    ToolOutput::text(serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string()))
 }
 
 pub fn format_select_workspace_output(
@@ -363,9 +356,7 @@ pub fn format_select_workspace_output(
         "workspace": entry.to_summary_json(session_bound),
         "message": note,
     });
-    ToolOutput::text(
-        serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string()),
-    )
+    ToolOutput::text(serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string()))
 }
 
 pub fn format_workspace_selection_required_output(

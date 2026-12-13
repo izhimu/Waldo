@@ -112,10 +112,15 @@ impl McpDispatcher {
 
     pub fn set_mcp_enabled(&self, enabled: bool) {
         self.mcp_enabled.store(enabled, Ordering::Relaxed);
+        if let Some(cluster) = self.cluster() {
+            cluster.set_mcp_enabled_runtime(enabled);
+        }
     }
 
     pub fn is_mcp_enabled(&self) -> bool {
-        self.mcp_enabled.load(Ordering::Relaxed)
+        self.cluster()
+            .map(|cluster| cluster.mcp_enabled())
+            .unwrap_or_else(|| self.mcp_enabled.load(Ordering::Relaxed))
     }
 
     pub fn cluster(&self) -> Option<Arc<crate::cluster::ClusterManager>> {
@@ -261,10 +266,7 @@ impl McpDispatcher {
 
         let mut audit_args = self.audit.prepare_arguments(&arguments);
         let multi_ws = self.tools.workspace_count() > 1;
-        let multi_node = self
-            .tools
-            .cluster()
-            .is_some_and(|c| c.has_remote_workers());
+        let multi_node = self.tools.cluster().is_some_and(|c| c.has_remote_workers());
         let started = Instant::now();
         match self
             .tools

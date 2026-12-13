@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.2 - 2026-12-13
+
+### Symmetric Peer Mesh Workbench & Unified Peer Directory
+- Unified the **Nodes** (`节点`) workbench (`src/gui/nodes.rs`, `src/cluster/`) into a single symmetric **Peer Nodes (`对等节点`)** + **LAN (`局域网`)** view (`ClusterSnapshot.peers`), merging inbound, outbound (including connecting and 6-digit SAS verification states), and multi-hop relayed mesh peers into one deduplicated card per node.
+- Enabled bidirectional `Ed25519`-signed peer administration across any paired tunnel (`SetMcpEnabled`, `SetExposeLocalWorkspaces`, `SetManagementEnabled`, `SetLanDiscovery`, `CreateWorkspace`, remote invite minting, and remote airlock/OAuth approvals), plus multi-hop routed tool execution (`visited_node_ids`) with cumulative per-hop `hop_ceiling` clamping (`Relay sovereignty denied`) and target-node `client_workspaces` defense-in-depth (`Worker sovereignty denied`).
+- Softened navigation and subtab count badges (`src/gui/components.rs`) from high-contrast warning yellow to translucent theme-accent and quiet neutral capsules.
+
+### Mesh-Unified OAuth 2.1 Control Plane & Fine-Grained Entry-Node / Cross-Node Scope
+- Consolidated **Access & OAuth (`访问与授权`)** (`src/gui/tabs.rs`, `src/gui.rs`) into a **single mesh-wide client list** (`已注册客户端`), removing separate local vs. remote hub client tables while keeping issued `access_token` and `refresh_token` credentials strictly isolated inside each authorizing MCP node's local `secrets.json`.
+- Added loop-free multi-hop `RemoteAdminAction::SyncMeshOAuth` replication (with automatic connect-time catch-up reconciliation for newly joined or previously offline peers, `fallback_oauth_clients` persistence for nodes without a local `OAuthService`, and legacy `RemoteAdminAction` fallback for `v0.2.1` peers) so registering/removing a client or revoking tokens from any Management Node takes effect across the entire mesh.
+- Added cross-node **Workspace Authorization (`工作区授权`)** chips (`<node>/<workspace>` rules in `[client_workspaces]`) and fine-grained **Allowed MCP Entry Nodes (`接入节点`)** controls (`[client_mcp_nodes]`), enforced immediately across `/oauth/authorize`, `/oauth/token`, and `/mcp` Bearer verification.
+- Added Linux headless `systemd` service installation (`scripts/install-headless.sh --systemd`, `docs/linux-systemd.md`) and unified `ClusterManager` config/secrets file locks across GUI and headless runtimes.
+
 ## 0.2.1 - 2026-12-13
 
 ### Native Window Chrome, Decluttered Nodes Workbench & Single-Instance Lifecycle

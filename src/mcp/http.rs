@@ -494,7 +494,13 @@ pub async fn serve_mcp_only_http_with_shutdown<F>(
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
-    serve_router_with_shutdown(bind, build_mcp_only_router(state), "MCP/OAuth HTTP", shutdown).await
+    serve_router_with_shutdown(
+        bind,
+        build_mcp_only_router(state),
+        "MCP/OAuth HTTP",
+        shutdown,
+    )
+    .await
 }
 
 pub async fn serve_cluster_http_with_shutdown<F>(
@@ -1045,7 +1051,10 @@ fn is_rfc6750_b64token(s: &str) -> bool {
 
 /// Validate Bearer credentials and return `Ok(optional_client_id)` on success, or a structured
 /// RFC 6750 `AuthFailure` distinguishing missing credentials, malformed headers, and invalid tokens.
-fn authorize_request(headers: &HeaderMap, state: &HttpState) -> Result<Option<String>, AuthFailure> {
+fn authorize_request(
+    headers: &HeaderMap,
+    state: &HttpState,
+) -> Result<Option<String>, AuthFailure> {
     if state.auth_token.is_none() && state.oauth.is_none() {
         return Ok(None);
     }
@@ -1088,11 +1097,7 @@ fn authorize_request(headers: &HeaderMap, state: &HttpState) -> Result<Option<St
     Err(AuthFailure::InvalidToken)
 }
 
-fn unauthorized_response(
-    headers: &HeaderMap,
-    state: &HttpState,
-    failure: AuthFailure,
-) -> Response {
+fn unauthorized_response(headers: &HeaderMap, state: &HttpState, failure: AuthFailure) -> Response {
     let oauth_suffix = state.oauth.as_ref().map(|oauth_svc| {
         let base = oauth_svc.resolve_base_url(headers);
         format!(

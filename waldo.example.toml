@@ -1,11 +1,11 @@
 [server]
-# 是否启用本节点的「MCP 服务器」特性（关闭后不对外提供 MCP 入口，仅作为对等工作节点或管理节点运行）
+# 是否启用本节点的「MCP 服务器」特性（关闭后不对外提供 MCP 入口，不影响节点互联与本机目录共享）
 mcp_enabled = true
 # MCP 传输模式: "http" | "stdio"
 transport = "http"
 # MCP / OAuth HTTP 监听地址（默认仅绑定本机回环，可通过反向代理对外提供 HTTPS）
 bind = "127.0.0.1:8787"
-# 是否将本机工作区暴露给 MCP 客户端（公网纯汇聚 VPS 可设为 false，仅路由已接入的远端工作节点）
+# 是否将本机工作区共享给 MCP 客户端与已配对节点（独立于 MCP 开关；公网纯汇聚 VPS 可设为 false）
 expose_local_workspaces = true
 # 可选：静态 Bearer Token 环境变量名（适用于 CLI / 脚本直连；开启 OAuth 2.1 后可留空）
 auth_token_env = "WALDO_AUTH_TOKEN"
@@ -38,7 +38,7 @@ enabled = true
 # 本机对外作为对等节点时的唯一标识与易读别名（本机自身工作区始终支持 "local" 别名）
 # node_id = "linux-workstation"
 # node_alias = "Linux-Workstation"
-# 是否启用「管理节点」特性（启用后可在桌面 GUI / CLI 审核其他工作节点接入申请与 MCP OAuth 2.1 认证申请；关闭且无远程管理节点时进入零新准入锁定态）
+# 是否启用本节点的网络管理职能（可管理任意方向的已配对节点、远程功能与工作区、OAuth 客户端及接入审批）
 management_enabled = true
 # 允许其他对等工作节点通过 /cluster/tunnel (Ed25519 + X25519 + ChaCha20-Poly1305 E2EE) 接入本节点
 accept_workers = true
@@ -56,7 +56,7 @@ heartbeat_timeout_secs = 45
 # [cluster.worker_ceilings]
 # macbook-pro = "workspace-write"
 
-# 本机作为工作节点主动接入的上游 Waldo Gateway 列表（支持桌面端扫码/粘贴 waldo://join/... 自动写入）
+# 本机主动连接的对等节点列表（兼容原 upstreams 配置字段，支持桌面端粘贴 waldo://join/... 自动写入）
 # [[cluster.upstreams]]
 # id = "team-gateway"
 # alias = "Team-MCP-Gateway"
@@ -93,10 +93,14 @@ require_git_repo_for_write = true
 # mode = "read-only"
 # require_git_repo_for_write = true
 
-# 按 OAuth 客户端分配可访问的工作区子集（未列出的客户端默认可访问全部工作区）
+# 按 OAuth 客户端分配可访问的工作区子集，支持本机工作区 ID 或跨节点 "<node>/<workspace>"（未列出的客户端默认可访问全网工作区）
 # [client_workspaces]
-# waldo-gemini = ["waldo", "quaker"]
+# waldo-gemini = ["waldo", "intranet-srv/quaker"]
 # waldo-chatgpt = ["quaker"]
+
+# 按 OAuth 客户端限制允许认证与接入的 MCP 入口节点（未列出的客户端默认允许在网内任意 MCP 节点接入）
+# [client_mcp_nodes]
+# waldo-gemini = ["vps-mcp", "linux-workstation"]
 # 强制屏蔽的敏感路径 glob 模式
 denied_globs = [
   "**/.env",

@@ -16,11 +16,6 @@ use crate::gui::{
 };
 use crate::i18n::Language;
 use crate::oauth::OAuthService;
-use perch_ui::{
-    Color,
-    motion::{DURATION_FAST, animated_presence_with_cx},
-};
-use std::time::Duration;
 use crate::update::{
     UpdatePhase, UpdateStatusNote, describe_download_progress, open_releases_page,
 };
@@ -29,7 +24,12 @@ use gpui::{
     AnyElement, ClipboardItem, Context, Corners, ElementId, FontWeight, Pixels, TextAlign, div,
     prelude::*, px,
 };
+use perch_ui::{
+    Color,
+    motion::{DURATION_FAST, animated_presence_with_cx},
+};
 use similar::ChangeTag;
+use std::time::Duration;
 
 impl WaldoGuiView {
     // =========================================================================
@@ -42,20 +42,11 @@ impl WaldoGuiView {
         wide: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (lang, workspaces_snapshot, registered_clients, client_workspaces) = {
+        let (lang, workspaces_snapshot, registered_clients) = {
             let mut g = self.app.lock().expect("app lock");
             g.config.ensure_workspaces_populated();
-            let clients: Vec<String> = g
-                .oauth_snapshot
-                .as_ref()
-                .map(|s| s.clients.iter().map(|c| c.client_id.clone()).collect())
-                .unwrap_or_default();
-            (
-                g.language,
-                g.config.workspaces.clone(),
-                clients,
-                g.config.client_workspaces.clone(),
-            )
+            let clients = g.unified_registered_client_ids();
+            (g.language, g.config.workspaces.clone(), clients)
         };
 
         let tr = lang.tr();
@@ -94,6 +85,7 @@ impl WaldoGuiView {
                     {
                         let mut g = this.app.lock().expect("app lock");
                         g.workspace_form = WorkspaceEditorForm::default();
+                        g.workspace_remote_hub = None;
                         g.open_dialog(ActiveDialog::WorkspaceEditor);
                     }
                     this.sync_inputs_from_app(wide, cx);
@@ -172,12 +164,7 @@ impl WaldoGuiView {
                         tr.ws_git_guard_on,
                     )
                 } else {
-                    (
-                        t.secondary,
-                        t.border,
-                        t.muted,
-                        tr.ws_git_guard_off,
-                    )
+                    (t.secondary, t.border, t.muted, tr.ws_git_guard_off)
                 };
                 let shortened_path = shorten_home_path(&ws.path);
                 let ws_for_edit = ws.clone();
@@ -196,11 +183,11 @@ impl WaldoGuiView {
                         .iter()
                         .enumerate()
                         .map(|(c_idx, cid)| {
-                            let allowed = match client_workspaces.get(cid) {
-                                None => true,
-                                Some(list) if list.is_empty() => true,
-                                Some(list) => list.iter().any(|id| id == &ws.id),
-                            };
+                            let allowed = self
+                                .app
+                                .lock()
+                                .expect("app lock")
+                                .is_client_allowed_on_qualified_ws(cid, "local", &ws.id);
                             let cid_click = cid.clone();
                             let ws_id_click = ws.id.clone();
                             render_access_toggle_chip(
@@ -213,14 +200,15 @@ impl WaldoGuiView {
                                     match g.toggle_client_workspace_access(&cid_click, &ws_id_click)
                                     {
                                         Ok(()) => {
-                                            let msg = g
-                                                .language
-                                                .fmt_client_ws_updated_toast(&cid_click);
+                                            let msg =
+                                                g.language.fmt_client_ws_updated_toast(&cid_click);
                                             g.show_toast(msg);
                                         }
                                         Err(()) => {
-                                            let msg =
-                                                g.language.tr().toast_keep_at_least_one_ws_for_client;
+                                            let msg = g
+                                                .language
+                                                .tr()
+                                                .toast_keep_at_least_one_ws_for_client;
                                             g.show_toast(msg);
                                         }
                                     }
@@ -305,9 +293,7 @@ impl WaldoGuiView {
                                                                 .bg(t.secondary)
                                                                 .font_family("monospace")
                                                                 .text_size(px(10.5))
-                                                                .text_color(
-                                                                    t.muted.to_hsla(),
-                                                                )
+                                                                .text_color(t.muted.to_hsla())
                                                                 .child(format!("#{}", ws.id)),
                                                         )
                                                         .child(
@@ -324,9 +310,7 @@ impl WaldoGuiView {
                                                                 .flex()
                                                                 .items_center()
                                                                 .child(svg_icon(
-                                                                    mode_icon,
-                                                                    11.0,
-                                                                    badge_fg,
+                                                                    mode_icon, 11.0, badge_fg,
                                                                 ))
                                                                 .child(
                                                                     div()
@@ -337,9 +321,11 @@ impl WaldoGuiView {
                                                                         .text_color(
                                                                             badge_fg.to_hsla(),
                                                                         )
-                                                                        .child(lang.mode_short(
-                                                                            ws.mode,
-                                                                        )),
+                                                                        .child(
+                                                                            lang.mode_short(
+                                                                                ws.mode,
+                                                                            ),
+                                                                        ),
                                                                 ),
                                                         )
                                                         .child(
@@ -403,12 +389,12 @@ impl WaldoGuiView {
                                             None,
                                             cx.listener(move |this, _, window, cx| {
                                                 {
-                                                    let mut g =
-                                                        this.app.lock().expect("app lock");
+                                                    let mut g = this.app.lock().expect("app lock");
                                                     g.workspace_form =
                                                         WorkspaceEditorForm::from_profile(
                                                             &ws_for_edit,
                                                         );
+                                                    g.workspace_remote_hub = None;
                                                     g.open_dialog(ActiveDialog::WorkspaceEditor);
                                                 }
                                                 this.sync_inputs_from_app(wide, cx);
@@ -428,8 +414,7 @@ impl WaldoGuiView {
                                                 false,
                                                 Some(tr.tip_delete_workspace.into()),
                                                 cx.listener(move |this, _, _, cx| {
-                                                    let mut g =
-                                                        this.app.lock().expect("app lock");
+                                                    let mut g = this.app.lock().expect("app lock");
                                                     g.pending_remove_workspace =
                                                         Some(ws_id_for_del.clone());
                                                     g.open_dialog(
@@ -540,7 +525,12 @@ impl WaldoGuiView {
                 .gap(px(10.0))
                 .flex()
                 .items_center()
-                .child(div().flex_1().min_w_0().child(self.log_search_input.clone()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(self.log_search_input.clone()),
+                )
                 .child(div().w(px(260.0)).flex_none().child(filter_pills))
                 .child(refresh_btn)
                 .into_any_element()
@@ -1020,21 +1010,39 @@ impl WaldoGuiView {
     ) -> impl IntoElement {
         let (
             lang,
-            oauth_enabled,
-            snapshot,
+            local_node_id,
+            local_node_alias,
+            local_oauth_enabled,
+            local_mcp_enabled,
+            any_peer_oauth_enabled,
             has_legacy_static,
-            workspaces_snapshot,
+            unified_clients,
+            mesh_nodes,
+            mesh_workspaces,
             client_workspaces,
+            client_mcp_nodes,
         ) = {
             let mut g = self.app.lock().expect("app lock");
+            g.config.ensure_workspaces_populated();
             g.maybe_tick_pending_oauth_snapshot_internal();
+            let peer_oauth = g
+                .cluster_snapshot
+                .peer_hub_snapshots
+                .iter()
+                .any(|h| h.oauth_enabled);
             (
                 g.language,
+                g.config.cluster.node_id.clone(),
+                g.config.cluster.node_alias.clone(),
                 g.oauth.is_some(),
-                g.oauth_snapshot.clone(),
+                g.config.server.mcp_enabled,
+                peer_oauth,
                 g.has_legacy_static_secrets(),
-                g.config.workspaces.clone(),
+                g.unified_oauth_clients(),
+                g.mesh_mcp_node_entries(),
+                g.mesh_workspace_entries(),
                 g.config.client_workspaces.clone(),
+                g.config.client_mcp_nodes.clone(),
             )
         };
         let tr = lang.tr();
@@ -1054,6 +1062,9 @@ impl WaldoGuiView {
         } else {
             Color::hex(0x315f3e)
         };
+
+        let mesh_oauth_ready =
+            local_oauth_enabled || any_peer_oauth_enabled || !unified_clients.is_empty();
 
         let top_bar: Option<AnyElement> = if !wide {
             Some(
@@ -1082,7 +1093,7 @@ impl WaldoGuiView {
                                     .child(tr.oauth_compact_sub),
                             ),
                     )
-                    .when(oauth_enabled, |row| {
+                    .when(mesh_oauth_ready, |row| {
                         row.child(waldo_button(
                             "oauth-new-client-compact",
                             t,
@@ -1107,7 +1118,7 @@ impl WaldoGuiView {
                     })
                     .into_any_element(),
             )
-        } else if oauth_enabled {
+        } else if mesh_oauth_ready {
             Some(
                 div()
                     .w_full()
@@ -1140,7 +1151,7 @@ impl WaldoGuiView {
             None
         };
 
-        let Some(snap) = snapshot else {
+        if !mesh_oauth_ready {
             return div()
                 .w_full()
                 .gap(px(16.0))
@@ -1148,12 +1159,17 @@ impl WaldoGuiView {
                 .flex_col()
                 .when_some(top_bar, |d, b| d.child(b))
                 .child(self.render_enable_oauth_card(t, wide, cx));
-        };
+        }
 
-        let total_tokens = snap.access_tokens.len() + snap.refresh_tokens.len();
-        let show_ws_chips = workspaces_snapshot.len() > 1;
+        let total_tokens: usize = unified_clients
+            .iter()
+            .map(|c| c.active_access_tokens + c.active_refresh_tokens)
+            .sum();
+        let multi_node_mesh = mesh_nodes.len() > 1;
+        let show_node_chips = multi_node_mesh || !client_mcp_nodes.is_empty();
+        let show_ws_chips = mesh_workspaces.len() > 1 || multi_node_mesh;
 
-        let clients_body: AnyElement = if snap.clients.is_empty() {
+        let clients_body: AnyElement = if unified_clients.is_empty() {
             div()
                 .w_full()
                 .py(px(32.0))
@@ -1171,128 +1187,255 @@ impl WaldoGuiView {
                 .w_full()
                 .flex()
                 .flex_col()
-                .children(snap.clients.iter().enumerate().flat_map(|(idx, client)| {
-                    let mut els: Vec<AnyElement> = Vec::with_capacity(2);
-                    if idx > 0 {
-                        els.push(
-                            div()
-                                .w_full()
-                                .px(px(20.0))
-                                .child(div().w_full().h(px(1.0)).bg(t.border))
-                                .into_any_element(),
-                        );
-                    }
-
-                    let client_tokens: Vec<_> = snap
-                        .access_tokens
+                .children(
+                    unified_clients
                         .iter()
-                        .filter(|tok| tok.client_id == client.client_id)
-                        .collect();
-                    let active_count = client_tokens.len();
-                    let refresh_count = snap
-                        .refresh_tokens
-                        .iter()
-                        .filter(|tok| tok.client_id == client.client_id)
-                        .count();
-                    let has_any_token = active_count > 0 || refresh_count > 0;
-                    let monogram = client_monogram_char(&client.client_id);
-                    let status_line = lang.fmt_oauth_client_token_line(
-                        active_count,
-                        refresh_count,
-                        client_tokens.first().map(|tok| tok.remaining_secs),
-                    );
-                    let cid_revoke = client.client_id.clone();
-                    let cid_remove = client.client_id.clone();
+                        .enumerate()
+                        .flat_map(|(idx, client)| {
+                            let mut els: Vec<AnyElement> = Vec::with_capacity(2);
+                            if idx > 0 {
+                                els.push(
+                                    div()
+                                        .w_full()
+                                        .px(px(20.0))
+                                        .child(div().w_full().h(px(1.0)).bg(t.border))
+                                        .into_any_element(),
+                                );
+                            }
 
-                    let ws_chips_row: Option<AnyElement> = show_ws_chips.then(|| {
-                        let explicit_list = client_workspaces
-                            .get(&client.client_id)
-                            .filter(|v| !v.is_empty());
-                        let all_unrestricted = explicit_list.is_none();
-                        let cid_all = client.client_id.clone();
+                            let active_count = client.active_access_tokens;
+                            let refresh_count = client.active_refresh_tokens;
+                            let has_any_token = active_count > 0 || refresh_count > 0;
+                            let monogram = client_monogram_char(&client.client_id);
+                            let status_line = lang.fmt_mesh_oauth_client_token_line(
+                                active_count,
+                                refresh_count,
+                                &client.token_holder_nodes,
+                            );
+                            let badge_label = if client.is_dynamic {
+                                tr.badge_dynamic_client
+                            } else if client.has_secret {
+                                tr.badge_secret_client
+                            } else {
+                                tr.badge_pkce_client
+                            };
+                            let cid_copy = client.client_id.clone();
+                            let cid_revoke = client.client_id.clone();
+                            let cid_remove = client.client_id.clone();
 
-                        let individual_chips: Vec<AnyElement> = workspaces_snapshot
-                            .iter()
-                            .enumerate()
-                            .map(|(w_idx, ws)| {
-                                let ws_allowed = match explicit_list {
-                                    None => true,
-                                    Some(ids) => ids.iter().any(|id| id == &ws.id),
-                                };
-                                let cid_t = client.client_id.clone();
-                                let ws_id_t = ws.id.clone();
-                                render_access_toggle_chip(
-                                    t,
-                                    ("oauth-ws-chip", idx * 100 + w_idx),
-                                    ws.alias.clone(),
-                                    ws_allowed,
-                                    cx.listener(move |this, _, _, cx| {
-                                        let mut g = this.app.lock().expect("app lock");
-                                        match g.toggle_client_workspace_access(&cid_t, &ws_id_t) {
-                                            Ok(()) => {
-                                                let msg = g
-                                                    .language
-                                                    .fmt_client_ws_updated_toast(&cid_t);
-                                                g.show_toast(msg);
-                                            }
-                                            Err(()) => {
-                                                let msg = g
+                            let node_chips_row: Option<AnyElement> = show_node_chips.then(|| {
+                                let explicit_nodes = client_mcp_nodes
+                                    .get(&client.client_id)
+                                    .filter(|v| !v.is_empty());
+                                let all_nodes_unrestricted = explicit_nodes.is_none();
+                                let cid_all_nodes = client.client_id.clone();
+
+                                let individual_node_chips: Vec<AnyElement> = mesh_nodes
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(n_idx, node)| {
+                                        let node_allowed = explicit_nodes.is_none_or(|rules| {
+                                            crate::config::client_rules_allow_mcp_node(
+                                                rules,
+                                                node.is_local,
+                                                &local_node_id,
+                                                &local_node_alias,
+                                                &node.node_id,
+                                                &node.alias,
+                                            )
+                                        });
+                                        let cid_t = client.client_id.clone();
+                                        let nid_t = node.node_id.clone();
+                                        let chip_label = if node.is_local {
+                                            format!("{} ({})", node.alias, tr.nodes_local_badge)
+                                        } else {
+                                            node.alias.clone()
+                                        };
+                                        render_access_toggle_chip(
+                                            t,
+                                            ("oauth-mcp-node-chip", idx * 100 + n_idx),
+                                            chip_label,
+                                            node_allowed,
+                                            cx.listener(move |this, _, _, cx| {
+                                                let mut g = this.app.lock().expect("app lock");
+                                                match g
+                                                    .toggle_client_mcp_node_access(&cid_t, &nid_t)
+                                                {
+                                                    Ok(()) => {
+                                                        let msg = g
+                                                            .language
+                                                            .fmt_client_nodes_updated_toast(&cid_t);
+                                                        g.show_toast(msg);
+                                                    }
+                                                    Err(()) => {
+                                                        let msg = g
                                                     .language
                                                     .tr()
-                                                    .toast_keep_at_least_one_ws_for_client;
+                                                    .toast_keep_at_least_one_node_for_client;
+                                                        g.show_toast(msg);
+                                                    }
+                                                }
+                                                drop(g);
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .into_any_element()
+                                    })
+                                    .collect();
+
+                                div()
+                                    .w_full()
+                                    .pl(px(50.0))
+                                    .gap(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(t.muted.to_hsla())
+                                            .child(format!("{}:", tr.oauth_client_mcp_nodes_label)),
+                                    )
+                                    .child(render_access_toggle_chip(
+                                        t,
+                                        ("oauth-nodes-all", idx),
+                                        tr.nodes_all_chip,
+                                        all_nodes_unrestricted,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if all_nodes_unrestricted {
+                                                return;
+                                            }
+                                            let mut g = this.app.lock().expect("app lock");
+                                            if g.grant_all_mcp_nodes_to_client(&cid_all_nodes) {
+                                                let msg = g
+                                                    .language
+                                                    .fmt_client_nodes_updated_toast(&cid_all_nodes);
                                                 g.show_toast(msg);
                                             }
-                                        }
-                                        drop(g);
-                                        cx.notify();
-                                    }),
-                                )
-                                .into_any_element()
-                            })
-                            .collect();
+                                            drop(g);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .children(individual_node_chips)
+                                    .into_any_element()
+                            });
 
-                        div()
-                            .w_full()
-                            .pl(px(50.0))
-                            .gap(px(6.0))
-                            .flex()
-                            .items_center()
-                            .flex_wrap()
-                            .child(
+                            let ws_chips_row: Option<AnyElement> = (show_ws_chips
+                                && !mesh_workspaces.is_empty())
+                            .then(|| {
+                                let explicit_list = client_workspaces
+                                    .get(&client.client_id)
+                                    .filter(|v| !v.is_empty());
+                                let all_unrestricted = explicit_list.is_none();
+                                let cid_all = client.client_id.clone();
+
+                                let individual_chips: Vec<AnyElement> = mesh_workspaces
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(w_idx, mws)| {
+                                        let is_local_ws = mws.node_id.eq_ignore_ascii_case("local")
+                                            || (!local_node_id.is_empty()
+                                                && mws
+                                                    .node_id
+                                                    .eq_ignore_ascii_case(&local_node_id));
+                                        let ws_allowed = explicit_list.is_none_or(|rules| {
+                                            crate::config::client_rules_allow_workspace(
+                                                rules,
+                                                is_local_ws,
+                                                &local_node_id,
+                                                &local_node_alias,
+                                                &mws.node_id,
+                                                &mws.node_alias,
+                                                &mws.ws_id,
+                                                &mws.ws_alias,
+                                            )
+                                        });
+                                        let cid_t = client.client_id.clone();
+                                        let nid_t = mws.node_id.clone();
+                                        let ws_id_t = mws.ws_id.clone();
+                                        let label = if multi_node_mesh {
+                                            format!("{} / {}", mws.node_alias, mws.ws_alias)
+                                        } else {
+                                            mws.ws_alias.clone()
+                                        };
+                                        render_access_toggle_chip(
+                                            t,
+                                            ("oauth-ws-chip", idx * 200 + w_idx),
+                                            label,
+                                            ws_allowed,
+                                            cx.listener(move |this, _, _, cx| {
+                                                let mut g = this.app.lock().expect("app lock");
+                                                match g.toggle_client_qualified_workspace_access(
+                                                    &cid_t, &nid_t, &ws_id_t,
+                                                ) {
+                                                    Ok(()) => {
+                                                        let msg = g
+                                                            .language
+                                                            .fmt_client_ws_updated_toast(&cid_t);
+                                                        g.show_toast(msg);
+                                                    }
+                                                    Err(()) => {
+                                                        let msg = g
+                                                            .language
+                                                            .tr()
+                                                            .toast_keep_at_least_one_ws_for_client;
+                                                        g.show_toast(msg);
+                                                    }
+                                                }
+                                                drop(g);
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .into_any_element()
+                                    })
+                                    .collect();
+
                                 div()
-                                    .text_size(px(11.5))
-                                    .text_color(t.muted.to_hsla())
-                                    .child(format!("{}:", tr.oauth_client_workspaces_label)),
-                            )
-                            .child(render_access_toggle_chip(
-                                t,
-                                ("oauth-ws-all", idx),
-                                tr.ws_all_chip,
-                                all_unrestricted,
-                                cx.listener(move |this, _, _, cx| {
-                                    if all_unrestricted {
-                                        return;
-                                    }
-                                    let mut g = this.app.lock().expect("app lock");
-                                    if g.grant_all_workspaces_to_client(&cid_all) {
-                                        let msg =
-                                            g.language.fmt_client_ws_updated_toast(&cid_all);
-                                        g.show_toast(msg);
-                                    }
-                                    drop(g);
-                                    cx.notify();
-                                }),
-                            ))
-                            .children(individual_chips)
-                            .into_any_element()
-                    });
+                                    .w_full()
+                                    .pl(px(50.0))
+                                    .gap(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(t.muted.to_hsla())
+                                            .child(format!(
+                                                "{}:",
+                                                tr.oauth_client_workspaces_label
+                                            )),
+                                    )
+                                    .child(render_access_toggle_chip(
+                                        t,
+                                        ("oauth-ws-all", idx),
+                                        tr.ws_all_chip,
+                                        all_unrestricted,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if all_unrestricted {
+                                                return;
+                                            }
+                                            let mut g = this.app.lock().expect("app lock");
+                                            if g.grant_all_workspaces_to_client(&cid_all) {
+                                                let msg = g
+                                                    .language
+                                                    .fmt_client_ws_updated_toast(&cid_all);
+                                                g.show_toast(msg);
+                                            }
+                                            drop(g);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .children(individual_chips)
+                                    .into_any_element()
+                            });
 
-                    els.push(
+                            els.push(
                         div()
                             .w_full()
                             .px(px(20.0))
                             .py(px(15.0))
-                            .gap(px(11.0))
+                            .gap(px(10.0))
                             .flex()
                             .flex_col()
                             .child(
@@ -1345,9 +1488,7 @@ impl WaldoGuiView {
                                                                     .font_weight(
                                                                         FontWeight::SEMIBOLD,
                                                                     )
-                                                                    .text_color(
-                                                                        t.text.to_hsla(),
-                                                                    )
+                                                                    .text_color(t.text.to_hsla())
                                                                     .child(
                                                                         client.client_id.clone(),
                                                                     ),
@@ -1359,23 +1500,14 @@ impl WaldoGuiView {
                                                                     .rounded(px(6.0))
                                                                     .bg(t.secondary)
                                                                     .text_size(px(10.5))
-                                                                    .text_color(
-                                                                        t.muted
-                                                                            .to_hsla(),
-                                                                    )
-                                                                    .child(if client.is_dynamic {
-                                                                        tr.badge_dynamic_client
-                                                                    } else {
-                                                                        tr.badge_pkce_client
-                                                                    }),
+                                                                    .text_color(t.muted.to_hsla())
+                                                                    .child(badge_label),
                                                             ),
                                                     )
                                                     .child(
                                                         div()
                                                             .text_size(px(12.0))
-                                                            .text_color(
-                                                                t.muted.to_hsla(),
-                                                            )
+                                                            .text_color(t.muted.to_hsla())
                                                             .child(status_line),
                                                     ),
                                             ),
@@ -1385,7 +1517,8 @@ impl WaldoGuiView {
                                             .flex_none()
                                             .flex()
                                             .items_center()
-                                            .gap(px(10.0))
+                                            .justify_end()
+                                            .gap(px(8.0))
                                             .child(
                                                 div()
                                                     .flex()
@@ -1421,6 +1554,28 @@ impl WaldoGuiView {
                                                             }),
                                                     ),
                                             )
+                                            .child(waldo_button(
+                                                ("oauth-copy-client", idx),
+                                                t,
+                                                tr.btn_copy_short,
+                                                ButtonVariant::Outline,
+                                                ButtonSize::Small,
+                                                Some(IconName::Copy),
+                                                true,
+                                                false,
+                                                Some(tr.btn_copy_short.into()),
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(cid_copy.clone()),
+                                                    );
+                                                    let mut g =
+                                                        this.app.lock().expect("app lock");
+                                                    let msg = g.language.tr().btn_copied;
+                                                    g.show_toast(msg);
+                                                    drop(g);
+                                                    cx.notify();
+                                                }),
+                                            ))
                                             .when(has_any_token, |row| {
                                                 row.child(waldo_button(
                                                     ("oauth-revoke-client", idx),
@@ -1435,10 +1590,9 @@ impl WaldoGuiView {
                                                     cx.listener(move |this, _, _, cx| {
                                                         let mut g =
                                                             this.app.lock().expect("app lock");
-                                                        if let Some(ref svc) = g.oauth {
-                                                            svc.revoke_client_tokens(&cid_revoke);
-                                                        }
-                                                        g.refresh_oauth_snapshot();
+                                                        g.revoke_mesh_oauth_client_tokens(
+                                                            &cid_revoke,
+                                                        );
                                                         let msg = g
                                                             .language
                                                             .fmt_revoked_client_toast(&cid_revoke);
@@ -1459,24 +1613,23 @@ impl WaldoGuiView {
                                                 false,
                                                 Some(tr.tip_delete_client.into()),
                                                 cx.listener(move |this, _, _, cx| {
-                                                    let mut g =
-                                                        this.app.lock().expect("app lock");
+                                                    let mut g = this.app.lock().expect("app lock");
                                                     g.pending_remove_client =
                                                         Some(cid_remove.clone());
-                                                    g.open_dialog(
-                                                        ActiveDialog::OAuthRemoveClient,
-                                                    );
+                                                    g.open_dialog(ActiveDialog::OAuthRemoveClient);
                                                     drop(g);
                                                     cx.notify();
                                                 }),
                                             )),
                                     ),
                             )
+                            .when_some(node_chips_row, |col, chips| col.child(chips))
                             .when_some(ws_chips_row, |col, chips| col.child(chips))
                             .into_any_element(),
                     );
-                    els
-                }))
+                            els
+                        }),
+                )
                 .into_any_element()
         };
 
@@ -1552,7 +1705,7 @@ impl WaldoGuiView {
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(t.text.to_hsla())
                                     .child(
-                                        lang.fmt_registered_clients_heading(snap.clients.len()),
+                                        lang.fmt_registered_clients_heading(unified_clients.len()),
                                     ),
                             )
                             .when(total_tokens > 0, |row| {
@@ -1579,6 +1732,9 @@ impl WaldoGuiView {
                     .child(div().w_full().h(px(1.0)).bg(t.border))
                     .child(clients_body),
             ))
+            .when(!local_oauth_enabled && local_mcp_enabled, |col| {
+                col.child(self.render_enable_oauth_card(t, wide, cx))
+            })
     }
 
     fn render_enable_oauth_card(
@@ -1738,33 +1894,27 @@ impl WaldoGuiView {
                         .child(err),
                 )
             })
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .justify_end()
-                    .child(waldo_button(
-                        "btn-enable-oauth-and-start",
-                        t,
-                        tr.btn_enable_oauth_and_start,
-                        ButtonVariant::Primary,
-                        ButtonSize::Normal,
-                        None,
-                        false,
-                        false,
-                        None,
-                        cx.listener(move |this, _, _, cx| {
-                            {
-                                let mut g = this.app.lock().expect("app lock");
-                                g.enable_oauth_from_form();
-                                let msg = g.language.tr().toast_oauth_enabled_started;
-                                g.show_toast(msg);
-                            }
-                            this.sync_inputs_from_app(wide, cx);
-                            cx.notify();
-                        }),
-                    )),
-            );
+            .child(div().w_full().flex().justify_end().child(waldo_button(
+                "btn-enable-oauth-and-start",
+                t,
+                tr.btn_enable_oauth_and_start,
+                ButtonVariant::Primary,
+                ButtonSize::Normal,
+                None,
+                false,
+                false,
+                None,
+                cx.listener(move |this, _, _, cx| {
+                    {
+                        let mut g = this.app.lock().expect("app lock");
+                        g.enable_oauth_from_form();
+                        let msg = g.language.tr().toast_oauth_enabled_started;
+                        g.show_toast(msg);
+                    }
+                    this.sync_inputs_from_app(wide, cx);
+                    cx.notify();
+                }),
+            )));
 
         div()
             .w_full()
@@ -1786,7 +1936,9 @@ impl WaldoGuiView {
                         .child(w),
                 )
             })
-            .child(render_hero_surface_with_glow(t, None, true, 18.0, hero_body))
+            .child(render_hero_surface_with_glow(
+                t, None, true, 18.0, hero_body,
+            ))
     }
 
     // =========================================================================
@@ -1998,27 +2150,29 @@ impl WaldoGuiView {
                                                 cx.notify();
                                             }),
                                         ))
-                                        .child(waldo_button(
-                                            "settings-clear-bearer",
-                                            t,
-                                            tr.btn_clear_disable,
-                                            ButtonVariant::Outline,
-                                            ButtonSize::Small,
-                                            None,
-                                            false,
-                                            false,
-                                            None,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.app
-                                                    .lock()
-                                                    .expect("app lock")
-                                                    .settings_draft
-                                                    .auth_token
-                                                    .clear();
-                                                this.sync_inputs_from_app(wide, cx);
-                                                cx.notify();
-                                            }),
-                                        ))
+                                        .child(
+                                            waldo_button(
+                                                "settings-clear-bearer",
+                                                t,
+                                                tr.btn_clear_disable,
+                                                ButtonVariant::Outline,
+                                                ButtonSize::Small,
+                                                None,
+                                                false,
+                                                false,
+                                                None,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.app
+                                                        .lock()
+                                                        .expect("app lock")
+                                                        .settings_draft
+                                                        .auth_token
+                                                        .clear();
+                                                    this.sync_inputs_from_app(wide, cx);
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                        )
                                     })
                                     .when(!has_bearer, |row| {
                                         row.child(waldo_button(
@@ -2036,10 +2190,8 @@ impl WaldoGuiView {
                                                     .lock()
                                                     .expect("app lock")
                                                     .settings_draft
-                                                    .auth_token = format!(
-                                                    "waldo_{}",
-                                                    generate_random_secret(24)
-                                                );
+                                                    .auth_token =
+                                                    format!("waldo_{}", generate_random_secret(24));
                                                 this.sync_inputs_from_app(wide, cx);
                                                 cx.notify();
                                             }),
@@ -2079,37 +2231,30 @@ impl WaldoGuiView {
                                 .child(err),
                         )
                     })
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .justify_end()
-                            .child(waldo_button(
-                                "settings-save-restart-btn",
-                                t,
-                                tr.btn_save_restart_server,
-                                ButtonVariant::Primary,
-                                ButtonSize::Small,
-                                None,
-                                false,
-                                false,
-                                None,
-                                cx.listener(|this, _, _, cx| {
-                                    let mut g = this.app.lock().expect("app lock");
-                                    match g.apply_server_settings() {
-                                        Ok(()) => {
-                                            g.settings_draft.server_error = None;
-                                            let msg =
-                                                g.language.tr().toast_saved_server_settings;
-                                            g.show_toast(msg);
-                                        }
-                                        Err(err) => g.settings_draft.server_error = Some(err),
-                                    }
-                                    drop(g);
-                                    cx.notify();
-                                }),
-                            )),
-                    ),
+                    .child(div().w_full().flex().justify_end().child(waldo_button(
+                        "settings-save-restart-btn",
+                        t,
+                        tr.btn_save_restart_server,
+                        ButtonVariant::Primary,
+                        ButtonSize::Small,
+                        None,
+                        false,
+                        false,
+                        None,
+                        cx.listener(|this, _, _, cx| {
+                            let mut g = this.app.lock().expect("app lock");
+                            match g.apply_server_settings() {
+                                Ok(()) => {
+                                    g.settings_draft.server_error = None;
+                                    let msg = g.language.tr().toast_saved_server_settings;
+                                    g.show_toast(msg);
+                                }
+                                Err(err) => g.settings_draft.server_error = Some(err),
+                            }
+                            drop(g);
+                            cx.notify();
+                        }),
+                    ))),
             ))
             // 3. Software Updates Card
             .child(self.render_settings_updates_card(t, radius, cx))
@@ -2196,26 +2341,20 @@ impl WaldoGuiView {
                         .text_color(t.muted.to_hsla())
                         .child(tr.update_detecting_install),
                 )
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .gap(px(8.0))
-                        .child(waldo_button(
-                            "upd-open-releases-init",
-                            t,
-                            tr.update_btn_open_releases,
-                            ButtonVariant::Outline,
-                            ButtonSize::Small,
-                            None,
-                            false,
-                            false,
-                            None,
-                            |_, _, _| {
-                                let _ = open_releases_page();
-                            },
-                        )),
-                )
+                .child(div().w_full().flex().gap(px(8.0)).child(waldo_button(
+                    "upd-open-releases-init",
+                    t,
+                    tr.update_btn_open_releases,
+                    ButtonVariant::Outline,
+                    ButtonSize::Small,
+                    None,
+                    false,
+                    false,
+                    None,
+                    |_, _, _| {
+                        let _ = open_releases_page();
+                    },
+                )))
                 .into_any_element(),
             (Some(s), Some(ph)) => {
                 let cancelling = matches!(s.note, Some(UpdateStatusNote::CancellingDownload));
@@ -2251,9 +2390,8 @@ impl WaldoGuiView {
                             )
                         } else {
                             (
-                                s.localized_message(lang).unwrap_or_else(|| {
-                                    tr.update_note_manual_required.to_string()
-                                }),
+                                s.localized_message(lang)
+                                    .unwrap_or_else(|| tr.update_note_manual_required.to_string()),
                                 t.muted,
                             )
                         };
@@ -2265,22 +2403,16 @@ impl WaldoGuiView {
                                 .into_any_element(),
                         )
                     }
-                    UpdatePhase::Downloading
-                    | UpdatePhase::Verifying
-                    | UpdatePhase::Installing => {
+                    UpdatePhase::Downloading | UpdatePhase::Verifying | UpdatePhase::Installing => {
                         let stage = match ph {
                             UpdatePhase::Downloading if cancelling => tr.update_stage_cancelling,
                             UpdatePhase::Downloading => tr.update_stage_downloading,
                             UpdatePhase::Verifying => tr.update_stage_verifying,
                             _ => tr.update_stage_installing,
                         };
-                        let progress = describe_download_progress(
-                            s.downloaded_bytes,
-                            s.total_bytes,
-                            lang,
-                        );
-                        let track_bg =
-                            theme_color(t, Color::hex(0xe2e7dc), Color::hex(0x202b33));
+                        let progress =
+                            describe_download_progress(s.downloaded_bytes, s.total_bytes, lang);
+                        let track_bg = theme_color(t, Color::hex(0xe2e7dc), Color::hex(0x202b33));
                         let bar_fg = if ph == UpdatePhase::Installing {
                             t.success
                         } else {
@@ -2494,10 +2626,7 @@ impl WaldoGuiView {
                                     cancelling,
                                     None,
                                     cx.listener(|this, _, _, cx| {
-                                        this.app
-                                            .lock()
-                                            .expect("app lock")
-                                            .cancel_update_install();
+                                        this.app.lock().expect("app lock").cancel_update_install();
                                         cx.notify();
                                     }),
                                 ))
@@ -2531,10 +2660,7 @@ impl WaldoGuiView {
                                     restarting,
                                     None,
                                     cx.listener(|this, _, _, cx| {
-                                        this.app
-                                            .lock()
-                                            .expect("app lock")
-                                            .start_update_restart();
+                                        this.app.lock().expect("app lock").start_update_restart();
                                         cx.notify();
                                     }),
                                 ))
@@ -2729,9 +2855,7 @@ impl WaldoGuiView {
                                             .text_size(px(12.5))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(t.text.to_hsla())
-                                            .child(
-                                                lang.fmt_update_skipped_version_label(&skipped),
-                                            ),
+                                            .child(lang.fmt_update_skipped_version_label(&skipped)),
                                     )
                                     .child(
                                         div()
@@ -2876,14 +3000,9 @@ impl WaldoGuiView {
             ActiveDialog::WorkspaceRemoveConfirm => {
                 self.render_workspace_remove_alert(t, progress, interactive, scrim_corners, cx)
             }
-            ActiveDialog::NodeInvite => self.render_node_invite_modal(
-                t,
-                wide,
-                progress,
-                interactive,
-                scrim_corners,
-                cx,
-            ),
+            ActiveDialog::NodeInvite => {
+                self.render_node_invite_modal(t, wide, progress, interactive, scrim_corners, cx)
+            }
             ActiveDialog::NodeJoinUpstream => self.render_node_join_upstream_modal(
                 t,
                 wide,
@@ -2892,14 +3011,9 @@ impl WaldoGuiView {
                 scrim_corners,
                 cx,
             ),
-            ActiveDialog::NodeAirlock => self.render_node_airlock_modal(
-                t,
-                wide,
-                progress,
-                interactive,
-                scrim_corners,
-                cx,
-            ),
+            ActiveDialog::NodeAirlock => {
+                self.render_node_airlock_modal(t, wide, progress, interactive, scrim_corners, cx)
+            }
             ActiveDialog::NodeRevokeConfirm => {
                 self.render_node_revoke_alert(t, progress, interactive, scrim_corners, cx)
             }
@@ -3388,6 +3502,7 @@ impl WaldoGuiView {
             )
         };
         let tr = lang.tr();
+        let modal_title = tr.modal_new_client_title.to_string();
         let sec_for_copy = sec_val.clone();
 
         let preset_chips: Vec<AnyElement> = [
@@ -3651,27 +3766,19 @@ impl WaldoGuiView {
                                     None
                                 };
                                 let cid_entered = g.new_client_form.client_id.clone();
-                                let reg_res = g.oauth.as_ref().map(|svc| {
-                                    svc.register_client(cid_entered.clone(), secret_opt.clone(), None)
-                                });
-                                if let Some(res) = reg_res {
-                                    match res {
-                                        Ok(()) => {
-                                            let tr = g.language.tr();
-                                            if let Some(sec) = secret_opt {
-                                                copied_val = Some(sec);
-                                                g.show_toast(tr.toast_created_with_secret);
-                                            } else {
-                                                copied_val =
-                                                    Some(cid_entered.trim().to_string());
-                                                g.show_toast(tr.toast_created_pkce_client);
-                                            }
-                                            let _ = g.persist_secrets();
-                                            g.refresh_oauth_snapshot();
-                                            g.close_dialog(ActiveDialog::OAuthNewClient);
-                                        }
-                                        Err(err) => g.new_client_form.error = Some(err),
+                                let with_secret = secret_opt.is_some();
+                                match g.register_mesh_oauth_client(cid_entered, secret_opt) {
+                                    Ok(clipboard_str) => {
+                                        let tr = g.language.tr();
+                                        copied_val = Some(clipboard_str);
+                                        g.show_toast(if with_secret {
+                                            tr.toast_created_with_secret
+                                        } else {
+                                            tr.toast_created_pkce_client
+                                        });
+                                        g.close_dialog(ActiveDialog::OAuthNewClient);
                                     }
+                                    Err(err) => g.new_client_form.error = Some(err),
                                 }
                             }
                             if let Some(val) = copied_val {
@@ -3686,7 +3793,7 @@ impl WaldoGuiView {
         render_modal_overlay(
             t,
             "modal-oauth-new-client",
-            tr.modal_new_client_title,
+            modal_title,
             body,
             progress,
             interactive,
@@ -3712,7 +3819,7 @@ impl WaldoGuiView {
         scrim_corners: Corners<Pixels>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (lang, is_editing, form_mode, require_git, err_opt) = {
+        let (lang, is_editing, form_mode, require_git, err_opt, remote_hub_alias) = {
             let g = self.app.lock().expect("app lock");
             (
                 g.language,
@@ -3720,13 +3827,16 @@ impl WaldoGuiView {
                 g.workspace_form.mode,
                 g.workspace_form.require_git_repo_for_write,
                 g.workspace_form.error.clone(),
+                g.workspace_remote_hub.as_ref().map(|hub| hub.alias.clone()),
             )
         };
         let tr = lang.tr();
         let modal_title = if is_editing {
-            tr.modal_edit_ws_title
+            tr.modal_edit_ws_title.to_string()
+        } else if let Some(alias) = remote_hub_alias.as_ref() {
+            format!("{} · {alias}", tr.modal_add_ws_title)
         } else {
-            tr.modal_add_ws_title
+            tr.modal_add_ws_title.to_string()
         };
         let mode_idx = match form_mode {
             SecurityMode::ReadOnly => 0,
@@ -3796,20 +3906,22 @@ impl WaldoGuiView {
                             .flex()
                             .items_center()
                             .child(div().flex_1().min_w_0().child(self.ws_path_input.clone()))
-                            .child(waldo_button(
-                                "modal-ws-browse-btn",
-                                t,
-                                tr.btn_browse,
-                                ButtonVariant::Outline,
-                                ButtonSize::Normal,
-                                Some(IconName::FolderOpen),
-                                false,
-                                false,
-                                None,
-                                cx.listener(|this, _, _, cx| {
-                                    this.prompt_workspace_directories(true, cx);
-                                }),
-                            )),
+                            .when(remote_hub_alias.is_none(), |row| {
+                                row.child(waldo_button(
+                                    "modal-ws-browse-btn",
+                                    t,
+                                    tr.btn_browse,
+                                    ButtonVariant::Outline,
+                                    ButtonSize::Normal,
+                                    Some(IconName::FolderOpen),
+                                    false,
+                                    false,
+                                    None,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.prompt_workspace_directories(true, cx);
+                                    }),
+                                ))
+                            }),
                     ),
             )
             // 2. Human-Friendly Alias
@@ -3875,11 +3987,11 @@ impl WaldoGuiView {
                                 .border_color(t.warning.alpha(0.28).to_hsla())
                                 .flex()
                                 .items_start()
-                                .child(
-                                    div()
-                                        .pt(px(2.0))
-                                        .child(svg_icon(IconName::Warning, 13.5, t.warning)),
-                                )
+                                .child(div().pt(px(2.0)).child(svg_icon(
+                                    IconName::Warning,
+                                    13.5,
+                                    t.warning,
+                                )))
                                 .child(
                                     div()
                                         .flex_1()
@@ -4088,12 +4200,9 @@ impl WaldoGuiView {
             cx.listener(|this, _, window, cx| {
                 {
                     let mut g = this.app.lock().expect("app lock");
-                    if let Some(ref svc) = g.oauth {
-                        let (a, r) = svc.revoke_all_tokens();
-                        let msg = g.language.fmt_revoked_all_toast(a + r);
-                        g.refresh_oauth_snapshot();
-                        g.show_toast(msg);
-                    }
+                    let count = g.revoke_all_mesh_oauth_tokens();
+                    let msg = g.language.fmt_revoked_all_toast(count);
+                    g.show_toast(msg);
                     g.close_dialog(ActiveDialog::OAuthRevokeAll);
                 }
                 window.focus(&this.root_focus);

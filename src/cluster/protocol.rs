@@ -29,7 +29,7 @@ pub struct EnrollmentTicketPayload {
     pub token: String,
     /// Expiration UNIX timestamp (seconds).
     pub exp_unix: i64,
-    /// When `true`, pairing via this ticket authorizes the joining node as a remote Management Node.
+    /// Legacy manager-role metadata; current paired peers can manage in either direction.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub grant_management: bool,
 }
@@ -193,8 +193,8 @@ pub enum TunnelFrame {
     WorkspacesManifest {
         workspaces: Vec<RemoteWorkspaceInfo>,
     },
-    /// Pushed by a Hub / MCP node to connected Management Nodes (`is_manager == true`), carrying
-    /// the full Peer Directory (PEX), pending SAS node pairing requests, and pending MCP OAuth 2.1 requests.
+    /// Pushed in either direction between paired peers, carrying the full Peer Directory (PEX),
+    /// pending SAS node pairing requests, and pending MCP OAuth 2.1 requests.
     ManagementStateSync {
         state: Box<RemoteHubManagementSnapshot>,
     },
@@ -222,6 +222,12 @@ pub enum TunnelFrame {
         arguments: Value,
         session_id: Option<String>,
         client_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_node_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        visited_node_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hop_ceiling: Option<SecurityMode>,
     },
     /// Tool execution outcome returned from Worker to Gateway.
     ToolCallResponse {
@@ -305,7 +311,7 @@ pub struct LocalAdminRemoteHubCommandRequest {
 }
 
 /// DTO summarizing a peer node in a Hub's Peer Directory (synchronized to Management Nodes via PEX).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemotePeerNodeDto {
     pub node_id: String,
     pub alias: String,
@@ -326,7 +332,7 @@ pub struct RemotePeerNodeDto {
 }
 
 /// DTO summarizing a pending Node Pairing Airlock on a remote Hub awaiting Management Node approval.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemotePendingAirlockDto {
     pub pairing_id: String,
     pub requested_node_id: String,
@@ -345,7 +351,7 @@ pub struct RemotePendingAirlockDto {
 }
 
 /// DTO summarizing a pending MCP OAuth 2.1 authorization request on a remote Hub awaiting Management Node approval.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteOAuthPendingDto {
     pub nonce: String,
     pub pairing_code: String,
@@ -358,19 +364,20 @@ pub struct RemoteOAuthPendingDto {
 }
 
 /// DTO summarizing an OAuth 2.1 client & active token counts on a remote Hub.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteOAuthClientDto {
     pub client_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_name: Option<String>,
+    #[serde(default)]
+    pub has_secret: bool,
     pub is_dynamic: bool,
     pub active_access_tokens: usize,
     pub active_refresh_tokens: usize,
 }
 
-/// Full point-in-time management snapshot pushed by a Hub (e.g. Headless VPS MCP Node) over E2EE
-/// reverse tunnel to connected Management Nodes (e.g. Desktop GUI Laptop).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Full point-in-time management snapshot pushed in either direction between paired peer nodes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteHubManagementSnapshot {
     #[serde(default)]
     pub upstream_id: String,
@@ -379,6 +386,14 @@ pub struct RemoteHubManagementSnapshot {
     pub hub_pubkey_fp: String,
     pub mcp_enabled: bool,
     pub oauth_enabled: bool,
+    #[serde(default = "crate::config::default_true")]
+    pub expose_local_workspaces: bool,
+    #[serde(default)]
+    pub management_enabled: bool,
+    #[serde(default)]
+    pub lan_discovery: bool,
+    #[serde(default)]
+    pub local_workspaces: Vec<RemoteWorkspaceInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_invite_uri: Option<String>,
     #[serde(default)]
@@ -391,6 +406,10 @@ pub struct RemoteHubManagementSnapshot {
     pub pending_oauth_consents: Vec<RemoteOAuthPendingDto>,
     #[serde(default)]
     pub oauth_clients: Vec<RemoteOAuthClientDto>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub client_workspaces: std::collections::BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub client_mcp_nodes: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 /// Administrative actions signed by a trusted Management Node and executed on a connected Hub.
@@ -428,7 +447,65 @@ pub enum RemoteAdminAction {
     RejectOAuthConsent {
         target: String,
     },
+    RegisterOAuthClient {
+        client_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_secret: Option<String>,
+    },
+    RemoveOAuthClient {
+        client_id: String,
+    },
     RevokeOAuthClientTokens {
         client_id: String,
+    },
+    SyncMeshOAuth {
+        sync_op: MeshOAuthSync,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        visited_nodes: Vec<String>,
+    },
+    SetMcpEnabled {
+        enabled: bool,
+    },
+    SetExposeLocalWorkspaces {
+        enabled: bool,
+    },
+    SetManagementEnabled {
+        enabled: bool,
+    },
+    SetLanDiscovery {
+        enabled: bool,
+    },
+    CreateWorkspace {
+        path: String,
+        alias: Option<String>,
+        mode: SecurityMode,
+        require_git_repo_for_write: bool,
+    },
+}
+
+/// Mesh-wide idempotent OAuth client registry, token revocation, and scope policy operations.
+/// Tokens themselves never leave the node where they were issued; only client definitions,
+/// revocation signals, workspace scopes, and allowed MCP entry-node whitelists replicate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MeshOAuthSync {
+    UpsertClient {
+        client_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_secret: Option<String>,
+    },
+    RemoveClient {
+        client_id: String,
+    },
+    RevokeClientTokens {
+        client_id: String,
+    },
+    RevokeAllTokens,
+    SetClientPolicy {
+        client_id: String,
+        #[serde(default)]
+        allowed_workspaces: Vec<String>,
+        #[serde(default)]
+        allowed_mcp_nodes: Vec<String>,
     },
 }

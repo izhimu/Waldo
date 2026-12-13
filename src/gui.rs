@@ -10,13 +10,16 @@ pub mod views;
 
 use crate::audit::{AuditEntry, AuditLogger, load_recent_audit_entries};
 use crate::cluster::{
-    ClusterManager, ClusterSnapshot, crypto::NodeIdentity, protocol::RemoteAdminAction,
+    ClusterManager, ClusterSnapshot,
+    crypto::NodeIdentity,
+    protocol::{MeshOAuthSync, RemoteAdminAction},
 };
 use crate::config::{
-    Config, GuiWakeListener, InstanceLock, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, PersistedSecrets,
-    PersistedUiState, SecurityConfig, SecurityMode, WorkspaceProfile, clean_canonicalize,
-    default_workspace_alias, make_unique_workspace_id, secrets_path_for_config,
-    try_wake_running_gui_instance, ui_state_path_for_config, user_home_dir,
+    Config, GuiWakeListener, InstanceLock, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
+    PersistedOAuthClient, PersistedSecrets, PersistedUiState, SecurityConfig, SecurityMode,
+    WorkspaceProfile, clean_canonicalize, client_rules_allow_mcp_node, default_workspace_alias,
+    make_unique_workspace_id, secrets_path_for_config, try_wake_running_gui_instance,
+    ui_state_path_for_config, user_home_dir,
 };
 use crate::file_queue::FileMutationQueue;
 use crate::gui::icons::{APP_ICON_PNG, waldo_assets};
@@ -304,6 +307,7 @@ enum RuntimeEvent {
     ClusterChanged,
     LanKnockFinished(Result<(), String>),
     RemoteAdminFinished(Result<(String, Option<String>), String>),
+    MeshOAuthSyncErrors(Vec<String>),
     ServerStatusChanged {
         generation: u64,
         status: ServerStatus,
@@ -329,8 +333,7 @@ const AUTO_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum NodesSubTab {
     #[default]
-    Workers,
-    Upstreams,
+    Peers,
     Lan,
 }
 
@@ -338,9 +341,8 @@ impl NodesSubTab {
     #[inline]
     pub(crate) const fn index(self) -> usize {
         match self {
-            Self::Workers => 0,
-            Self::Upstreams => 1,
-            Self::Lan => 2,
+            Self::Peers => 0,
+            Self::Lan => 1,
         }
     }
 }
@@ -366,6 +368,37 @@ pub(crate) struct UpdateUiState {
     pub notified_version: Option<String>,
     pub notified_ready_version: Option<String>,
     pub pending_toast: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RemoteHubTarget {
+    pub upstream_id: String,
+    pub alias: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct UnifiedOAuthClientView {
+    pub client_id: String,
+    pub has_secret: bool,
+    pub is_dynamic: bool,
+    pub active_access_tokens: usize,
+    pub active_refresh_tokens: usize,
+    pub token_holder_nodes: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MeshMcpNodeEntry {
+    pub node_id: String,
+    pub alias: String,
+    pub is_local: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MeshWorkspaceEntry {
+    pub node_id: String,
+    pub node_alias: String,
+    pub ws_id: String,
+    pub ws_alias: String,
 }
 
 pub(crate) struct NewClientForm {
@@ -460,22 +493,12 @@ impl SettingsDraft {
 pub(crate) struct JoinUpstreamForm {
     pub uri_input: String,
     pub alias_input: String,
-    pub expose_workspaces: Vec<String>,
     pub error: Option<String>,
 }
 
 impl JoinUpstreamForm {
-    pub fn with_all_local_workspaces(cfg: &Config) -> Self {
-        Self {
-            uri_input: String::new(),
-            alias_input: String::new(),
-            expose_workspaces: cfg
-                .effective_workspaces()
-                .into_iter()
-                .map(|w| w.id)
-                .collect(),
-            error: None,
-        }
+    pub fn with_all_local_workspaces(_cfg: &Config) -> Self {
+        Self::default()
     }
 }
 
@@ -558,6 +581,7 @@ pub struct WaldoGuiApp {
     pub(crate) enable_oauth_form: EnableOAuthForm,
     pub(crate) pending_remove_client: Option<String>,
     pub(crate) workspace_form: WorkspaceEditorForm,
+    pub(crate) workspace_remote_hub: Option<RemoteHubTarget>,
     pub(crate) pending_remove_workspace: Option<String>,
     pub(crate) settings_draft: SettingsDraft,
     pub(crate) update_ui: UpdateUiState,
@@ -626,6 +650,11 @@ impl WaldoGuiApp {
             registry.clone(),
             audit.clone(),
         );
+        if let Some(ref path) = config_path {
+            cluster.attach_config_path(path.clone());
+        }
+        cluster.set_fallback_oauth_clients(&secrets.oauth_clients);
+        let secrets_io_lock = cluster.secrets_io_lock();
         registry.attach_cluster(Arc::downgrade(&cluster));
         let cluster_snapshot = Arc::new(cluster.snapshot());
         let expanded_worker_nodes: HashSet<String> = HashSet::new();
@@ -738,9 +767,9 @@ impl WaldoGuiApp {
             ui_state,
             ui_state_dirty_at: None,
             secrets_dirty_at: None,
-            secrets_io_lock: Arc::new(Mutex::new(())),
+            secrets_io_lock,
             active_tab: NavTab::Status,
-            nodes_subtab: NodesSubTab::Workers,
+            nodes_subtab: NodesSubTab::Peers,
             active_dialog: None,
             is_dark: initial_is_dark,
             language: initial_language,
@@ -770,6 +799,7 @@ impl WaldoGuiApp {
             },
             pending_remove_client: None,
             workspace_form: WorkspaceEditorForm::default(),
+            workspace_remote_hub: None,
             pending_remove_workspace: None,
             settings_draft,
             update_ui: UpdateUiState::default(),
@@ -1068,14 +1098,29 @@ impl WaldoGuiApp {
     }
 
     pub(crate) fn remove_oauth_client_and_persist(&mut self, cid: &str) -> bool {
-        let removed = self
+        let removed_local_svc = self
             .oauth
             .as_ref()
             .is_some_and(|svc| svc.remove_client(cid));
-        if !removed {
-            return false;
-        }
+        let before_sec = self.secrets.oauth_clients.len();
+        self.secrets.oauth_clients.retain(|c| c.client_id != cid);
+        self.secrets
+            .oauth_access_tokens
+            .retain(|t| t.client_id != cid);
+        self.secrets
+            .oauth_refresh_tokens
+            .retain(|t| t.client_id != cid);
+        let removed_local_sec = self.secrets.oauth_clients.len() != before_sec;
+        let existed_remote = self
+            .cluster_snapshot
+            .peer_hub_snapshots
+            .iter()
+            .any(|h| h.oauth_clients.iter().any(|c| c.client_id == cid));
+
         let mut config_dirty = self.config.client_workspaces.remove(cid).is_some();
+        if self.config.client_mcp_nodes.remove(cid).is_some() {
+            config_dirty = true;
+        }
         if self
             .config
             .oauth
@@ -1087,17 +1132,40 @@ impl WaldoGuiApp {
             self.secrets.oauth_client_secret = None;
             config_dirty = true;
         }
+        if !removed_local_svc && !removed_local_sec && !existed_remote && !config_dirty {
+            return false;
+        }
         if config_dirty {
             let _ = self.registry.reload_from_config(&self.config);
+            if let Some(ref svc) = self.oauth {
+                svc.set_client_mcp_node_policy(
+                    &self.config.cluster.node_id,
+                    &self.config.cluster.node_alias,
+                    &self.config.client_mcp_nodes,
+                );
+            }
+            {
+                let _enter = self.runtime.as_ref().map(|rt| rt.enter());
+                self.cluster.reload_config(&self.config);
+            }
             let _ = self.persist_config();
         }
         let _ = self.persist_secrets();
+        self.dispatch_mesh_oauth_sync(MeshOAuthSync::RemoveClient {
+            client_id: cid.to_string(),
+        });
         true
     }
 
     fn persist_config(&self) -> Result<()> {
+        {
+            let _enter = self.runtime.as_ref().map(|rt| rt.enter());
+            self.cluster.reload_config(&self.config);
+        }
         if let Some(ref path) = self.config_path {
-            self.config.save_to_file(path)?;
+            self.cluster
+                .save_config_to_disk(&self.config)
+                .or_else(|_| self.config.save_to_file(path))?;
         }
         Ok(())
     }
@@ -1112,6 +1180,9 @@ impl WaldoGuiApp {
             if let Some(ref cid) = self.config.oauth.client_id {
                 self.secrets.oauth_client_secret = svc.client_secret(cid);
             }
+        } else {
+            self.cluster
+                .set_fallback_oauth_clients(&self.secrets.oauth_clients);
         }
     }
 
@@ -1602,6 +1673,11 @@ impl WaldoGuiApp {
             return;
         }
 
+        self.cluster.set_mcp_auth_ready(
+            self.oauth.is_some()
+                || self.auth_token.is_some()
+                || self.config.server.allow_unauthenticated,
+        );
         if mcp_enabled
             && self.oauth.is_none()
             && self.auth_token.is_none()
@@ -1724,13 +1800,9 @@ impl WaldoGuiApp {
             svc.set_security_posture(self.config.security.mode, tools.clone());
         }
         self.enabled_tools = tools;
-        {
-            let _enter = self.runtime.as_ref().map(|rt| rt.enter());
-            self.cluster.reload_config(&self.config);
-        }
+        self.persist_config().map_err(|e| e.to_string())?;
         self.refresh_cluster_snapshot();
         self.sync_settings_draft();
-        self.persist_config().map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -1748,6 +1820,9 @@ impl WaldoGuiApp {
         client_id: &str,
         ws_id: &str,
     ) -> Result<(), ()> {
+        if !self.cluster_snapshot.peers.is_empty() {
+            return self.toggle_client_qualified_workspace_access(client_id, "local", ws_id);
+        }
         self.config.ensure_workspaces_populated();
         let all_ids: Vec<String> = self
             .config
@@ -1758,6 +1833,7 @@ impl WaldoGuiApp {
         if all_ids.len() <= 1 {
             self.config.client_workspaces.remove(client_id);
             let _ = self.reload_workspaces_and_persist();
+            self.sync_client_policy_to_mesh(client_id);
             return Ok(());
         }
 
@@ -1791,12 +1867,14 @@ impl WaldoGuiApp {
                 .insert(client_id.to_string(), ordered);
         }
         let _ = self.reload_workspaces_and_persist();
+        self.sync_client_policy_to_mesh(client_id);
         Ok(())
     }
 
     pub(crate) fn grant_all_workspaces_to_client(&mut self, client_id: &str) -> bool {
         if self.config.client_workspaces.remove(client_id).is_some() {
             let _ = self.reload_workspaces_and_persist();
+            self.sync_client_policy_to_mesh(client_id);
             true
         } else {
             false
@@ -1808,6 +1886,27 @@ impl WaldoGuiApp {
         let raw_path = self.workspace_form.path_input.trim();
         if raw_path.is_empty() {
             return Err(tr.err_ws_path_empty.to_string());
+        }
+        if let Some(hub) = self.workspace_remote_hub.clone() {
+            let resolved_alias = {
+                let alias = self.workspace_form.alias_input.trim();
+                if alias.is_empty() {
+                    default_workspace_alias(PathBuf::from(raw_path).as_path())
+                } else {
+                    alias.to_string()
+                }
+            };
+            self.dispatch_remote_hub_action(
+                hub.upstream_id,
+                RemoteAdminAction::CreateWorkspace {
+                    path: raw_path.to_string(),
+                    alias: Some(resolved_alias.clone()),
+                    mode: self.workspace_form.mode,
+                    require_git_repo_for_write: self.workspace_form.require_git_repo_for_write,
+                },
+            );
+            self.workspace_remote_hub = None;
+            return Ok((resolved_alias, false));
         }
         let expanded = expand_tilde_path(raw_path);
         let canonical = clean_canonicalize(&expanded)
@@ -1990,6 +2089,11 @@ impl WaldoGuiApp {
                         self.show_toast(err);
                     }
                 },
+                RuntimeEvent::MeshOAuthSyncErrors(errs) => {
+                    if let Some(first) = errs.first() {
+                        self.show_toast(first.clone());
+                    }
+                }
                 RuntimeEvent::ServerStatusChanged { generation, status } => {
                     if generation == self.server_generation {
                         self.server_error_is_auth_unready = false;
@@ -2084,6 +2188,27 @@ impl WaldoGuiApp {
     }
 
     pub(crate) fn refresh_cluster_snapshot(&mut self) {
+        let cluster_config = self.cluster.config_snapshot();
+        let mcp_changed = self.config.server.mcp_enabled != cluster_config.server.mcp_enabled;
+        let workspaces_changed = self.config.workspaces != cluster_config.workspaces;
+        self.config = cluster_config;
+        self.dispatcher
+            .set_mcp_enabled(self.config.server.mcp_enabled);
+        if let Some(ref svc) = self.oauth {
+            svc.set_client_mcp_node_policy(
+                &self.config.cluster.node_id,
+                &self.config.cluster.node_alias,
+                &self.config.client_mcp_nodes,
+            );
+        }
+        self.refresh_oauth_snapshot();
+        if workspaces_changed {
+            self.enabled_tools = self.config.effective_enabled_tools();
+            if let Ok(security) = SecurityGuard::from_config(&self.config.security) {
+                self.allowed_roots = security.allowed_roots().to_vec();
+                self.security = Arc::new(security);
+            }
+        }
         let snap = Arc::new(self.cluster.snapshot());
         self.last_cluster_snap_at = Instant::now();
 
@@ -2118,15 +2243,17 @@ impl WaldoGuiApp {
             self.secrets.trusted_workers = next_trusted;
             self.schedule_secrets_persist();
         }
+        if self.oauth.is_none() {
+            let next_fb_clients = self.cluster.export_fallback_oauth_clients();
+            if self.secrets.oauth_clients != next_fb_clients {
+                self.secrets.oauth_clients = next_fb_clients;
+            }
+        }
 
-        let next_ceilings = self.cluster.export_worker_ceilings();
-        let next_upstreams = self.cluster.export_upstreams();
-        if self.config.cluster.worker_ceilings != next_ceilings
-            || self.config.cluster.upstreams != next_upstreams
-        {
-            self.config.cluster.worker_ceilings = next_ceilings;
-            self.config.cluster.upstreams = next_upstreams;
-            let _ = self.persist_config();
+        if self.cluster.persist_live_cluster_routing() {
+            let synced_cfg = self.cluster.config_snapshot();
+            self.config.cluster.worker_ceilings = synced_cfg.cluster.worker_ceilings;
+            self.config.cluster.upstreams = synced_cfg.cluster.upstreams;
         }
 
         let remote_pending_key = snap.managed_hubs.iter().find_map(|h| {
@@ -2149,15 +2276,24 @@ impl WaldoGuiApp {
         }
 
         self.cluster_snapshot = snap;
+        if mcp_changed {
+            if matches!(self.server_status, ServerStatus::Running { .. }) {
+                self.restart_server();
+            } else if self.config.server.mcp_enabled {
+                self.start_server();
+            }
+        }
     }
 
     pub(crate) fn total_nodes_tab_pending_count(&self) -> usize {
         let local = self.cluster_snapshot.pending_airlocks.len()
             + self.cluster_snapshot.pending_lan_knocks.len();
+        let local_nid = self.config.cluster.node_id.as_str();
         let remote: usize = self
             .cluster_snapshot
-            .managed_hubs
+            .peer_hub_snapshots
             .iter()
+            .filter(|h| !h.hub_node_id.eq_ignore_ascii_case(local_nid))
             .map(|h| h.pending_airlocks.len() + h.pending_oauth_consents.len())
             .sum();
         local + remote
@@ -2212,26 +2348,10 @@ impl WaldoGuiApp {
         }
     }
 
-    pub(crate) fn toggle_worker_manager_role(&mut self, node_id: &str) {
-        let currently_mgr = self
-            .cluster_snapshot
-            .workers
-            .iter()
-            .find(|w| w.node_id == node_id)
-            .is_some_and(|w| w.is_manager);
-        if self
-            .cluster
-            .set_worker_manager_role(node_id, !currently_mgr)
-        {
-            let _ = self.persist_secrets();
-            self.refresh_cluster_snapshot();
-        }
-    }
-
-    pub(crate) fn mint_node_invite_with_role_and_open(&mut self, grant_management: bool) {
+    pub(crate) fn mint_node_invite_and_open(&mut self) {
         match self
             .cluster
-            .mint_enrollment_ticket_with_options(300, None, None, grant_management)
+            .mint_enrollment_ticket_with_options(300, None, None, false)
         {
             Ok(_) => {
                 self.refresh_cluster_snapshot();
@@ -2269,6 +2389,349 @@ impl WaldoGuiApp {
         });
     }
 
+    pub(crate) fn dispatch_mesh_oauth_sync(&mut self, op: MeshOAuthSync) {
+        {
+            let _enter = self.runtime.as_ref().map(|rt| rt.enter());
+            self.cluster.reload_config(&self.config);
+        }
+        if self.cluster_snapshot.peers.is_empty() {
+            return;
+        }
+        if self.ensure_runtime().is_err() {
+            return;
+        }
+        let Some(ref rt) = self.runtime else {
+            return;
+        };
+        let cluster = self.cluster.clone();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_signal.clone();
+        rt.spawn(async move {
+            let (_, errs) = cluster.broadcast_mesh_oauth_sync_with_errors(op).await;
+            if !errs.is_empty() {
+                let _ = tx.send(RuntimeEvent::MeshOAuthSyncErrors(errs));
+            }
+            let _ = tx.send(RuntimeEvent::ClusterChanged);
+            wake.wake();
+        });
+    }
+
+    pub(crate) fn sync_client_policy_to_mesh(&mut self, client_id: &str) {
+        let allowed_workspaces = self
+            .config
+            .client_workspaces
+            .get(client_id)
+            .cloned()
+            .unwrap_or_default();
+        let allowed_mcp_nodes = self
+            .config
+            .client_mcp_nodes
+            .get(client_id)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(ref svc) = self.oauth {
+            svc.set_client_mcp_node_policy(
+                &self.config.cluster.node_id,
+                &self.config.cluster.node_alias,
+                &self.config.client_mcp_nodes,
+            );
+        }
+        self.dispatch_mesh_oauth_sync(MeshOAuthSync::SetClientPolicy {
+            client_id: client_id.to_string(),
+            allowed_workspaces,
+            allowed_mcp_nodes,
+        });
+    }
+
+    pub(crate) fn unified_oauth_clients(&self) -> Vec<UnifiedOAuthClientView> {
+        let mut map: std::collections::BTreeMap<String, UnifiedOAuthClientView> =
+            std::collections::BTreeMap::new();
+        let local_label = if self.config.cluster.node_alias.trim().is_empty() {
+            self.language.tr().nodes_local_badge.to_string()
+        } else {
+            self.config.cluster.node_alias.clone()
+        };
+
+        if let Some(ref snap) = self.oauth_snapshot {
+            for c in &snap.clients {
+                let local_a = snap
+                    .access_tokens
+                    .iter()
+                    .filter(|t| t.client_id == c.client_id)
+                    .count();
+                let local_r = snap
+                    .refresh_tokens
+                    .iter()
+                    .filter(|t| t.client_id == c.client_id)
+                    .count();
+                let mut holders = Vec::new();
+                if local_a + local_r > 0 {
+                    holders.push(local_label.clone());
+                }
+                map.insert(
+                    c.client_id.clone(),
+                    UnifiedOAuthClientView {
+                        client_id: c.client_id.clone(),
+                        has_secret: c.has_secret,
+                        is_dynamic: c.is_dynamic,
+                        active_access_tokens: local_a,
+                        active_refresh_tokens: local_r,
+                        token_holder_nodes: holders,
+                    },
+                );
+            }
+        } else {
+            for c in &self.secrets.oauth_clients {
+                let id = c.client_id.trim();
+                if id.is_empty() {
+                    continue;
+                }
+                map.entry(id.to_string())
+                    .or_insert_with(|| UnifiedOAuthClientView {
+                        client_id: id.to_string(),
+                        has_secret: c
+                            .client_secret
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty()),
+                        is_dynamic: c.is_dynamic,
+                        active_access_tokens: 0,
+                        active_refresh_tokens: 0,
+                        token_holder_nodes: Vec::new(),
+                    });
+            }
+        }
+
+        for hub in &self.cluster_snapshot.peer_hub_snapshots {
+            if hub.hub_node_id == self.config.cluster.node_id {
+                continue;
+            }
+            for rc in &hub.oauth_clients {
+                let entry =
+                    map.entry(rc.client_id.clone())
+                        .or_insert_with(|| UnifiedOAuthClientView {
+                            client_id: rc.client_id.clone(),
+                            has_secret: rc.has_secret,
+                            is_dynamic: rc.is_dynamic,
+                            active_access_tokens: 0,
+                            active_refresh_tokens: 0,
+                            token_holder_nodes: Vec::new(),
+                        });
+                entry.has_secret |= rc.has_secret;
+                entry.is_dynamic &= rc.is_dynamic;
+                entry.active_access_tokens += rc.active_access_tokens;
+                entry.active_refresh_tokens += rc.active_refresh_tokens;
+                if rc.active_access_tokens + rc.active_refresh_tokens > 0
+                    && !entry.token_holder_nodes.contains(&hub.hub_alias)
+                {
+                    entry.token_holder_nodes.push(hub.hub_alias.clone());
+                }
+            }
+        }
+
+        map.into_values().collect()
+    }
+
+    pub(crate) fn unified_registered_client_ids(&self) -> Vec<String> {
+        self.unified_oauth_clients()
+            .into_iter()
+            .map(|c| c.client_id)
+            .collect()
+    }
+
+    pub(crate) fn mesh_mcp_node_entries(&self) -> Vec<MeshMcpNodeEntry> {
+        let mut out = Vec::with_capacity(self.cluster_snapshot.peers.len() + 1);
+        out.push(MeshMcpNodeEntry {
+            node_id: self.config.cluster.node_id.clone(),
+            alias: self.config.cluster.node_alias.clone(),
+            is_local: true,
+        });
+        for peer in &self.cluster_snapshot.peers {
+            if !peer.node_id.is_empty()
+                && !out
+                    .iter()
+                    .any(|n| n.node_id.eq_ignore_ascii_case(&peer.node_id))
+            {
+                out.push(MeshMcpNodeEntry {
+                    node_id: peer.node_id.clone(),
+                    alias: peer.alias.clone(),
+                    is_local: false,
+                });
+            }
+        }
+        out
+    }
+
+    pub(crate) fn mesh_workspace_entries(&self) -> Vec<MeshWorkspaceEntry> {
+        let mut out = Vec::new();
+        let local_nid = self.config.cluster.node_id.clone();
+        let local_alias = self.config.cluster.node_alias.clone();
+        for ws in &self.config.workspaces {
+            out.push(MeshWorkspaceEntry {
+                node_id: local_nid.clone(),
+                node_alias: local_alias.clone(),
+                ws_id: ws.id.clone(),
+                ws_alias: ws.alias.clone(),
+            });
+        }
+        for peer in &self.cluster_snapshot.peers {
+            for rws in &peer.workspaces {
+                out.push(MeshWorkspaceEntry {
+                    node_id: peer.node_id.clone(),
+                    node_alias: peer.alias.clone(),
+                    ws_id: rws.id.clone(),
+                    ws_alias: rws.alias.clone(),
+                });
+            }
+        }
+        out
+    }
+
+    pub(crate) fn register_mesh_oauth_client(
+        &mut self,
+        raw_client_id: String,
+        client_secret: Option<String>,
+    ) -> Result<String, String> {
+        let cid = raw_client_id.trim().to_string();
+        if cid.is_empty() {
+            return Err("Client ID 不能为空".to_string());
+        }
+        if self
+            .unified_oauth_clients()
+            .iter()
+            .any(|c| c.client_id == cid)
+        {
+            return Err(format!("客户端 '{cid}' 已存在"));
+        }
+        if let Some(ref svc) = self.oauth {
+            svc.register_client(cid.clone(), client_secret.clone(), None)?;
+        } else {
+            self.secrets.oauth_clients.push(PersistedOAuthClient {
+                client_id: cid.clone(),
+                client_name: None,
+                client_secret: client_secret.clone(),
+                redirect_uris: None,
+                is_dynamic: false,
+                created_at: Some(chrono::Utc::now()),
+            });
+        }
+        let _ = self.persist_secrets();
+        self.refresh_oauth_snapshot();
+        self.dispatch_mesh_oauth_sync(MeshOAuthSync::UpsertClient {
+            client_id: cid.clone(),
+            client_secret: client_secret.clone(),
+        });
+        Ok(client_secret.unwrap_or(cid))
+    }
+
+    pub(crate) fn revoke_mesh_oauth_client_tokens(&mut self, cid: &str) {
+        if let Some(ref svc) = self.oauth {
+            svc.revoke_client_tokens(cid);
+        }
+        let _ = self.persist_secrets();
+        self.refresh_oauth_snapshot();
+        self.dispatch_mesh_oauth_sync(MeshOAuthSync::RevokeClientTokens {
+            client_id: cid.to_string(),
+        });
+    }
+
+    pub(crate) fn revoke_all_mesh_oauth_tokens(&mut self) -> usize {
+        let mesh_total: usize = self
+            .unified_oauth_clients()
+            .iter()
+            .map(|c| c.active_access_tokens + c.active_refresh_tokens)
+            .sum();
+        if let Some(ref svc) = self.oauth {
+            let _ = svc.revoke_all_tokens();
+        }
+        let _ = self.persist_secrets();
+        self.refresh_oauth_snapshot();
+        self.dispatch_mesh_oauth_sync(MeshOAuthSync::RevokeAllTokens);
+        mesh_total
+    }
+
+    pub(crate) fn is_client_allowed_on_mcp_node(&self, client_id: &str, node_id: &str) -> bool {
+        let Some(rules) = self
+            .config
+            .client_mcp_nodes
+            .get(client_id)
+            .filter(|v| !v.is_empty())
+        else {
+            return true;
+        };
+        let is_local = node_id.eq_ignore_ascii_case("local")
+            || node_id.eq_ignore_ascii_case(&self.config.cluster.node_id);
+        let node_alias = if is_local {
+            self.config.cluster.node_alias.as_str()
+        } else {
+            self.cluster_snapshot
+                .peers
+                .iter()
+                .find(|p| p.node_id.eq_ignore_ascii_case(node_id))
+                .map(|p| p.alias.as_str())
+                .unwrap_or("")
+        };
+        client_rules_allow_mcp_node(
+            rules,
+            is_local,
+            &self.config.cluster.node_id,
+            &self.config.cluster.node_alias,
+            node_id,
+            node_alias,
+        )
+    }
+
+    pub(crate) fn toggle_client_mcp_node_access(
+        &mut self,
+        client_id: &str,
+        target_node_id: &str,
+    ) -> Result<(), ()> {
+        let nodes = self.mesh_mcp_node_entries();
+        if nodes.len() <= 1 {
+            self.config.client_mcp_nodes.remove(client_id);
+            let _ = self.persist_config();
+            self.sync_client_policy_to_mesh(client_id);
+            return Ok(());
+        }
+        let mut active: Vec<String> = nodes
+            .iter()
+            .filter(|n| self.is_client_allowed_on_mcp_node(client_id, &n.node_id))
+            .map(|n| n.node_id.clone())
+            .collect();
+
+        if let Some(pos) = active
+            .iter()
+            .position(|id| id.eq_ignore_ascii_case(target_node_id))
+        {
+            if active.len() <= 1 {
+                return Err(());
+            }
+            active.remove(pos);
+        } else {
+            active.push(target_node_id.to_string());
+        }
+
+        if active.len() >= nodes.len() {
+            self.config.client_mcp_nodes.remove(client_id);
+        } else {
+            self.config
+                .client_mcp_nodes
+                .insert(client_id.to_string(), active);
+        }
+        let _ = self.persist_config();
+        self.sync_client_policy_to_mesh(client_id);
+        Ok(())
+    }
+
+    pub(crate) fn grant_all_mcp_nodes_to_client(&mut self, client_id: &str) -> bool {
+        if self.config.client_mcp_nodes.remove(client_id).is_some() {
+            let _ = self.persist_config();
+            self.sync_client_policy_to_mesh(client_id);
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn toggle_lan_discovery(&mut self) {
         self.config.cluster.lan_discovery = !self.config.cluster.lan_discovery;
         {
@@ -2285,33 +2748,21 @@ impl WaldoGuiApp {
         if uri.is_empty() {
             return Err(tr.nodes_err_join_uri_empty.to_string());
         }
-        if self.join_upstream_form.expose_workspaces.is_empty() {
-            return Err(tr.nodes_err_expose_empty.to_string());
-        }
         let alias_opt = {
             let a = self.join_upstream_form.alias_input.trim();
             (!a.is_empty()).then_some(a)
         };
         self.config.cluster.enabled = true;
-        let expose = self.join_upstream_form.expose_workspaces.clone();
         let up = {
             let _enter = self.runtime.as_ref().map(|rt| rt.enter());
             self.cluster
-                .add_upstream_from_ticket(&uri, alias_opt, expose)
+                .add_upstream_from_ticket(&uri, alias_opt, Vec::new())
                 .map_err(|e| e.to_string())?
         };
         self.config.cluster.upstreams = self.cluster.export_upstreams();
         let _ = self.persist_config();
         self.refresh_cluster_snapshot();
         Ok(up.alias)
-    }
-
-    pub(crate) fn disconnect_upstream_and_persist(&mut self, upstream_id: &str) {
-        if self.cluster.remove_upstream(upstream_id) {
-            self.config.cluster.upstreams = self.cluster.export_upstreams();
-            let _ = self.persist_config();
-            self.refresh_cluster_snapshot();
-        }
     }
 
     pub(crate) fn approve_node_airlock(&mut self, pairing_id: &str) -> Result<String, String> {
@@ -2337,6 +2788,7 @@ impl WaldoGuiApp {
                 .cluster
                 .worker_ceilings
                 .insert(node_id.to_string(), ceiling);
+            let _ = self.registry.reload_from_config(&self.config);
             let _ = self.persist_config();
             let _ = self.persist_secrets();
             self.refresh_cluster_snapshot();
@@ -2362,33 +2814,92 @@ impl WaldoGuiApp {
         self.refresh_cluster_snapshot();
     }
 
-    pub(crate) fn revoke_worker_node_and_persist(&mut self, node_id: &str) {
-        let worker_alias = self
+    pub(crate) fn revoke_worker_node_and_persist(&mut self, target_key: &str) {
+        let matched_peer = self
             .cluster_snapshot
-            .workers
+            .peers
             .iter()
-            .find(|w| w.node_id.eq_ignore_ascii_case(node_id))
-            .map(|w| w.alias.clone())
-            .unwrap_or_default();
-        self.cluster.revoke_worker(node_id);
-        self.registry.clear_bindings_for_node(node_id);
-        self.expanded_worker_nodes.remove(node_id);
-        self.config.client_workspaces.retain(|_, list| {
+            .find(|p| {
+                p.node_id.eq_ignore_ascii_case(target_key)
+                    || p.inbound_worker_id
+                        .as_deref()
+                        .is_some_and(|id| id.eq_ignore_ascii_case(target_key))
+                    || p.outbound_upstream_id
+                        .as_deref()
+                        .is_some_and(|id| id.eq_ignore_ascii_case(target_key))
+                    || (!p.pubkey_fp.is_empty() && p.pubkey_fp.eq_ignore_ascii_case(target_key))
+            })
+            .cloned();
+
+        let mut cleared_ids: Vec<String> = vec![target_key.to_string()];
+        let mut peer_alias = String::new();
+
+        if let Some(peer) = matched_peer {
+            peer_alias = peer.alias.clone();
+            if !cleared_ids
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(&peer.node_id))
+            {
+                cleared_ids.push(peer.node_id.clone());
+            }
+            if let Some(ref wid) = peer.inbound_worker_id {
+                self.cluster.revoke_worker(wid);
+                if !cleared_ids.iter().any(|x| x.eq_ignore_ascii_case(wid)) {
+                    cleared_ids.push(wid.clone());
+                }
+            }
+            if let Some(ref uid) = peer.outbound_upstream_id {
+                self.cluster.remove_upstream(uid);
+                if !cleared_ids.iter().any(|x| x.eq_ignore_ascii_case(uid)) {
+                    cleared_ids.push(uid.clone());
+                }
+            }
+        } else {
+            self.cluster.revoke_worker(target_key);
+            self.cluster.remove_upstream(target_key);
+        }
+
+        for cid in &cleared_ids {
+            self.registry.clear_bindings_for_node(cid);
+            self.expanded_worker_nodes.remove(cid);
+            self.config.cluster.worker_ceilings.remove(cid);
+        }
+        let mut affected_clients: Vec<String> = Vec::new();
+        self.config.client_workspaces.retain(|cid, list| {
+            let before = list.len();
             list.retain(|entry| {
                 let Some((node_part, _)) = entry.split_once('/') else {
                     return true;
                 };
                 let np = node_part.trim();
-                !(np.eq_ignore_ascii_case(node_id)
-                    || (!worker_alias.is_empty() && np.eq_ignore_ascii_case(&worker_alias)))
+                !cleared_ids.iter().any(|id| np.eq_ignore_ascii_case(id))
+                    && (peer_alias.is_empty() || !np.eq_ignore_ascii_case(&peer_alias))
             });
+            if list.len() != before && !affected_clients.contains(cid) {
+                affected_clients.push(cid.clone());
+            }
+            !list.is_empty()
+        });
+        self.config.client_mcp_nodes.retain(|cid, list| {
+            let before = list.len();
+            list.retain(|entry| {
+                let np = entry.trim();
+                !cleared_ids.iter().any(|id| np.eq_ignore_ascii_case(id))
+                    && (peer_alias.is_empty() || !np.eq_ignore_ascii_case(&peer_alias))
+            });
+            if list.len() != before && !affected_clients.contains(cid) {
+                affected_clients.push(cid.clone());
+            }
             !list.is_empty()
         });
         let _ = self.registry.reload_from_config(&self.config);
-        self.config.cluster.worker_ceilings = self.cluster.export_worker_ceilings();
+        self.config.cluster.upstreams = self.cluster.export_upstreams();
         let _ = self.persist_config();
         let _ = self.persist_secrets();
         self.refresh_cluster_snapshot();
+        for cid in affected_clients {
+            self.sync_client_policy_to_mesh(&cid);
+        }
     }
 
     pub(crate) fn is_client_allowed_on_qualified_ws(
@@ -2403,7 +2914,10 @@ impl WaldoGuiApp {
         if rules.is_empty() {
             return true;
         }
-        let (node_alias, ws_alias) = if node_id.eq_ignore_ascii_case("local") {
+        let is_local_q = node_id.eq_ignore_ascii_case("local")
+            || (!self.config.cluster.node_id.is_empty()
+                && node_id.eq_ignore_ascii_case(&self.config.cluster.node_id));
+        let (node_alias, ws_alias) = if is_local_q {
             let wa = self
                 .config
                 .workspaces
@@ -2412,26 +2926,26 @@ impl WaldoGuiApp {
                 .map(|w| w.alias.as_str())
                 .unwrap_or("");
             (self.config.cluster.node_alias.as_str(), wa)
-        } else if let Some(wk) = self
+        } else if let Some(peer) = self
             .cluster_snapshot
-            .workers
+            .peers
             .iter()
-            .find(|w| w.node_id.eq_ignore_ascii_case(node_id))
+            .find(|p| p.node_id.eq_ignore_ascii_case(node_id))
         {
-            let wa = wk
+            let wa = peer
                 .workspaces
                 .iter()
                 .find(|w| w.id.eq_ignore_ascii_case(ws_id))
                 .map(|w| w.alias.as_str())
                 .unwrap_or("");
-            (wk.alias.as_str(), wa)
+            (peer.alias.as_str(), wa)
         } else {
             ("", "")
         };
 
         crate::config::client_rules_allow_workspace(
             rules,
-            node_id.eq_ignore_ascii_case("local"),
+            is_local_q,
             &self.config.cluster.node_id,
             &self.config.cluster.node_alias,
             node_id,
@@ -2448,33 +2962,47 @@ impl WaldoGuiApp {
         ws_id: &str,
     ) -> Result<(), ()> {
         self.config.ensure_workspaces_populated();
+        let local_nid = if self.config.cluster.node_id.trim().is_empty() {
+            "local".to_string()
+        } else {
+            self.config.cluster.node_id.clone()
+        };
+        let canonical_target_node = if node_id.eq_ignore_ascii_case("local") {
+            local_nid.as_str()
+        } else {
+            node_id
+        };
+
         let mut all_qualified: Vec<String> = self
             .config
             .workspaces
             .iter()
-            .map(|w| format!("local/{}", w.id))
+            .map(|w| format!("{local_nid}/{}", w.id))
             .collect();
-        for worker in &self.cluster_snapshot.workers {
-            for rws in &worker.workspaces {
-                all_qualified.push(format!("{}/{}", worker.node_id, rws.id));
+        for peer in &self.cluster_snapshot.peers {
+            for rws in &peer.workspaces {
+                all_qualified.push(format!("{}/{}", peer.node_id, rws.id));
             }
         }
         if all_qualified.len() <= 1 {
             self.config.client_workspaces.remove(client_id);
             let _ = self.reload_workspaces_and_persist();
+            self.sync_client_policy_to_mesh(client_id);
             return Ok(());
         }
 
         let mut active_set: Vec<String> = all_qualified
             .iter()
             .filter(|q| {
-                let (n, w) = q.split_once('/').unwrap_or(("local", q.as_str()));
+                let (n, w) = q
+                    .split_once('/')
+                    .unwrap_or((local_nid.as_str(), q.as_str()));
                 self.is_client_allowed_on_qualified_ws(client_id, n, w)
             })
             .cloned()
             .collect();
 
-        let target = format!("{node_id}/{ws_id}");
+        let target = format!("{canonical_target_node}/{ws_id}");
         if let Some(pos) = active_set
             .iter()
             .position(|x| x.eq_ignore_ascii_case(&target))
@@ -2487,17 +3015,25 @@ impl WaldoGuiApp {
             active_set.push(target);
         }
 
-        if active_set.len() == all_qualified.len() {
+        if active_set.len() >= all_qualified.len() {
             self.config.client_workspaces.remove(client_id);
         } else {
-            // Normalize pure local/<id> back to <id> when no remote entries are present for clean TOML
-            let has_remote_rule = active_set.iter().any(|x| !x.starts_with("local/"));
+            let local_prefix = format!("{local_nid}/");
+            let has_remote_rule = !self.cluster_snapshot.peers.is_empty()
+                || active_set
+                    .iter()
+                    .any(|x| !x.starts_with(&local_prefix) && !x.starts_with("local/"));
             let stored = if has_remote_rule {
                 active_set
             } else {
                 active_set
                     .into_iter()
-                    .map(|x| x.strip_prefix("local/").unwrap_or(&x).to_string())
+                    .map(|x| {
+                        x.strip_prefix(&local_prefix)
+                            .or_else(|| x.strip_prefix("local/"))
+                            .unwrap_or(&x)
+                            .to_string()
+                    })
                     .collect()
             };
             self.config
@@ -2505,6 +3041,7 @@ impl WaldoGuiApp {
                 .insert(client_id.to_string(), stored);
         }
         let _ = self.reload_workspaces_and_persist();
+        self.sync_client_policy_to_mesh(client_id);
         Ok(())
     }
 
@@ -2576,19 +3113,10 @@ impl WaldoGuiApp {
 
     pub(crate) fn connected_client_count(&self) -> usize {
         let active_oauth_clients = self
-            .oauth_snapshot
-            .as_ref()
-            .map(|snap| {
-                snap.clients
-                    .iter()
-                    .filter(|c| {
-                        snap.access_tokens
-                            .iter()
-                            .any(|tok| tok.client_id == c.client_id)
-                    })
-                    .count()
-            })
-            .unwrap_or(0);
+            .unified_oauth_clients()
+            .iter()
+            .filter(|c| c.active_access_tokens > 0)
+            .count();
         active_oauth_clients.max(self.sessions.active_count())
     }
 
@@ -4761,14 +5289,12 @@ mod tests {
         cfg.server.allow_unauthenticated = true;
 
         let mut app = WaldoGuiApp::new(cfg, None, false).expect("init app");
-        assert_eq!(app.nodes_subtab, NodesSubTab::Workers);
+        assert_eq!(app.nodes_subtab, NodesSubTab::Peers);
         assert_eq!(app.nodes_subtab.index(), 0);
         assert!(app.expanded_worker_nodes.is_empty());
 
-        app.nodes_subtab = NodesSubTab::Upstreams;
-        assert_eq!(app.nodes_subtab.index(), 1);
         app.nodes_subtab = NodesSubTab::Lan;
-        assert_eq!(app.nodes_subtab.index(), 2);
+        assert_eq!(app.nodes_subtab.index(), 1);
     }
 
     #[test]
@@ -4786,5 +5312,47 @@ mod tests {
         assert!(!app.allowed_roots.is_empty());
         assert!(app.allowed_roots[0].is_dir());
         assert!(app.current_toast_state().is_some());
+    }
+
+    #[test]
+    fn gui_local_settings_and_fallback_oauth_clients_survive_cluster_snapshot_refresh() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let cfg_path = tmp.path().join("waldo.toml");
+        let mut cfg = Config::default();
+        cfg.audit.log_file = None;
+        cfg.oauth.enabled = false;
+        cfg.server.allow_unauthenticated = true;
+        cfg.save_to_file(&cfg_path).expect("save initial config");
+
+        let mut app = WaldoGuiApp::new(cfg, Some(cfg_path), false).expect("init app");
+        app.settings_draft.bind = "127.0.0.1:18999".to_string();
+        app.settings_draft.allow_unauthenticated = true;
+        app.apply_server_settings().expect("apply server settings");
+        app.refresh_cluster_snapshot();
+        assert_eq!(app.config.server.bind, "127.0.0.1:18999");
+
+        // Fallback OAuth client registered when local OAuthService is None stays synced across ClusterManager
+        app.register_mesh_oauth_client(
+            "mesh-gui-only-client".to_string(),
+            Some("sec1".to_string()),
+        )
+        .expect("register client without local oauth service");
+        app.refresh_cluster_snapshot();
+        assert!(
+            app.unified_oauth_clients()
+                .iter()
+                .any(|c| c.client_id == "mesh-gui-only-client" && c.has_secret)
+        );
+
+        // Enabling local OAuth persists into ClusterManager and survives subsequent snapshot refreshes
+        app.enable_oauth_form.client_id = "primary-gui-client".to_string();
+        app.enable_oauth_form.use_client_secret = false;
+        app.enable_oauth_from_form();
+        app.refresh_cluster_snapshot();
+        assert!(app.config.oauth.enabled);
+        assert_eq!(
+            app.config.oauth.client_id.as_deref(),
+            Some("primary-gui-client")
+        );
     }
 }

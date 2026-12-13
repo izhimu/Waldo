@@ -579,8 +579,7 @@ fn redact_prefixed_tokens(s: &str, prefix: &str, min_total_len: usize) -> String
     let mut cursor = 0usize;
     while let Some(rel) = s[cursor..].find(prefix) {
         let start = cursor + rel;
-        let prev_is_ident = start > 0
-            && s.as_bytes()[start - 1].is_ascii_alphanumeric();
+        let prev_is_ident = start > 0 && s.as_bytes()[start - 1].is_ascii_alphanumeric();
         out.push_str(&s[cursor..start]);
         let mut end = start + prefix.len();
         let bytes = s.as_bytes();
@@ -623,8 +622,7 @@ fn redact_kv_assignments(s: &str) -> String {
         let mut matched_key_len = None;
         for key in KEYS {
             if lower[i..].starts_with(key) {
-                let boundary_ok = i == 0
-                    || !bytes[i - 1].is_ascii_alphanumeric();
+                let boundary_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
                 if boundary_ok {
                     matched_key_len = Some(key.len());
                     break;
@@ -826,7 +824,10 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(&log_path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "audit.jsonl must enforce 0600 private permissions");
+            assert_eq!(
+                mode, 0o600,
+                "audit.jsonl must enforce 0600 private permissions"
+            );
         }
     }
 
@@ -853,10 +854,17 @@ mod tests {
         }
 
         let backup_path = rotated_audit_path(&log_path);
-        assert!(backup_path.exists(), "audit.jsonl.1 should exist after size rotation");
+        assert!(
+            backup_path.exists(),
+            "audit.jsonl.1 should exist after size rotation"
+        );
 
         let recent = load_recent_audit_entries(&log_path, 6);
-        assert_eq!(recent.len(), 6, "tail loader should seamlessly span current and .1 rotated log");
+        assert_eq!(
+            recent.len(),
+            6,
+            "tail loader should seamlessly span current and .1 rotated log"
+        );
         let cmd_logged = recent[0].arguments["command"].as_str().unwrap();
         assert!(!cmd_logged.contains("secret_bearer_token_123456"));
         assert!(!cmd_logged.contains("my_super_secret_pw"));

@@ -53,10 +53,12 @@ fn identity(meta: &Metadata) -> (u64, u64) {
 }
 
 fn output(command: &mut Command) -> Result<String> {
-    let result = command
-        .stdin(Stdio::null())
-        .output()
-        .with_context(|| format!("Failed to execute {}", command.get_program().to_string_lossy()))?;
+    let result = command.stdin(Stdio::null()).output().with_context(|| {
+        format!(
+            "Failed to execute {}",
+            command.get_program().to_string_lossy()
+        )
+    })?;
     ensure!(
         result.status.success(),
         "{} {}: {}",
@@ -106,22 +108,24 @@ impl Installation {
             Some("appimage") => {
                 let path = super::executable_path()?;
                 if path == exe {
-                    return Err(
-                        anyhow::anyhow!("Please launch Waldo from the original AppImage file")
-                            .into(),
-                    );
+                    return Err(anyhow::anyhow!(
+                        "Please launch Waldo from the original AppImage file"
+                    )
+                    .into());
                 }
                 (Format::AppImage, path)
             }
             Some(build @ ("deb" | "rpm")) => {
                 if exe != Path::new("/usr/bin/waldo") {
-                    return Err(anyhow::anyhow!(
-                        "Executable is not running from /usr/bin/waldo"
-                    )
-                    .into());
+                    return Err(
+                        anyhow::anyhow!("Executable is not running from /usr/bin/waldo").into(),
+                    );
                 }
                 if !Path::new("/usr/bin/pkexec").is_file() {
-                    return Err(anyhow::anyhow!("polkit (/usr/bin/pkexec) is required for system package upgrades").into());
+                    return Err(anyhow::anyhow!(
+                        "polkit (/usr/bin/pkexec) is required for system package upgrades"
+                    )
+                    .into());
                 }
                 let format = if build == "deb" {
                     Format::Deb
@@ -144,7 +148,9 @@ impl Installation {
         if !meta.is_file() {
             return Err(anyhow::anyhow!("Installation path is not a regular file").into());
         }
-        if format != Format::AppImage && identity(&meta) != identity(&fs::metadata("/proc/self/exe")?) {
+        if format != Format::AppImage
+            && identity(&meta) != identity(&fs::metadata("/proc/self/exe")?)
+        {
             return Err(anyhow::anyhow!(
                 "Running installation has already been replaced on disk; please restart Waldo"
             )
@@ -314,7 +320,10 @@ pub fn wait_for_old_desktop() -> Result<()> {
     let mut commit = [0; 1];
     parent.read_exact(&mut commit)?;
     ensure!(commit == [1], "Restart commit byte not confirmed");
-    ensure!(parent.read(&mut commit)? == 0, "Invalid restart handoff stream");
+    ensure!(
+        parent.read(&mut commit)? == 0,
+        "Invalid restart handoff stream"
+    );
     Ok(())
 }
 

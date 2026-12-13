@@ -16,6 +16,11 @@ pub async fn serve_stdio(dispatcher: Arc<McpDispatcher>) -> Result<()> {
         }
 
         let response = match serde_json::from_str::<JsonRpcRequest>(trimmed) {
+            Ok(req) if !dispatcher.is_mcp_enabled() => Some(JsonRpcResponse::err(
+                req.id.unwrap_or(Value::Null),
+                -32000,
+                "MCP Server feature is currently disabled on this peer node.",
+            )),
             Ok(req) => dispatcher.handle_request(req, Some("stdio")).await,
             Err(err) => Some(JsonRpcResponse::err(
                 Value::Null,

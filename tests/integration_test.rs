@@ -1289,7 +1289,9 @@ async fn sha256_token_survival_concurrent_refresh_grace_session_adoption_and_rfc
         .unwrap()
         .to_str()
         .unwrap();
-    assert!(www_missing.contains("resource_metadata=\"https://waldo.example.com/.well-known/oauth-protected-resource\""));
+    assert!(www_missing.contains(
+        "resource_metadata=\"https://waldo.example.com/.well-known/oauth-protected-resource\""
+    ));
     assert!(www_missing.contains("scope=\"mcp:tools\""));
     assert!(!www_missing.contains("error="));
     assert_eq!(
@@ -1869,7 +1871,10 @@ async fn hardened_security_oauth21_mcp20250618_compliance_and_perf_invariants() 
                 .permissions()
                 .mode()
                 & 0o777;
-            assert_eq!(mode, 0o600, "overflow log must have 0600 private permissions");
+            assert_eq!(
+                mode, 0o600,
+                "overflow log must have 0600 private permissions"
+            );
         }
     }
 
@@ -2038,8 +2043,7 @@ async fn hardened_security_oauth21_mcp20250618_compliance_and_perf_invariants() 
     let _ = bad_tok_resp;
 
     let enc_id: String = url::form_urlencoded::byte_serialize(b"waldo-gemini").collect();
-    let enc_sec: String =
-        url::form_urlencoded::byte_serialize(b"sec:with+special%chars").collect();
+    let enc_sec: String = url::form_urlencoded::byte_serialize(b"sec:with+special%chars").collect();
     let good_basic =
         base64::engine::general_purpose::STANDARD.encode(format!("{enc_id}:{enc_sec}"));
     let tok_resp = app
@@ -2371,10 +2375,17 @@ async fn distributed_worker_node_e2ee_sas_airlock_multi_node_mcp_routing_and_sec
     }];
     gw_cfg.audit.log_file = Some(gw_tmp.path().join("gw-audit.jsonl"));
 
-    let gw_reg = Arc::new(ToolRegistry::from_config(&gw_cfg, Arc::new(FileMutationQueue::new())).unwrap());
+    let gw_reg =
+        Arc::new(ToolRegistry::from_config(&gw_cfg, Arc::new(FileMutationQueue::new())).unwrap());
     let gw_audit = Arc::new(AuditLogger::from_config(&gw_cfg.audit));
     let (gw_id, _) = NodeIdentity::from_pkcs8_b64_or_generate(None).unwrap();
-    let gw_cluster = ClusterManager::new(&gw_cfg, Arc::new(gw_id), &[], gw_reg.clone(), gw_audit.clone());
+    let gw_cluster = ClusterManager::new(
+        &gw_cfg,
+        Arc::new(gw_id),
+        &[],
+        gw_reg.clone(),
+        gw_audit.clone(),
+    );
     gw_reg.attach_cluster(Arc::downgrade(&gw_cluster));
     let gw_disp = Arc::new(McpDispatcher::new(gw_reg.clone(), gw_audit.clone()));
 
@@ -2416,10 +2427,17 @@ async fn distributed_worker_node_e2ee_sas_airlock_multi_node_mcp_routing_and_sec
     }];
     wk_cfg.audit.log_file = Some(wk_tmp.path().join("wk-audit.jsonl"));
 
-    let wk_reg = Arc::new(ToolRegistry::from_config(&wk_cfg, Arc::new(FileMutationQueue::new())).unwrap());
+    let wk_reg =
+        Arc::new(ToolRegistry::from_config(&wk_cfg, Arc::new(FileMutationQueue::new())).unwrap());
     let wk_audit = Arc::new(AuditLogger::from_config(&wk_cfg.audit));
     let (wk_id, _) = NodeIdentity::from_pkcs8_b64_or_generate(None).unwrap();
-    let wk_cluster = ClusterManager::new(&wk_cfg, Arc::new(wk_id), &[], wk_reg.clone(), wk_audit.clone());
+    let wk_cluster = ClusterManager::new(
+        &wk_cfg,
+        Arc::new(wk_id),
+        &[],
+        wk_reg.clone(),
+        wk_audit.clone(),
+    );
     wk_reg.attach_cluster(Arc::downgrade(&wk_cluster));
 
     // 3. Test MITM Public Key Pinning Defense: forged Gateway pubkey in ticket must be rejected by Worker!
@@ -2461,7 +2479,10 @@ async fn distributed_worker_node_e2ee_sas_airlock_multi_node_mcp_routing_and_sec
         }
     }
     mitm_cluster.stop_background_tasks();
-    assert!(mitm_blocked, "Worker must abort when Gateway Ed25519 key mismatches pinned ticket");
+    assert!(
+        mitm_blocked,
+        "Worker must abort when Gateway Ed25519 key mismatches pinned ticket"
+    );
 
     // 4. Genuine Worker Enrollment via 6-digit SAS Airlock (fresh single-use ticket since MITM test consumed the token on Gateway hello)
     let fresh_invite = gw_cluster
@@ -2491,18 +2512,31 @@ async fn distributed_worker_node_e2ee_sas_airlock_multi_node_mcp_routing_and_sec
     }
     let (pairing_id, gw_sas_code) = gw_sas.expect("Gateway received pending SAS Airlock");
     let wk_sas_code = wk_sas.expect("Worker entered WaitingSasApproval state");
-    assert_eq!(gw_sas_code, wk_sas_code, "Both ends must derive identical 6-digit SAS");
+    assert_eq!(
+        gw_sas_code, wk_sas_code,
+        "Both ends must derive identical 6-digit SAS"
+    );
 
     // Replaying the already-consumed single-use ticket must fail!
     let (replay_id, _) = NodeIdentity::from_pkcs8_b64_or_generate(None).unwrap();
-    let replay_cluster = ClusterManager::new(&wk_cfg, Arc::new(replay_id), &[], wk_reg.clone(), wk_audit.clone());
+    let replay_cluster = ClusterManager::new(
+        &wk_cfg,
+        Arc::new(replay_id),
+        &[],
+        wk_reg.clone(),
+        wk_audit.clone(),
+    );
     let rep_up = replay_cluster
         .add_upstream_from_ticket(&fresh_invite.join_uri, None, Vec::new())
         .unwrap();
     let mut replay_rejected = false;
     for _ in 0..30 {
         tokio::time::sleep(Duration::from_millis(40)).await;
-        if let Some(u) = replay_cluster.snapshot().upstreams.iter().find(|x| x.id == rep_up.id)
+        if let Some(u) = replay_cluster
+            .snapshot()
+            .upstreams
+            .iter()
+            .find(|x| x.id == rep_up.id)
             && let UpstreamPhase::Disconnected { ref error } = u.phase
             && error.contains("already-used")
         {
@@ -2511,7 +2545,10 @@ async fn distributed_worker_node_e2ee_sas_airlock_multi_node_mcp_routing_and_sec
         }
     }
     replay_cluster.stop_background_tasks();
-    assert!(replay_rejected, "Single-use enrollment ticket must reject replay");
+    assert!(
+        replay_rejected,
+        "Single-use enrollment ticket must reject replay"
+    );
 
     // Approve Worker in Gateway SAS Airlock with `WorkspaceWrite` capability ceiling
     gw_cluster
@@ -2590,10 +2627,8 @@ async fn distributed_worker_node_e2ee_sas_airlock_multi_node_mcp_routing_and_sec
         }),
     )
     .await;
-    let nodes_json: Value = serde_json::from_str(
-        nodes_res["result"]["content"][0]["text"].as_str().unwrap(),
-    )
-    .unwrap();
+    let nodes_json: Value =
+        serde_json::from_str(nodes_res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(nodes_json["totalNodes"], 2);
     assert_eq!(nodes_json["multiNodeActive"], true);
 
@@ -2811,11 +2846,18 @@ async fn worker_node_lan_knock_ssrf_local_admin_auth_alias_expose_and_per_ip_rat
         require_git_repo_for_write: false,
     }];
 
-    let gw_reg = Arc::new(ToolRegistry::from_config(&gw_cfg, Arc::new(FileMutationQueue::new())).unwrap());
+    let gw_reg =
+        Arc::new(ToolRegistry::from_config(&gw_cfg, Arc::new(FileMutationQueue::new())).unwrap());
     let gw_audit = Arc::new(AuditLogger::new(None));
     let (gw_id, _) = NodeIdentity::from_pkcs8_b64_or_generate(None).unwrap();
     let gw_admin_tok = gw_id.local_admin_token().to_string();
-    let gw_cluster = ClusterManager::new(&gw_cfg, Arc::new(gw_id), &[], gw_reg.clone(), gw_audit.clone());
+    let gw_cluster = ClusterManager::new(
+        &gw_cfg,
+        Arc::new(gw_id),
+        &[],
+        gw_reg.clone(),
+        gw_audit.clone(),
+    );
     gw_reg.attach_cluster(Arc::downgrade(&gw_cluster));
     let gw_disp = Arc::new(McpDispatcher::new(gw_reg.clone(), gw_audit));
 
@@ -2852,9 +2894,9 @@ async fn worker_node_lan_knock_ssrf_local_admin_auth_alias_expose_and_per_ip_rat
         .header("x-forwarded-for", "203.0.113.9")
         .body(Body::from(knock_body.clone()))
         .unwrap();
-    proxied_req
-        .extensions_mut()
-        .insert(ConnectInfo("127.0.0.1:54321".parse::<SocketAddr>().unwrap()));
+    proxied_req.extensions_mut().insert(ConnectInfo(
+        "127.0.0.1:54321".parse::<SocketAddr>().unwrap(),
+    ));
     let resp_proxied = app.clone().oneshot(proxied_req).await.unwrap();
     assert_eq!(resp_proxied.status(), StatusCode::FORBIDDEN);
 
@@ -2865,9 +2907,9 @@ async fn worker_node_lan_knock_ssrf_local_admin_auth_alias_expose_and_per_ip_rat
         .header("content-type", "application/json")
         .body(Body::from(knock_body.clone()))
         .unwrap();
-    pub_req
-        .extensions_mut()
-        .insert(ConnectInfo("203.0.113.9:54321".parse::<SocketAddr>().unwrap()));
+    pub_req.extensions_mut().insert(ConnectInfo(
+        "203.0.113.9:54321".parse::<SocketAddr>().unwrap(),
+    ));
     let resp_pub = app.clone().oneshot(pub_req).await.unwrap();
     assert_eq!(resp_pub.status(), StatusCode::FORBIDDEN);
 
@@ -2878,9 +2920,9 @@ async fn worker_node_lan_knock_ssrf_local_admin_auth_alias_expose_and_per_ip_rat
         .header("content-type", "application/json")
         .body(Body::from(knock_body.clone()))
         .unwrap();
-    ssrf_req
-        .extensions_mut()
-        .insert(ConnectInfo("192.168.1.77:54321".parse::<SocketAddr>().unwrap()));
+    ssrf_req.extensions_mut().insert(ConnectInfo(
+        "192.168.1.77:54321".parse::<SocketAddr>().unwrap(),
+    ));
     let resp_ssrf = app.clone().oneshot(ssrf_req).await.unwrap();
     assert_eq!(resp_ssrf.status(), StatusCode::BAD_REQUEST);
     assert!(gw_cluster.export_upstreams().is_empty());
@@ -2892,9 +2934,9 @@ async fn worker_node_lan_knock_ssrf_local_admin_auth_alias_expose_and_per_ip_rat
         .header("content-type", "application/json")
         .body(Body::from(knock_body))
         .unwrap();
-    ok_knock_req
-        .extensions_mut()
-        .insert(ConnectInfo("192.168.1.50:54321".parse::<SocketAddr>().unwrap()));
+    ok_knock_req.extensions_mut().insert(ConnectInfo(
+        "192.168.1.50:54321".parse::<SocketAddr>().unwrap(),
+    ));
     let resp_ok_knock = app.clone().oneshot(ok_knock_req).await.unwrap();
     assert_eq!(resp_ok_knock.status(), StatusCode::ACCEPTED);
     assert!(
@@ -2924,9 +2966,9 @@ async fn worker_node_lan_knock_ssrf_local_admin_auth_alias_expose_and_per_ip_rat
         .header("content-type", "application/json")
         .body(Body::from(invite_body.clone()))
         .unwrap();
-    lan_admin_req
-        .extensions_mut()
-        .insert(ConnectInfo("192.168.1.50:50000".parse::<SocketAddr>().unwrap()));
+    lan_admin_req.extensions_mut().insert(ConnectInfo(
+        "192.168.1.50:50000".parse::<SocketAddr>().unwrap(),
+    ));
     assert_eq!(
         app.clone().oneshot(lan_admin_req).await.unwrap().status(),
         StatusCode::FORBIDDEN
@@ -2941,9 +2983,9 @@ async fn worker_node_lan_knock_ssrf_local_admin_auth_alias_expose_and_per_ip_rat
         .header("content-type", "application/json")
         .body(Body::from(invite_body.clone()))
         .unwrap();
-    cf_admin_req
-        .extensions_mut()
-        .insert(ConnectInfo("127.0.0.1:50000".parse::<SocketAddr>().unwrap()));
+    cf_admin_req.extensions_mut().insert(ConnectInfo(
+        "127.0.0.1:50000".parse::<SocketAddr>().unwrap(),
+    ));
     assert_eq!(
         app.clone().oneshot(cf_admin_req).await.unwrap().status(),
         StatusCode::FORBIDDEN
@@ -2957,9 +2999,9 @@ async fn worker_node_lan_knock_ssrf_local_admin_auth_alias_expose_and_per_ip_rat
         .header("content-type", "application/json")
         .body(Body::from(invite_body.clone()))
         .unwrap();
-    bad_tok_req
-        .extensions_mut()
-        .insert(ConnectInfo("127.0.0.1:50000".parse::<SocketAddr>().unwrap()));
+    bad_tok_req.extensions_mut().insert(ConnectInfo(
+        "127.0.0.1:50000".parse::<SocketAddr>().unwrap(),
+    ));
     assert_eq!(
         app.clone().oneshot(bad_tok_req).await.unwrap().status(),
         StatusCode::UNAUTHORIZED
@@ -2973,9 +3015,9 @@ async fn worker_node_lan_knock_ssrf_local_admin_auth_alias_expose_and_per_ip_rat
         .header("content-type", "application/json")
         .body(Body::from(invite_body))
         .unwrap();
-    good_admin_req
-        .extensions_mut()
-        .insert(ConnectInfo("127.0.0.1:50000".parse::<SocketAddr>().unwrap()));
+    good_admin_req.extensions_mut().insert(ConnectInfo(
+        "127.0.0.1:50000".parse::<SocketAddr>().unwrap(),
+    ));
     assert_eq!(
         app.clone().oneshot(good_admin_req).await.unwrap().status(),
         StatusCode::OK
@@ -3027,7 +3069,8 @@ async fn worker_node_lan_knock_ssrf_local_admin_auth_alias_expose_and_per_ip_rat
         },
     ];
 
-    let wk_reg = Arc::new(ToolRegistry::from_config(&wk_cfg, Arc::new(FileMutationQueue::new())).unwrap());
+    let wk_reg =
+        Arc::new(ToolRegistry::from_config(&wk_cfg, Arc::new(FileMutationQueue::new())).unwrap());
     let (wk_id, _) = NodeIdentity::from_pkcs8_b64_or_generate(None).unwrap();
     let wk_cluster = ClusterManager::new(
         &wk_cfg,
@@ -3218,10 +3261,14 @@ async fn three_node_peer_mesh_split_bind_remote_oauth_and_node_approval_e2e() {
         .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
         .body(Body::empty())
         .unwrap();
-    blocked_cidr_req
-        .extensions_mut()
-        .insert(ConnectInfo("203.0.113.5:41234".parse::<SocketAddr>().unwrap()));
-    let blocked_cidr_resp = vps_priv_app.clone().oneshot(blocked_cidr_req).await.unwrap();
+    blocked_cidr_req.extensions_mut().insert(ConnectInfo(
+        "203.0.113.5:41234".parse::<SocketAddr>().unwrap(),
+    ));
+    let blocked_cidr_resp = vps_priv_app
+        .clone()
+        .oneshot(blocked_cidr_req)
+        .await
+        .unwrap();
     assert_eq!(blocked_cidr_resp.status(), StatusCode::FORBIDDEN);
 
     // 1c. Verify Enrollment Lockdown: while `management_enabled = false` and 0 Managers are paired,
@@ -3275,7 +3322,11 @@ async fn three_node_peer_mesh_split_bind_remote_oauth_and_node_approval_e2e() {
     // 2. Node C: Ubuntu Laptop (GUI Management Node + Peer Worker, 0 inbound ports)
     // =========================================================================
     let laptop_tmp = TempDir::new().unwrap();
-    std::fs::write(laptop_tmp.path().join("notes.md"), "ubuntu-laptop-workspace").unwrap();
+    std::fs::write(
+        laptop_tmp.path().join("notes.md"),
+        "ubuntu-laptop-workspace",
+    )
+    .unwrap();
 
     let mut laptop_cfg = Config::default();
     laptop_cfg.server.mcp_enabled = false;
@@ -3301,20 +3352,29 @@ async fn three_node_peer_mesh_split_bind_remote_oauth_and_node_approval_e2e() {
         &laptop_cfg,
         Arc::new(laptop_id),
         &[],
-        laptop_reg,
+        laptop_reg.clone(),
         Arc::new(AuditLogger::new(None)),
     );
+    laptop_reg.attach_cluster(Arc::downgrade(&laptop_cluster));
+    let laptop_oauth = OAuthService::new(
+        &laptop_cfg.oauth,
+        None,
+        None,
+        SecurityMode::WorkspaceWrite,
+        vec![],
+    );
+    laptop_cluster.attach_oauth(Some(laptop_oauth.clone()));
 
-    // Bootstrap Ubuntu Laptop as trusted Management Node on VPS
+    // Pair two equal peers without assigning a legacy manager role.
     let mgmt_ticket = vps_cluster
         .mint_enrollment_ticket_with_options(
             300,
             Some(&format!("ws://{priv_addr}/cluster/tunnel")),
             Some(SecurityMode::WorkspaceWrite),
-            true,
+            false,
         )
         .unwrap();
-    assert!(mgmt_ticket.grant_management);
+    assert!(!mgmt_ticket.grant_management);
 
     let _ = laptop_cluster
         .add_upstream_from_ticket(&mgmt_ticket.join_uri, Some("VPS-Hub"), vec![])
@@ -3348,7 +3408,11 @@ async fn three_node_peer_mesh_split_bind_remote_oauth_and_node_approval_e2e() {
     let worker_join_uri = minted_uri_opt.expect("remote invite URI minted on VPS");
 
     let intra_tmp = TempDir::new().unwrap();
-    std::fs::write(intra_tmp.path().join("service.rs"), "fn main() { /* intranet */ }").unwrap();
+    std::fs::write(
+        intra_tmp.path().join("service.rs"),
+        "fn main() { /* intranet */ }",
+    )
+    .unwrap();
 
     let mut intra_cfg = Config::default();
     intra_cfg.server.mcp_enabled = false;
@@ -3374,10 +3438,11 @@ async fn three_node_peer_mesh_split_bind_remote_oauth_and_node_approval_e2e() {
         &intra_cfg,
         Arc::new(intra_id),
         &[],
-        intra_reg,
+        intra_reg.clone(),
         Arc::new(AuditLogger::new(None)),
     );
 
+    intra_reg.attach_cluster(Arc::downgrade(&intra_cluster));
     let _ = intra_cluster
         .add_upstream_from_ticket(&worker_join_uri, Some("VPS-Hub"), vec![])
         .unwrap();
@@ -3704,6 +3769,883 @@ async fn three_node_peer_mesh_split_bind_remote_oauth_and_node_approval_e2e() {
     .await;
     assert_eq!(revoked_resp.status(), StatusCode::UNAUTHORIZED);
 
+    let managed_client_id = "laptop-managed-client";
+    laptop_cluster
+        .send_remote_admin_action(
+            "VPS-Hub",
+            RemoteAdminAction::RegisterOAuthClient {
+                client_id: managed_client_id.to_string(),
+                client_secret: Some("remote-managed-secret".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        vps_oauth.client_secret(managed_client_id).as_deref(),
+        Some("remote-managed-secret")
+    );
+    assert!(
+        vps_oauth
+            .export_persisted_clients()
+            .iter()
+            .any(|client| client.client_id == managed_client_id
+                && client.client_secret.as_deref() == Some("remote-managed-secret"))
+    );
+
+    let mut fixed_client_oauth_cfg = vps_cfg.oauth.clone();
+    fixed_client_oauth_cfg.allow_dynamic_registration = false;
+    vps_oauth.update_policy(&fixed_client_oauth_cfg);
+    let dynamic_reg_resp = vps_pub_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/register")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "redirect_uris": ["https://gemini.google.com/"],
+                        "token_endpoint_auth_method": "none"
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dynamic_reg_resp.status(), StatusCode::FORBIDDEN);
+
+    let managed_verifier = "pkce_verifier_for_management_node_issued_fixed_client_12345";
+    let managed_challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(managed_verifier.as_bytes()));
+    let managed_auth_uri = format!(
+        "/oauth/authorize?response_type=code&client_id={managed_client_id}&redirect_uri={}&code_challenge={managed_challenge}&code_challenge_method=S256&state=managed123",
+        urlencoding_simple("https://gemini.google.com/")
+    );
+    let managed_auth_resp = vps_pub_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(managed_auth_uri)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(managed_auth_resp.status(), StatusCode::OK);
+
+    let duplicate = laptop_cluster
+        .send_remote_admin_action(
+            "VPS-Hub",
+            RemoteAdminAction::RegisterOAuthClient {
+                client_id: managed_client_id.to_string(),
+                client_secret: None,
+            },
+        )
+        .await;
+    assert!(duplicate.is_err());
+
+    laptop_cluster
+        .send_remote_admin_action(
+            "VPS-Hub",
+            RemoteAdminAction::RemoveOAuthClient {
+                client_id: managed_client_id.to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(vps_oauth.client_secret(managed_client_id).is_none());
+    assert!(
+        !vps_oauth
+            .export_persisted_clients()
+            .iter()
+            .any(|client| client.client_id == managed_client_id)
+    );
+
+    let mut vps_peer_cfg = vps_cfg.clone();
+    vps_peer_cfg.cluster.management_enabled = true;
+    vps_cluster.reload_config(&vps_peer_cfg);
+    let reverse_client_id = "vps-issued-laptop-client";
+    vps_cluster
+        .send_remote_admin_action(
+            "Ubuntu-Laptop",
+            RemoteAdminAction::RegisterOAuthClient {
+                client_id: reverse_client_id.to_string(),
+                client_secret: Some("reverse-peer-secret".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        laptop_oauth.client_secret(reverse_client_id).as_deref(),
+        Some("reverse-peer-secret")
+    );
+    assert!(
+        vps_cluster
+            .snapshot()
+            .managed_hubs
+            .iter()
+            .any(|hub| hub.hub_node_id == "ubuntu-laptop")
+    );
+    vps_cluster
+        .send_remote_admin_action(
+            "Ubuntu-Laptop",
+            RemoteAdminAction::RemoveOAuthClient {
+                client_id: reverse_client_id.to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(laptop_oauth.client_secret(reverse_client_id).is_none());
+
+    let laptop_config_path = laptop_tmp.path().join("remote-managed.toml");
+    laptop_cluster.attach_config_path(laptop_config_path.clone());
+    let remote_laptop_workspace = laptop_tmp.path().join("created-by-vps");
+    vps_cluster
+        .send_remote_admin_action(
+            "Ubuntu-Laptop",
+            RemoteAdminAction::CreateWorkspace {
+                path: remote_laptop_workspace.display().to_string(),
+                alias: Some("Remote Laptop Workspace".to_string()),
+                mode: SecurityMode::WorkspaceWrite,
+                require_git_repo_for_write: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(remote_laptop_workspace.is_dir());
+    assert!(
+        laptop_cluster
+            .config_snapshot()
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.alias == "Remote Laptop Workspace")
+    );
+    assert!(
+        Config::load_from_file(&laptop_config_path)
+            .unwrap()
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.alias == "Remote Laptop Workspace")
+    );
+
+    vps_cluster
+        .send_remote_admin_action(
+            "Ubuntu-Laptop",
+            RemoteAdminAction::SetMcpEnabled { enabled: true },
+        )
+        .await
+        .unwrap();
+    assert!(laptop_cluster.config_snapshot().server.mcp_enabled);
+    vps_cluster
+        .send_remote_admin_action(
+            "Ubuntu-Laptop",
+            RemoteAdminAction::SetMcpEnabled { enabled: false },
+        )
+        .await
+        .unwrap();
+    assert!(!laptop_cluster.config_snapshot().server.mcp_enabled);
+    assert!(
+        laptop_cluster
+            .config_snapshot()
+            .server
+            .expose_local_workspaces
+    );
+    vps_cluster
+        .send_remote_admin_action(
+            "Ubuntu-Laptop",
+            RemoteAdminAction::SetLanDiscovery { enabled: true },
+        )
+        .await
+        .unwrap();
+    assert!(laptop_cluster.config_snapshot().cluster.lan_discovery);
+    vps_cluster
+        .send_remote_admin_action(
+            "Ubuntu-Laptop",
+            RemoteAdminAction::SetLanDiscovery { enabled: false },
+        )
+        .await
+        .unwrap();
+
+    let laptop_read = vps_reg
+        .call_detailed_with_context(
+            "read",
+            json!({"node": "ubuntu-laptop", "workspace": "laptop-ws", "path": "notes.md"}),
+            Some("vps-to-laptop"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(laptop_read.audit_status, "ok");
+    assert!(
+        serde_json::to_string(&laptop_read.output)
+            .unwrap()
+            .contains("ubuntu-laptop-workspace")
+    );
+    vps_cluster
+        .send_remote_admin_action(
+            "Ubuntu-Laptop",
+            RemoteAdminAction::SetExposeLocalWorkspaces { enabled: false },
+        )
+        .await
+        .unwrap();
+    for _ in 0..80 {
+        if vps_cluster
+            .workers_snapshot()
+            .iter()
+            .find(|worker| worker.node_id == "ubuntu-laptop")
+            .is_some_and(|worker| worker.workspaces.is_empty())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        vps_cluster
+            .workers_snapshot()
+            .iter()
+            .find(|worker| worker.node_id == "ubuntu-laptop")
+            .is_some_and(|worker| worker.workspaces.is_empty())
+    );
+    vps_cluster
+        .send_remote_admin_action(
+            "Ubuntu-Laptop",
+            RemoteAdminAction::SetExposeLocalWorkspaces { enabled: true },
+        )
+        .await
+        .unwrap();
+    for _ in 0..80 {
+        if vps_cluster
+            .workers_snapshot()
+            .iter()
+            .find(|worker| worker.node_id == "ubuntu-laptop")
+            .is_some_and(|worker| !worker.workspaces.is_empty())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    for _ in 0..80 {
+        if laptop_cluster
+            .mcp_workers_snapshot()
+            .iter()
+            .any(|worker| worker.node_id == "intranet-srv" && worker.online)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let intra_read = laptop_reg
+        .call_detailed_with_context(
+            "read",
+            json!({"node": "intranet-srv", "workspace": "backend", "path": "service.rs"}),
+            Some("laptop-to-intranet"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(intra_read.audit_status, "ok", "{:?}", intra_read.output);
+    assert!(
+        serde_json::to_string(&intra_read.output)
+            .unwrap()
+            .contains("intranet")
+    );
+
+    for _ in 0..80 {
+        if intra_cluster
+            .mcp_workers_snapshot()
+            .iter()
+            .any(|worker| worker.node_id == "ubuntu-laptop" && worker.online)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let reverse_read = intra_reg
+        .call_detailed_with_context(
+            "read",
+            json!({"node": "ubuntu-laptop", "workspace": "laptop-ws", "path": "notes.md"}),
+            Some("intranet-to-laptop"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(reverse_read.audit_status, "ok");
+    assert!(
+        serde_json::to_string(&reverse_read.output)
+            .unwrap()
+            .contains("ubuntu-laptop-workspace")
+    );
+
+    let vps_remote_workspace = laptop_tmp.path().join("vps-remote-workspace");
+    laptop_cluster
+        .send_remote_admin_action(
+            "VPS-Hub",
+            RemoteAdminAction::CreateWorkspace {
+                path: vps_remote_workspace.display().to_string(),
+                alias: Some("VPS Remote".to_string()),
+                mode: SecurityMode::WorkspaceWrite,
+                require_git_repo_for_write: false,
+            },
+        )
+        .await
+        .unwrap();
+    std::fs::write(
+        vps_remote_workspace.join("status.txt"),
+        "vps-shared-workspace",
+    )
+    .unwrap();
+    laptop_cluster
+        .send_remote_admin_action(
+            "VPS-Hub",
+            RemoteAdminAction::SetExposeLocalWorkspaces { enabled: true },
+        )
+        .await
+        .unwrap();
+    for _ in 0..80 {
+        if laptop_cluster
+            .mcp_workers_snapshot()
+            .iter()
+            .any(|worker| worker.node_id == "vps-mcp" && !worker.workspaces.is_empty())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let vps_read = laptop_reg
+        .call_detailed_with_context(
+            "read",
+            json!({"node": "vps-mcp", "workspace": "VPS Remote", "path": "status.txt"}),
+            Some("laptop-to-vps"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(vps_read.audit_status, "ok");
+    assert!(
+        serde_json::to_string(&vps_read.output)
+            .unwrap()
+            .contains("vps-shared-workspace")
+    );
+
+    laptop_cluster
+        .send_remote_admin_action(
+            "VPS-Hub",
+            RemoteAdminAction::SetMcpEnabled { enabled: false },
+        )
+        .await
+        .unwrap();
+    let remotely_disabled = call_mcp(
+        vps_pub_app.clone(),
+        "revoked-token".to_string(),
+        json!({"jsonrpc": "2.0", "id": 6, "method": "tools/list"}),
+    )
+    .await;
+    assert_eq!(remotely_disabled.status(), StatusCode::SERVICE_UNAVAILABLE);
+    laptop_cluster
+        .send_remote_admin_action(
+            "VPS-Hub",
+            RemoteAdminAction::SetMcpEnabled { enabled: true },
+        )
+        .await
+        .unwrap();
+    let remotely_enabled = call_mcp(
+        vps_pub_app.clone(),
+        "revoked-token".to_string(),
+        json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}),
+    )
+    .await;
+    assert_eq!(remotely_enabled.status(), StatusCode::UNAUTHORIZED);
+    laptop_cluster
+        .send_remote_admin_action(
+            "VPS-Hub",
+            RemoteAdminAction::SetManagementEnabled { enabled: false },
+        )
+        .await
+        .unwrap();
+    assert!(!vps_cluster.config_snapshot().cluster.management_enabled);
+    laptop_cluster
+        .send_remote_admin_action(
+            "VPS-Hub",
+            RemoteAdminAction::SetManagementEnabled { enabled: true },
+        )
+        .await
+        .unwrap();
+
+    // Verify unified peer mesh snapshot deduplicates inbound, outbound, and relayed peers
+    let vps_snap = vps_cluster.snapshot();
+    assert_eq!(
+        vps_snap.peers.len(),
+        2,
+        "Hub must list each direct peer once without workers/managed_hubs duplication"
+    );
+    assert!(
+        vps_snap
+            .peers
+            .iter()
+            .all(|p| p.online && p.capabilities.is_some() && p.admin_route_id.is_some())
+    );
+
+    let laptop_snap = laptop_cluster.snapshot();
+    assert_eq!(
+        laptop_snap.peers.len(),
+        2,
+        "Spoke must see both direct peer (vps-mcp) and relayed mesh peer (intranet-srv) in unified peers"
+    );
+    let vps_peer = laptop_snap
+        .peers
+        .iter()
+        .find(|p| p.node_id == "vps-mcp")
+        .expect("vps-mcp in laptop peers");
+    assert!(vps_peer.online && !vps_peer.is_relayed);
+    assert!(vps_peer.outbound_upstream_id.is_some());
+    assert!(vps_peer.capabilities.is_some());
+    assert!(vps_peer.admin_route_id.is_some());
+
+    let intra_peer = laptop_snap
+        .peers
+        .iter()
+        .find(|p| p.node_id == "intranet-srv")
+        .expect("intranet-srv relayed in laptop peers");
+    assert!(intra_peer.online && intra_peer.is_relayed);
+
+    // Symmetric local ceiling control works on outbound peers too
+    assert!(laptop_cluster.set_worker_ceiling("vps-mcp", SecurityMode::ReadOnly));
+    assert_eq!(
+        laptop_cluster
+            .snapshot()
+            .peers
+            .into_iter()
+            .find(|p| p.node_id == "vps-mcp")
+            .unwrap()
+            .max_ceiling,
+        SecurityMode::ReadOnly
+    );
+    assert_eq!(
+        laptop_cluster
+            .mcp_workers_snapshot()
+            .into_iter()
+            .find(|w| w.node_id == "vps-mcp")
+            .unwrap()
+            .max_ceiling,
+        SecurityMode::ReadOnly
+    );
+
+    // =========================================================================
+    // 6. Unified Mesh OAuth Client Registry, Cross-Node Workspaces & Allowed MCP Nodes
+    //    - Management node (`laptop_cluster`) registers a client once -> replicates
+    //      across direct (`vps-mcp`) and multi-hop (`intranet-srv`) peers while
+    //      issued tokens remain strictly node-local.
+    //    - Cross-node `client_workspaces` and fine-grained `client_mcp_nodes`
+    //      replicate mesh-wide and gate `/oauth/authorize` & Bearer verification.
+    // =========================================================================
+    use waldo::cluster::protocol::MeshOAuthSync;
+
+    let vps_policy_tmp = TempDir::new().unwrap();
+    vps_cluster.attach_config_path(vps_policy_tmp.path().join("vps-policy.toml"));
+    let intra_policy_cfg_path = intra_tmp.path().join("intra-policy.toml");
+    intra_cluster.attach_config_path(intra_policy_cfg_path);
+    let intra_oauth = OAuthService::new(
+        &intra_cfg.oauth,
+        None,
+        None,
+        SecurityMode::WorkspaceWrite,
+        vec![],
+    );
+    intra_cluster.attach_oauth(Some(intra_oauth.clone()));
+
+    let mesh_client_id = "mesh-unified-agent-client";
+    let mesh_client_secret = "mesh-shared-secret-999";
+    let direct_sent = laptop_cluster
+        .broadcast_mesh_oauth_sync(MeshOAuthSync::UpsertClient {
+            client_id: mesh_client_id.to_string(),
+            client_secret: Some(mesh_client_secret.to_string()),
+        })
+        .await;
+    assert_eq!(direct_sent, 1);
+
+    // Wait for multi-hop forwarding (`laptop -> vps -> intranet-srv`)
+    for _ in 0..60 {
+        if vps_oauth.client_secret(mesh_client_id).is_some()
+            && intra_oauth.client_secret(mesh_client_id).is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        vps_oauth.client_secret(mesh_client_id).as_deref(),
+        Some(mesh_client_secret)
+    );
+    assert_eq!(
+        intra_oauth.client_secret(mesh_client_id).as_deref(),
+        Some(mesh_client_secret)
+    );
+
+    // Issue a real OAuth token on `vps-mcp` for the mesh-replicated client
+    let mesh_verifier = "pkce_verifier_for_mesh_unified_client_entry_node_gate_12345";
+    let mesh_challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(mesh_verifier.as_bytes()));
+    let mesh_auth_uri = format!(
+        "/oauth/authorize?response_type=code&client_id={mesh_client_id}&redirect_uri={}&code_challenge={mesh_challenge}&code_challenge_method=S256&state=meshgate",
+        urlencoding_simple("https://gemini.google.com/")
+    );
+    let init_auth = vps_pub_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(&mesh_auth_uri)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(init_auth.status(), StatusCode::OK);
+    let pending_mesh = vps_oauth
+        .snapshot()
+        .pending_consents
+        .into_iter()
+        .find(|p| p.client_id == mesh_client_id)
+        .expect("pending consent on VPS for mesh client");
+    assert!(vps_oauth.approve_pending_consent(&pending_mesh.pairing_code));
+    let poll_mesh = vps_pub_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/oauth/authorize/poll?nonce={}",
+                    pending_mesh.nonce
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let poll_mesh_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(poll_mesh.into_body(), 16 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let mesh_code = url::Url::parse(poll_mesh_json["location"].as_str().unwrap())
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .map(|(_, v)| v.to_string())
+        .unwrap();
+    let mesh_tok_body = format!(
+        "grant_type=authorization_code&code={mesh_code}&client_id={mesh_client_id}&client_secret={mesh_client_secret}&redirect_uri={}&code_verifier={mesh_verifier}",
+        urlencoding_simple("https://gemini.google.com/")
+    );
+    let mesh_tok_resp = vps_pub_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/token")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(mesh_tok_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mesh_tok_resp.status(), StatusCode::OK);
+    let mesh_tok_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(mesh_tok_resp.into_body(), 16 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let mesh_access_token = mesh_tok_json["access_token"].as_str().unwrap().to_string();
+
+    // Tokens remain strictly node-local on `vps_oauth` (never copied to laptop or intranet)
+    assert_eq!(vps_oauth.snapshot().access_tokens.len(), 1);
+    assert_eq!(laptop_oauth.snapshot().access_tokens.len(), 0);
+    assert_eq!(intra_oauth.snapshot().access_tokens.len(), 0);
+
+    // Broadcast cross-node workspace scope + restrict allowed MCP entry node to `ubuntu-laptop` only
+    laptop_cluster
+        .broadcast_mesh_oauth_sync(MeshOAuthSync::SetClientPolicy {
+            client_id: mesh_client_id.to_string(),
+            allowed_workspaces: vec!["intranet-srv/backend".to_string()],
+            allowed_mcp_nodes: vec!["ubuntu-laptop".to_string()],
+        })
+        .await;
+    for _ in 0..60 {
+        if intra_cluster
+            .config_snapshot()
+            .client_mcp_nodes
+            .contains_key(mesh_client_id)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        vps_cluster
+            .config_snapshot()
+            .client_workspaces
+            .get(mesh_client_id)
+            .cloned(),
+        Some(vec!["intranet-srv/backend".to_string()])
+    );
+    assert_eq!(
+        intra_cluster
+            .config_snapshot()
+            .client_workspaces
+            .get(mesh_client_id)
+            .cloned(),
+        Some(vec!["intranet-srv/backend".to_string()])
+    );
+    assert!(
+        !vps_oauth.is_client_allowed_on_this_node(mesh_client_id),
+        "VPS MCP node must reject client restricted to ubuntu-laptop"
+    );
+
+    // Both `/oauth/authorize` and `/mcp` Bearer access are blocked on `vps-mcp`, while local token stays intact
+    let blocked_on_vps = vps_pub_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(&mesh_auth_uri)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blocked_on_vps.status(), StatusCode::FORBIDDEN);
+    let blocked_bearer = call_mcp(
+        vps_pub_app.clone(),
+        mesh_access_token.clone(),
+        json!({"jsonrpc": "2.0", "id": 81, "method": "tools/list"}),
+    )
+    .await;
+    assert_eq!(blocked_bearer.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(vps_oauth.snapshot().access_tokens.len(), 1);
+
+    // Grant `vps-mcp` as an allowed MCP entry node -> `/oauth/authorize` & existing local Bearer token work immediately
+    laptop_cluster
+        .broadcast_mesh_oauth_sync(MeshOAuthSync::SetClientPolicy {
+            client_id: mesh_client_id.to_string(),
+            allowed_workspaces: vec!["intranet-srv/backend".to_string()],
+            allowed_mcp_nodes: vec!["ubuntu-laptop".to_string(), "vps-mcp".to_string()],
+        })
+        .await;
+    assert!(vps_oauth.is_client_allowed_on_this_node(mesh_client_id));
+    let allowed_on_vps = vps_pub_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(&mesh_auth_uri)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(allowed_on_vps.status(), StatusCode::OK);
+    let allowed_bearer = call_mcp(
+        vps_pub_app.clone(),
+        mesh_access_token.clone(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 82,
+            "method": "tools/call",
+            "params": { "name": "list_workspaces", "arguments": {} }
+        }),
+    )
+    .await;
+    assert_eq!(allowed_bearer.status(), StatusCode::OK);
+    let allowed_ws_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(allowed_bearer.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let ws_text = allowed_ws_body["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(ws_text.contains("intranet-srv/backend"));
+    assert!(!ws_text.contains("ubuntu-laptop/laptop-ws"));
+
+    // Mesh-wide token revocation & client deletion propagate across direct and multi-hop peers
+    laptop_cluster
+        .broadcast_mesh_oauth_sync(MeshOAuthSync::RevokeClientTokens {
+            client_id: mesh_client_id.to_string(),
+        })
+        .await;
+    assert_eq!(vps_oauth.snapshot().access_tokens.len(), 0);
+
+    laptop_cluster
+        .broadcast_mesh_oauth_sync(MeshOAuthSync::RemoveClient {
+            client_id: mesh_client_id.to_string(),
+        })
+        .await;
+    for _ in 0..60 {
+        if vps_oauth.client_secret(mesh_client_id).is_none()
+            && intra_oauth.client_secret(mesh_client_id).is_none()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(vps_oauth.client_secret(mesh_client_id).is_none());
+    assert!(intra_oauth.client_secret(mesh_client_id).is_none());
+
+    // =========================================================================
+    // 7. Code Review Regressions:
+    //    (a) Multi-hop `max_ceiling` clamping (`ubuntu-laptop -> vps-mcp -> intranet-srv`):
+    //        lowering `ubuntu-laptop`'s ceiling on relay `vps-mcp` to `ReadOnly` blocks
+    //        `write` on `intranet-srv` even though `vps-mcp <-> intranet-srv` is `WorkspaceWrite`.
+    //    (b) Target-node `client_workspaces` Worker Sovereignty defense-in-depth over tunnel.
+    //    (c) Late-joining / reconnecting peer automatic Mesh OAuth client + policy catch-up.
+    // =========================================================================
+    assert!(vps_cluster.set_worker_ceiling("ubuntu-laptop", SecurityMode::ReadOnly));
+    let multihop_read = laptop_cluster
+        .call_remote_tool(
+            "intranet-srv",
+            "read",
+            json!({"workspace": "backend", "path": "service.rs"}),
+            None,
+            None,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    assert_eq!(multihop_read.0.audit_status, "ok");
+
+    let multihop_write_blocked = laptop_cluster
+        .call_remote_tool(
+            "intranet-srv",
+            "write",
+            json!({"workspace": "backend", "path": "pwned.txt", "content": "nope"}),
+            None,
+            None,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    assert_eq!(multihop_write_blocked.0.audit_status, "denied");
+    assert!(!intra_tmp.path().join("pwned.txt").exists());
+
+    // Restore `WorkspaceWrite` on relay, then test target-node `client_workspaces` defense-in-depth
+    assert!(vps_cluster.set_worker_ceiling("ubuntu-laptop", SecurityMode::WorkspaceWrite));
+    laptop_cluster
+        .broadcast_mesh_oauth_sync(MeshOAuthSync::SetClientPolicy {
+            client_id: "scoped-only-laptop".to_string(),
+            allowed_workspaces: vec!["ubuntu-laptop/laptop-ws".to_string()],
+            allowed_mcp_nodes: vec![],
+        })
+        .await;
+    for _ in 0..60 {
+        if intra_cluster
+            .config_snapshot()
+            .client_workspaces
+            .contains_key("scoped-only-laptop")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let worker_sovereignty_denied = vps_cluster
+        .call_remote_tool(
+            "intranet-srv",
+            "read",
+            json!({"workspace": "backend", "path": "service.rs"}),
+            None,
+            Some("scoped-only-laptop"),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    assert_eq!(worker_sovereignty_denied.0.audit_status, "denied");
+
+    // Pre-seed a mesh client + secret + policy while a 4th peer (`late-node`) is offline,
+    // then join `late-node` -> verify automatic catch-up reconciliation!
+    let catchup_cid = "preexisting-mesh-client";
+    vps_oauth
+        .upsert_client(
+            catchup_cid.to_string(),
+            Some("catchup-secret-777".to_string()),
+            None,
+        )
+        .unwrap();
+    let mut vps_catchup_cfg = vps_cluster.config_snapshot();
+    vps_catchup_cfg.client_mcp_nodes.insert(
+        catchup_cid.to_string(),
+        vec!["vps-mcp".to_string(), "late-node".to_string()],
+    );
+    vps_cluster.reload_config(&vps_catchup_cfg);
+
+    let late_ticket = vps_cluster
+        .mint_enrollment_ticket_with_options(
+            300,
+            Some(&format!("ws://{priv_addr}/cluster/tunnel")),
+            Some(SecurityMode::ReadOnly),
+            false,
+        )
+        .unwrap();
+    let late_tmp = TempDir::new().unwrap();
+    let mut late_cfg = Config::default();
+    late_cfg.server.mcp_enabled = false;
+    late_cfg.cluster.enabled = true;
+    late_cfg.cluster.management_enabled = false;
+    late_cfg.cluster.accept_workers = false;
+    late_cfg.cluster.lan_discovery = false;
+    late_cfg.cluster.node_id = "late-node".to_string();
+    late_cfg.cluster.node_alias = "Late-Joining-Node".to_string();
+    late_cfg.workspaces = vec![WorkspaceProfile {
+        id: "late-ws".to_string(),
+        alias: "Late WS".to_string(),
+        path: late_tmp.path().to_path_buf(),
+        mode: SecurityMode::ReadOnly,
+        require_git_repo_for_write: false,
+    }];
+    let late_reg =
+        Arc::new(ToolRegistry::from_config(&late_cfg, Arc::new(FileMutationQueue::new())).unwrap());
+    let (late_id, _) = NodeIdentity::from_pkcs8_b64_or_generate(None).unwrap();
+    let late_cluster = ClusterManager::new(
+        &late_cfg,
+        Arc::new(late_id),
+        &[],
+        late_reg.clone(),
+        Arc::new(AuditLogger::new(None)),
+    );
+    late_cluster.attach_config_path(late_tmp.path().join("late.toml"));
+    let late_oauth = OAuthService::new(&late_cfg.oauth, None, None, SecurityMode::ReadOnly, vec![]);
+    late_cluster.attach_oauth(Some(late_oauth.clone()));
+    let _ = late_cluster
+        .add_upstream_from_ticket(&late_ticket.join_uri, Some("VPS-Hub"), vec![])
+        .unwrap();
+
+    for _ in 0..80 {
+        if late_oauth.client_secret(catchup_cid).is_some()
+            && late_cluster
+                .config_snapshot()
+                .client_mcp_nodes
+                .contains_key(catchup_cid)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(
+        late_oauth.client_secret(catchup_cid).as_deref(),
+        Some("catchup-secret-777")
+    );
+    assert_eq!(
+        late_cluster
+            .config_snapshot()
+            .client_mcp_nodes
+            .get(catchup_cid)
+            .cloned(),
+        Some(vec!["vps-mcp".to_string(), "late-node".to_string()])
+    );
+    late_cluster.stop_background_tasks();
+
     intra_cluster.stop_background_tasks();
     laptop_cluster.stop_background_tasks();
     vps_cluster.stop_background_tasks();
@@ -3873,7 +4815,11 @@ async fn review_round3_security_reusability_and_state_consistency_regressions() 
         .mint_enrollment_ticket_with_options(300, None, None, true)
         .unwrap();
     assert!(
-        hub_cluster.snapshot().active_invite.unwrap().grant_management
+        hub_cluster
+            .snapshot()
+            .active_invite
+            .unwrap()
+            .grant_management
     );
     let normal_inv = hub_cluster
         .mint_enrollment_ticket_with_options(300, None, Some(SecurityMode::ReadOnly), false)
@@ -3891,7 +4837,11 @@ async fn review_round3_security_reusability_and_state_consistency_regressions() 
         normal_ui_inv.join_uri
     );
     assert!(
-        !hub_cluster.snapshot().active_invite.unwrap().grant_management
+        !hub_cluster
+            .snapshot()
+            .active_invite
+            .unwrap()
+            .grant_management
     );
 
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
@@ -3999,7 +4949,11 @@ async fn review_round3_security_reusability_and_state_consistency_regressions() 
         .unwrap();
     for _ in 0..80 {
         let workers = hub_cluster.workers_snapshot();
-        if workers.len() == 1 && workers[0].node_id == "peer-one" && workers[0].is_manager && workers[0].online {
+        if workers.len() == 1
+            && workers[0].node_id == "peer-one"
+            && workers[0].is_manager
+            && workers[0].online
+        {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;

@@ -91,9 +91,11 @@ impl Default for Updater {
             Err(linux::DetectError::SourceBuild) => {
                 (None, None, Some(UpdateStatusNote::SourceBuildManualHint))
             }
-            Err(linux::DetectError::Invalid(error)) => {
-                (None, None, Some(UpdateStatusNote::Custom(format!("{error:#}"))))
-            }
+            Err(linux::DetectError::Invalid(error)) => (
+                None,
+                None,
+                Some(UpdateStatusNote::Custom(format!("{error:#}"))),
+            ),
         };
         #[cfg(not(target_os = "linux"))]
         let install_format = None;
@@ -242,7 +244,9 @@ impl Updater {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = &mut on_progress;
-            bail!("Automatic in-app installation is only supported on Linux packages; please download the update from GitHub Releases");
+            bail!(
+                "Automatic in-app installation is only supported on Linux packages; please download the update from GitHub Releases"
+            );
         }
         #[cfg(target_os = "linux")]
         {
@@ -348,9 +352,16 @@ impl Updater {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum UpdateBadgeState {
-    Available { version: String },
-    InProgress { phase: UpdatePhase, percent: Option<u8> },
-    ReadyToRestart { version: String },
+    Available {
+        version: String,
+    },
+    InProgress {
+        phase: UpdatePhase,
+        percent: Option<u8>,
+    },
+    ReadyToRestart {
+        version: String,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

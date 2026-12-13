@@ -1,6 +1,6 @@
 use crate::config::{
     OAuthConfig, PersistedAccessToken, PersistedOAuthClient, PersistedOAuthToken,
-    PersistedRefreshToken, SecurityMode,
+    PersistedRefreshToken, SecurityMode, client_rules_allow_mcp_node,
 };
 use axum::Json;
 use axum::extract::{Form, Query, State};
@@ -13,7 +13,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -119,6 +119,7 @@ struct OAuthInner {
     enrollment_open: AtomicBool,
     local_management_enabled: AtomicBool,
     policy: std::sync::RwLock<OAuthPolicy>,
+    node_access_policy: std::sync::RwLock<(String, String, BTreeMap<String, Vec<String>>)>,
     posture: Mutex<(SecurityMode, Vec<String>)>,
     notify_tx: broadcast::Sender<()>,
     state: std::sync::RwLock<OAuthState>,
@@ -246,11 +247,53 @@ impl OAuthService {
                 enrollment_open: AtomicBool::new(true),
                 local_management_enabled: AtomicBool::new(true),
                 policy: std::sync::RwLock::new(OAuthPolicy::from_config(config)),
+                node_access_policy: std::sync::RwLock::new((
+                    String::new(),
+                    String::new(),
+                    BTreeMap::new(),
+                )),
                 posture: Mutex::new((security_mode, enabled_tools)),
                 notify_tx,
                 state: std::sync::RwLock::new(state),
             }),
         }
+    }
+
+    pub fn set_client_mcp_node_policy(
+        &self,
+        local_node_id: &str,
+        local_node_alias: &str,
+        client_mcp_nodes: &BTreeMap<String, Vec<String>>,
+    ) {
+        *self
+            .inner
+            .node_access_policy
+            .write()
+            .expect("oauth node access policy lock") = (
+            local_node_id.trim().to_string(),
+            local_node_alias.trim().to_string(),
+            client_mcp_nodes.clone(),
+        );
+    }
+
+    pub fn is_client_allowed_on_this_node(&self, client_id: &str) -> bool {
+        let guard = self
+            .inner
+            .node_access_policy
+            .read()
+            .expect("oauth node access policy lock");
+        let (local_node_id, local_node_alias, map) = &*guard;
+        let Some(rules) = map.get(client_id).filter(|v| !v.is_empty()) else {
+            return true;
+        };
+        client_rules_allow_mcp_node(
+            rules,
+            true,
+            local_node_id,
+            local_node_alias,
+            local_node_id,
+            local_node_alias,
+        )
     }
 
     /// Enable or lock down new OAuth 2.1 authorization requests and dynamic client registrations.
@@ -491,7 +534,10 @@ impl OAuthService {
             } else if let Some(ref legacy_raw) = item.token
                 && !legacy_raw.trim().is_empty()
             {
-                (sha256_digest(legacy_raw.trim()), mask_token(legacy_raw.trim()))
+                (
+                    sha256_digest(legacy_raw.trim()),
+                    mask_token(legacy_raw.trim()),
+                )
             } else {
                 continue;
             };
@@ -668,7 +714,9 @@ impl OAuthService {
 
     /// Fast $O(C + A + R)$ management summary for remote Hub sync & CLI status without cloning or
     /// base64-encoding full `OAuthTokenInfo` vectors.
-    pub fn management_summary(&self) -> (Vec<OAuthPendingInfo>, Vec<(OAuthClientInfo, usize, usize)>) {
+    pub fn management_summary(
+        &self,
+    ) -> (Vec<OAuthPendingInfo>, Vec<(OAuthClientInfo, usize, usize)>) {
         let now = Instant::now();
         self.maybe_cleanup_expired(now);
         let guard = self.inner.state.read().expect("oauth state poisoned");
@@ -711,7 +759,9 @@ impl OAuthService {
         let mut pending: Vec<OAuthPendingInfo> = guard
             .pending_nonces
             .iter()
-            .filter(|(_, p)| p.expires_at > now && matches!(p.resolution, ConsentResolution::Waiting))
+            .filter(|(_, p)| {
+                p.expires_at > now && matches!(p.resolution, ConsentResolution::Waiting)
+            })
             .map(|(nonce, p)| OAuthPendingInfo {
                 nonce: nonce.clone(),
                 pairing_code: p.pairing_code.clone(),
@@ -755,7 +805,9 @@ impl OAuthService {
         let mut pending_consents: Vec<OAuthPendingInfo> = guard
             .pending_nonces
             .iter()
-            .filter(|(_, p)| p.expires_at > now && matches!(p.resolution, ConsentResolution::Waiting))
+            .filter(|(_, p)| {
+                p.expires_at > now && matches!(p.resolution, ConsentResolution::Waiting)
+            })
             .map(|(nonce, p)| {
                 let cname = guard
                     .clients
@@ -867,6 +919,55 @@ impl OAuthService {
                 created_at: Utc::now(),
             },
         );
+        drop(guard);
+        self.notify_changed();
+        Ok(())
+    }
+
+    /// Register or update a mesh-replicated OAuth client idempotently without failing if already present.
+    pub fn upsert_client(
+        &self,
+        client_id: String,
+        client_secret: Option<String>,
+        redirect_uris: Option<Vec<String>>,
+    ) -> Result<(), String> {
+        let id = client_id.trim().to_string();
+        if id.is_empty() {
+            return Err("Client ID 不能为空".to_string());
+        }
+        let secret = client_secret
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.trim().is_empty());
+        let uris = redirect_uris.and_then(|list| {
+            let cleaned: Vec<String> = list
+                .into_iter()
+                .map(|u| u.trim().to_string())
+                .filter(|u| !u.is_empty())
+                .collect();
+            (!cleaned.is_empty()).then_some(cleaned)
+        });
+
+        let mut guard = self.inner.state.write().expect("oauth state poisoned");
+        if let Some(existing) = guard.clients.get_mut(&id) {
+            if secret.is_some() {
+                existing.client_secret = secret;
+            }
+            if uris.is_some() {
+                existing.redirect_uris = uris;
+            }
+            existing.is_dynamic = false;
+        } else {
+            guard.clients.insert(
+                id,
+                RegisteredClient {
+                    client_name: None,
+                    client_secret: secret,
+                    redirect_uris: uris,
+                    is_dynamic: false,
+                    created_at: Utc::now(),
+                },
+            );
+        }
         drop(guard);
         self.notify_changed();
         Ok(())
@@ -1035,6 +1136,9 @@ impl OAuthService {
             let state = self.inner.state.read().expect("oauth state poisoned");
             let record = state.access_tokens.get(&digest)?;
             if record.expires_at > now {
+                if !self.is_client_allowed_on_this_node(&record.client_id) {
+                    return None;
+                }
                 if !resource_audience_matches(record.resource.as_deref(), expected_resource) {
                     return None;
                 }
@@ -1045,6 +1149,9 @@ impl OAuthService {
         if let Some(record) = state.access_tokens.get(&digest) {
             if record.expires_at <= now {
                 state.access_tokens.remove(&digest);
+                return None;
+            }
+            if !self.is_client_allowed_on_this_node(&record.client_id) {
                 return None;
             }
             if !resource_audience_matches(record.resource.as_deref(), expected_resource) {
@@ -1188,6 +1295,12 @@ pub async fn authorize_get_handler(
     let Some(client) = guard.clients.get(&q.client_id).cloned() else {
         return oauth_error_html(StatusCode::BAD_REQUEST, "Unknown OAuth client_id");
     };
+    if !oauth.is_client_allowed_on_this_node(&q.client_id) {
+        return oauth_error_html(
+            StatusCode::FORBIDDEN,
+            "This OAuth client is not permitted to connect via this MCP node.",
+        );
+    }
     let parsed_redirect = match oauth.validate_redirect_uri(&q.redirect_uri, &client) {
         Ok(u) => u,
         Err(msg) => return oauth_error_html(StatusCode::BAD_REQUEST, msg),
@@ -1598,6 +1711,12 @@ pub async fn token_handler(
             if !verify_pkce_s256(verifier, &record.code_challenge) {
                 return token_error("invalid_grant", "PKCE code_verifier verification failed");
             }
+            if !oauth.is_client_allowed_on_this_node(&cid) {
+                return token_error(
+                    "unauthorized_client",
+                    "Client is not permitted to connect via this MCP node",
+                );
+            }
 
             let access_token = random_token();
             let refresh_token = random_token();
@@ -1683,14 +1802,16 @@ pub async fn token_handler(
                     return token_error("invalid_grant", "Invalid or expired refresh_token");
                 };
 
-            let cid = client_id
-                .as_deref()
-                .unwrap_or(&rec_client_id)
-                .to_string();
-            if cid != rec_client_id
-                || !verify_client_secret(&guard, &cid, client_secret.as_deref())
+            let cid = client_id.as_deref().unwrap_or(&rec_client_id).to_string();
+            if cid != rec_client_id || !verify_client_secret(&guard, &cid, client_secret.as_deref())
             {
                 return invalid_client_error(used_basic, "Invalid client credentials");
+            }
+            if !oauth.is_client_allowed_on_this_node(&cid) {
+                return token_error(
+                    "unauthorized_client",
+                    "Client is not permitted to connect via this MCP node",
+                );
             }
 
             if !from_grace {
@@ -2060,7 +2181,10 @@ fn is_valid_host_authority(authority: &str) -> bool {
         && parsed.fragment().is_none()
 }
 
-fn resource_audience_matches(token_resource: Option<&str>, expected_resource: Option<&str>) -> bool {
+fn resource_audience_matches(
+    token_resource: Option<&str>,
+    expected_resource: Option<&str>,
+) -> bool {
     let (Some(bound), Some(expected)) = (
         token_resource.map(str::trim).filter(|s| !s.is_empty()),
         expected_resource.map(str::trim).filter(|s| !s.is_empty()),

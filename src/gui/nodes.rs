@@ -1,7 +1,7 @@
-//! Tab 3 (Worker Nodes & Distributed Mesh), 6-digit SAS Node Pairing Airlock Modal,
-//! Enrollment Invite Ticket Modal, Join Upstream Gateway Modal, and Node Revoke Alert Dialog.
+//! Tab 3 (Symmetric Peer Mesh & Node Capabilities), 6-digit SAS Node Pairing Airlock Modal,
+//! Enrollment Invite Ticket Modal, Connect Peer Modal, and Peer Remove Alert Dialog.
 
-use crate::cluster::{UpstreamPhase, protocol::RemoteAdminAction};
+use crate::cluster::{PeerConnectionPhase, protocol::RemoteAdminAction};
 use crate::config::{SecurityMode, TransportMode, WorkspaceProfile};
 use crate::gui::components::{
     ButtonSize, ButtonVariant, render_access_toggle_chip, render_alert_dialog_overlay,
@@ -11,8 +11,8 @@ use crate::gui::components::{
 use crate::gui::icons::{IconName, svg_icon};
 use crate::gui::views::WaldoGuiView;
 use crate::gui::{
-    ActiveDialog, JoinUpstreamForm, NodesSubTab, ServerStatus, Theme, shorten_home_path,
-    theme_color,
+    ActiveDialog, JoinUpstreamForm, NodesSubTab, RemoteHubTarget, ServerStatus, Theme,
+    shorten_home_path, theme_color,
 };
 use gpui::{AnyElement, ClipboardItem, Corners, FontWeight, Pixels, div, prelude::*, px};
 use perch_ui::Color;
@@ -38,11 +38,7 @@ impl WaldoGuiView {
         ) = {
             let mut g = self.app.lock().expect("app lock");
             g.config.ensure_workspaces_populated();
-            let clients: Vec<String> = g
-                .oauth_snapshot
-                .as_ref()
-                .map(|s| s.clients.iter().map(|c| c.client_id.clone()).collect())
-                .unwrap_or_default();
+            let clients = g.unified_registered_client_ids();
             (
                 g.language,
                 g.nodes_subtab,
@@ -64,7 +60,7 @@ impl WaldoGuiView {
             .cluster
             .default_gateway_tunnel_url();
         let is_running = matches!(server_status, ServerStatus::Running { .. });
-        let is_mesh_active = is_running || !snap.upstreams.is_empty();
+        let is_mesh_active = is_running || !snap.peers.is_empty();
         let glow_time = pulse.map(|_| self.pulse_origin.elapsed().as_secs_f32());
 
         // =====================================================================
@@ -263,7 +259,7 @@ impl WaldoGuiView {
                                     let mut g = this.app.lock().expect("app lock");
                                     match g.accept_pending_lan_knock(&kid_accept) {
                                         Ok(_) => {
-                                            g.nodes_subtab = NodesSubTab::Upstreams;
+                                            g.nodes_subtab = NodesSubTab::Peers;
                                             let msg = g.language.tr().nodes_toast_knock_accepted;
                                             g.show_toast(msg);
                                         }
@@ -601,33 +597,30 @@ impl WaldoGuiView {
         // 2. Primary Visual Focal Point — Mesh Identity & Capability Hero Card
         // =====================================================================
 
-        let online_workers = snap.workers.iter().filter(|w| w.online).count();
-        let total_workers = snap.workers.len();
-        let connected_upstreams = snap
-            .upstreams
+        let online_peers = snap.peers.iter().filter(|p| p.online).count();
+        let total_peers = snap.peers.len();
+        let remote_mesh_ws: usize = snap
+            .peers
             .iter()
-            .filter(|u| matches!(u.phase, UpstreamPhase::Connected { .. }))
-            .count();
-        let total_upstreams = snap.upstreams.len();
-        let local_ws_exposed = snap.mcp_enabled && snap.expose_local_workspaces;
-
-        let workers_kpi_val = if total_workers == 0 {
-            "0".to_string()
+            .filter(|p| p.online)
+            .map(|p| p.workspaces.len())
+            .sum();
+        let local_ws_exposed = snap.expose_local_workspaces;
+        let total_mesh_ws = if local_ws_exposed {
+            local_workspaces.len() + remote_mesh_ws
         } else {
-            format!("{online_workers} / {total_workers}")
-        };
-        let workers_kpi_color = if online_workers > 0 {
-            t.success
-        } else {
-            t.text
+            remote_mesh_ws
         };
 
-        let upstreams_kpi_val = if total_upstreams == 0 {
+        let peers_kpi_val = if total_peers == 0 {
             "0".to_string()
         } else {
-            format!("{connected_upstreams} / {total_upstreams}")
+            format!("{online_peers} / {total_peers}")
         };
-        let upstreams_kpi_color = if connected_upstreams > 0 {
+        let peers_kpi_color = if online_peers > 0 { t.success } else { t.text };
+
+        let mesh_ws_kpi_val = format!("{total_mesh_ws}");
+        let mesh_ws_kpi_color = if remote_mesh_ws > 0 {
             t.success
         } else {
             t.text
@@ -649,18 +642,18 @@ impl WaldoGuiView {
         let kpi_items: [(&'static str, String, &'static str, Color, NodesSubTab, bool); 3] = [
             (
                 "nodes-kpi-workers",
-                workers_kpi_val,
+                peers_kpi_val,
                 tr.nodes_kpi_workers,
-                workers_kpi_color,
-                NodesSubTab::Workers,
+                peers_kpi_color,
+                NodesSubTab::Peers,
                 false,
             ),
             (
                 "nodes-kpi-upstreams",
-                upstreams_kpi_val,
+                mesh_ws_kpi_val,
                 tr.nodes_kpi_upstreams,
-                upstreams_kpi_color,
-                NodesSubTab::Upstreams,
+                mesh_ws_kpi_color,
+                NodesSubTab::Peers,
                 false,
             ),
             (
@@ -668,7 +661,7 @@ impl WaldoGuiView {
                 local_ws_kpi_val,
                 tr.nodes_kpi_local_ws,
                 local_ws_kpi_color,
-                NodesSubTab::Workers,
+                NodesSubTab::Peers,
                 true,
             ),
         ];
@@ -868,7 +861,7 @@ impl WaldoGuiView {
                                         this.app
                                             .lock()
                                             .expect("app lock")
-                                            .mint_node_invite_with_role_and_open(false);
+                                            .mint_node_invite_and_open();
                                         cx.notify();
                                     }),
                                 )),
@@ -964,26 +957,24 @@ impl WaldoGuiView {
                                     }),
                                 )),
                         )
-                        .when(snap.mcp_enabled, |bar| {
-                            bar.child(
-                                div()
-                                    .id("nodes-cap-local-ws-wrap")
-                                    .tooltip(text_tooltip(tr.nodes_feat_local_ws_tip))
-                                    .child(render_access_toggle_chip(
-                                        t,
-                                        "nodes-expose-local-ws-chip",
-                                        tr.nodes_feat_local_ws_chip.to_string(),
-                                        snap.expose_local_workspaces,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.app
-                                                .lock()
-                                                .expect("app lock")
-                                                .toggle_expose_local_workspaces();
-                                            cx.notify();
-                                        }),
-                                    )),
-                            )
-                        })
+                        .child(
+                            div()
+                                .id("nodes-cap-local-ws-wrap")
+                                .tooltip(text_tooltip(tr.nodes_feat_local_ws_tip))
+                                .child(render_access_toggle_chip(
+                                    t,
+                                    "nodes-expose-local-ws-chip",
+                                    tr.nodes_feat_local_ws_chip.to_string(),
+                                    snap.expose_local_workspaces,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.app
+                                            .lock()
+                                            .expect("app lock")
+                                            .toggle_expose_local_workspaces();
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
                         .child(
                             div()
                                 .id("nodes-cap-mgmt-wrap")
@@ -1021,14 +1012,10 @@ impl WaldoGuiView {
         );
 
         // =====================================================================
-        // 3. Gliding 3-Tab Topology Switcher (Workers | Upstreams | LAN)
+        // 3. Gliding 2-Tab Mesh Switcher (Peer Nodes | LAN Discovery)
         // =====================================================================
 
-        let workers_badge = {
-            let count = snap.workers.len() + snap.managed_hubs.len();
-            (count > 0).then_some(count)
-        };
-        let upstreams_badge = (!snap.upstreams.is_empty()).then_some(snap.upstreams.len());
+        let peers_badge = (!snap.peers.is_empty()).then_some(snap.peers.len());
         let lan_badge =
             (snap.lan_discovery && !snap.lan_peers.is_empty()).then_some(snap.lan_peers.len());
 
@@ -1039,29 +1026,15 @@ impl WaldoGuiView {
             vec![
                 render_pill_item(
                     t,
-                    "nodes-subtab-workers",
+                    "nodes-subtab-peers",
                     tr.nodes_tab_workers,
-                    subtab == NodesSubTab::Workers,
-                    workers_badge,
+                    subtab == NodesSubTab::Peers,
+                    peers_badge,
                     14.0,
                     7.0,
                     12.5,
                     cx.listener(|this, _, _, cx| {
-                        this.app.lock().expect("app lock").nodes_subtab = NodesSubTab::Workers;
-                        cx.notify();
-                    }),
-                ),
-                render_pill_item(
-                    t,
-                    "nodes-subtab-upstreams",
-                    tr.nodes_tab_upstreams,
-                    subtab == NodesSubTab::Upstreams,
-                    upstreams_badge,
-                    14.0,
-                    7.0,
-                    12.5,
-                    cx.listener(|this, _, _, cx| {
-                        this.app.lock().expect("app lock").nodes_subtab = NodesSubTab::Upstreams;
+                        this.app.lock().expect("app lock").nodes_subtab = NodesSubTab::Peers;
                         cx.notify();
                     }),
                 ),
@@ -1088,19 +1061,17 @@ impl WaldoGuiView {
         );
 
         let active_section: AnyElement = match subtab {
-            NodesSubTab::Workers => self.render_nodes_workers_tab(
+            NodesSubTab::Peers => self.render_nodes_peers_tab(
                 t,
                 lang,
                 radius,
+                wide,
                 &snap,
                 &local_workspaces,
                 &registered_clients,
                 &expanded_set,
                 cx,
             ),
-            NodesSubTab::Upstreams => {
-                self.render_nodes_upstreams_tab(t, lang, radius, wide, &snap, cx)
-            }
             NodesSubTab::Lan => self.render_nodes_lan_tab(t, lang, radius, &snap, cx),
         };
 
@@ -1118,11 +1089,12 @@ impl WaldoGuiView {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn render_nodes_workers_tab(
+    fn render_nodes_peers_tab(
         &self,
         t: &Theme,
         lang: crate::i18n::Language,
         radius: f32,
+        wide: bool,
         snap: &crate::cluster::ClusterSnapshot,
         local_workspaces: &[WorkspaceProfile],
         registered_clients: &[String],
@@ -1131,7 +1103,7 @@ impl WaldoGuiView {
     ) -> AnyElement {
         let tr = lang.tr();
         let local_expanded = expanded_set.contains("local");
-        let local_ws_exposed = snap.mcp_enabled && snap.expose_local_workspaces;
+        let local_ws_exposed = snap.expose_local_workspaces;
         let local_ws_rows: Vec<AnyElement> = local_workspaces
             .iter()
             .enumerate()
@@ -1272,79 +1244,137 @@ impl WaldoGuiView {
         )
         .into_any_element();
 
-        let mut cards: Vec<AnyElement> = Vec::with_capacity(snap.workers.len() + 3);
+        let mut cards: Vec<AnyElement> = Vec::with_capacity(snap.peers.len() + 2);
         cards.push(local_card);
 
-        for (w_idx, worker) in snap.workers.iter().enumerate() {
-            let is_expanded = expanded_set.contains(&worker.node_id);
-            let nid = worker.node_id.clone();
-            let nid_expand = worker.node_id.clone();
-            let nid_revoke = worker.node_id.clone();
-            let status_color = if worker.online { t.success } else { t.danger };
-            let status_text = match (worker.online, worker.rtt_ms) {
-                (true, Some(rtt)) => format!("{} · {}ms", tr.nodes_online_badge, rtt),
-                (true, None) => tr.nodes_online_badge.to_string(),
-                (false, _) => tr.nodes_offline_badge.to_string(),
+        for (p_idx, peer) in snap.peers.iter().enumerate() {
+            let is_expanded = expanded_set.contains(&peer.node_id);
+            let nid = peer.node_id.clone();
+            let nid_expand = peer.node_id.clone();
+            let revoke_key = peer
+                .inbound_worker_id
+                .clone()
+                .or_else(|| peer.outbound_upstream_id.clone())
+                .unwrap_or_else(|| peer.node_id.clone());
+            let revoke_key_immediate = revoke_key.clone();
+
+            let is_pending_handshake = matches!(
+                peer.phase,
+                PeerConnectionPhase::Connecting
+                    | PeerConnectionPhase::WaitingSasApproval { .. }
+                    | PeerConnectionPhase::Disconnected { .. }
+                    | PeerConnectionPhase::Disabled
+            ) && peer.inbound_worker_id.is_none()
+                && peer.capabilities.is_none();
+
+            let (status_color, status_text, dot_active) = match &peer.phase {
+                PeerConnectionPhase::Online => (
+                    t.success,
+                    match peer.rtt_ms {
+                        Some(rtt) => format!("{} · {}ms", tr.nodes_online_badge, rtt),
+                        None => tr.nodes_online_badge.to_string(),
+                    },
+                    true,
+                ),
+                PeerConnectionPhase::WaitingSasApproval { sas_code } => {
+                    (t.warning, lang.fmt_upstream_waiting_sas(sas_code), true)
+                }
+                PeerConnectionPhase::Connecting => {
+                    (t.muted, tr.nodes_upstream_connecting.to_string(), true)
+                }
+                PeerConnectionPhase::Disconnected { error } => (t.danger, error.clone(), false),
+                PeerConnectionPhase::Offline => {
+                    (t.danger, tr.nodes_offline_badge.to_string(), false)
+                }
+                PeerConnectionPhase::Disabled => {
+                    (t.muted, tr.nodes_upstream_disabled.to_string(), false)
+                }
             };
 
-            let ceiling_chips: Vec<AnyElement> = [
-                SecurityMode::ReadOnly,
-                SecurityMode::WorkspaceWrite,
-                SecurityMode::Full,
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(m_idx, mode)| {
-                let active = worker.max_ceiling == mode;
-                let nid_c = nid.clone();
-                let bg = if active { t.selection } else { t.panel };
-                let bd = if active { t.accent } else { t.border };
-                let fg = if active { t.accent } else { t.muted };
-                div()
-                    .id(("worker-ceiling-chip", w_idx * 10 + m_idx))
-                    .px(px(7.5))
-                    .py(px(3.0))
-                    .rounded(px(6.0))
-                    .bg(bg)
-                    .border_1()
-                    .border_color(bd.to_hsla())
-                    .cursor_pointer()
-                    .tooltip(text_tooltip(format!(
-                        "{}: {}",
-                        tr.nodes_ceiling_tip,
-                        lang.mode_short(mode)
-                    )))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let mut g = this.app.lock().expect("app lock");
-                        g.set_worker_node_ceiling(&nid_c, mode);
-                        let msg = g.language.tr().nodes_toast_ceiling_updated;
-                        g.show_toast(msg);
-                        drop(g);
-                        cx.notify();
-                    }))
-                    .text_size(px(11.0))
-                    .font_weight(if active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(fg.to_hsla())
-                    .child(lang.mode_compact(mode))
-                    .into_any_element()
-            })
-            .collect();
+            let mut meta_parts: Vec<String> = Vec::with_capacity(4);
+            if !peer.node_id.is_empty() {
+                meta_parts.push(peer.node_id.clone());
+            }
+            if !peer.os.is_empty() && peer.os != "unknown" {
+                if !peer.arch.is_empty() && peer.arch != "unknown" {
+                    meta_parts.push(format!("{}/{}", peer.os, peer.arch));
+                } else {
+                    meta_parts.push(peer.os.clone());
+                }
+            }
+            if !peer.online
+                && let Some(ref url) = peer.endpoint_url
+                && !url.is_empty()
+            {
+                meta_parts.push(url.clone());
+            }
+            if !peer.pubkey_fp.is_empty() {
+                meta_parts.push(peer.pubkey_fp.clone());
+            }
+            let meta_line = meta_parts.join(" · ");
 
-            let ws_rows: Vec<AnyElement> = worker
+            let ceiling_chips: Vec<AnyElement> = if is_pending_handshake {
+                Vec::new()
+            } else {
+                [
+                    SecurityMode::ReadOnly,
+                    SecurityMode::WorkspaceWrite,
+                    SecurityMode::Full,
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(m_idx, mode)| {
+                    let active = peer.max_ceiling == mode;
+                    let nid_c = nid.clone();
+                    let bg = if active { t.selection } else { t.panel };
+                    let bd = if active { t.accent } else { t.border };
+                    let fg = if active { t.accent } else { t.muted };
+                    div()
+                        .id(("worker-ceiling-chip", p_idx * 10 + m_idx))
+                        .px(px(7.5))
+                        .py(px(3.0))
+                        .rounded(px(6.0))
+                        .bg(bg)
+                        .border_1()
+                        .border_color(bd.to_hsla())
+                        .cursor_pointer()
+                        .tooltip(text_tooltip(format!(
+                            "{}: {}",
+                            tr.nodes_ceiling_tip,
+                            lang.mode_short(mode)
+                        )))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let mut g = this.app.lock().expect("app lock");
+                            g.set_worker_node_ceiling(&nid_c, mode);
+                            let msg = g.language.tr().nodes_toast_ceiling_updated;
+                            g.show_toast(msg);
+                            drop(g);
+                            cx.notify();
+                        }))
+                        .text_size(px(11.0))
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(fg.to_hsla())
+                        .child(lang.mode_compact(mode))
+                        .into_any_element()
+                })
+                .collect()
+            };
+
+            let ws_rows: Vec<AnyElement> = peer
                 .workspaces
                 .iter()
                 .enumerate()
                 .map(|(r_idx, rws)| {
-                    let eff_mode = rws.mode.min(worker.max_ceiling);
+                    let eff_mode = rws.mode.min(peer.max_ceiling);
                     let display_path = shorten_home_path(Path::new(&rws.path));
                     self.render_qualified_workspace_subrow(
                         t,
-                        ("remote-node-ws", w_idx * 100 + r_idx),
-                        &worker.node_id,
+                        ("remote-node-ws", p_idx * 100 + r_idx),
+                        &peer.node_id,
                         &rws.id,
                         &rws.alias,
                         &display_path,
@@ -1354,6 +1384,207 @@ impl WaldoGuiView {
                     )
                 })
                 .collect();
+
+            let peer_caps_bar: Option<AnyElement> = peer.capabilities.as_ref().map(|caps| {
+                if snap.management_enabled
+                    && let Some(ref route_id) = peer.admin_route_id
+                {
+                    let up_mcp = route_id.clone();
+                    let up_share = route_id.clone();
+                    let up_management = route_id.clone();
+                    let up_lan = route_id.clone();
+                    let up_workspace = route_id.clone();
+                    let up_mint = route_id.clone();
+                    let workspace_hub_alias = peer.alias.clone();
+                    let next_mcp = !caps.mcp_enabled;
+                    let next_share = !caps.expose_local_workspaces;
+                    let next_mgmt = !caps.management_enabled;
+                    let next_lan = !caps.lan_discovery;
+
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .justify_between()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(6.0))
+                                .child(render_access_toggle_chip(
+                                    t,
+                                    ("peer-cap-mcp", p_idx),
+                                    "MCP".to_string(),
+                                    caps.mcp_enabled,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.app
+                                            .lock()
+                                            .expect("app lock")
+                                            .dispatch_remote_hub_action(
+                                                up_mcp.clone(),
+                                                RemoteAdminAction::SetMcpEnabled {
+                                                    enabled: next_mcp,
+                                                },
+                                            );
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(render_access_toggle_chip(
+                                    t,
+                                    ("peer-cap-share", p_idx),
+                                    tr.nodes_feat_local_ws_chip.to_string(),
+                                    caps.expose_local_workspaces,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.app
+                                            .lock()
+                                            .expect("app lock")
+                                            .dispatch_remote_hub_action(
+                                                up_share.clone(),
+                                                RemoteAdminAction::SetExposeLocalWorkspaces {
+                                                    enabled: next_share,
+                                                },
+                                            );
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(render_access_toggle_chip(
+                                    t,
+                                    ("peer-cap-mgmt", p_idx),
+                                    tr.nodes_cap_mgmt.to_string(),
+                                    caps.management_enabled,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.app
+                                            .lock()
+                                            .expect("app lock")
+                                            .dispatch_remote_hub_action(
+                                                up_management.clone(),
+                                                RemoteAdminAction::SetManagementEnabled {
+                                                    enabled: next_mgmt,
+                                                },
+                                            );
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(render_access_toggle_chip(
+                                    t,
+                                    ("peer-cap-lan", p_idx),
+                                    tr.nodes_cap_lan.to_string(),
+                                    caps.lan_discovery,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.app
+                                            .lock()
+                                            .expect("app lock")
+                                            .dispatch_remote_hub_action(
+                                                up_lan.clone(),
+                                                RemoteAdminAction::SetLanDiscovery {
+                                                    enabled: next_lan,
+                                                },
+                                            );
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(6.0))
+                                .child(waldo_button(
+                                    ("peer-new-workspace", p_idx),
+                                    t,
+                                    tr.btn_new_workspace,
+                                    ButtonVariant::Outline,
+                                    ButtonSize::Small,
+                                    Some(IconName::FolderPlus),
+                                    false,
+                                    false,
+                                    None,
+                                    cx.listener(move |this, _, window, cx| {
+                                        {
+                                            let mut g = this.app.lock().expect("app lock");
+                                            g.workspace_form = Default::default();
+                                            g.workspace_remote_hub = Some(RemoteHubTarget {
+                                                upstream_id: up_workspace.clone(),
+                                                alias: workspace_hub_alias.clone(),
+                                            });
+                                            g.open_dialog(ActiveDialog::WorkspaceEditor);
+                                        }
+                                        this.sync_inputs_from_app(wide, cx);
+                                        this.ws_path_input.read(cx).focus(window);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(waldo_button(
+                                    ("peer-mint-inv-btn", p_idx),
+                                    t,
+                                    tr.nodes_hub_btn_mint_invite,
+                                    ButtonVariant::Outline,
+                                    ButtonSize::Small,
+                                    Some(IconName::Copy),
+                                    false,
+                                    false,
+                                    None,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.app
+                                            .lock()
+                                            .expect("app lock")
+                                            .dispatch_remote_hub_action(
+                                                up_mint.clone(),
+                                                RemoteAdminAction::MintEnrollmentTicket {
+                                                    ttl_secs: 300,
+                                                    grant_management: false,
+                                                },
+                                            );
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                        .into_any_element()
+                } else {
+                    let badge_items = [
+                        ("MCP", caps.mcp_enabled),
+                        (tr.nodes_feat_local_ws_chip, caps.expose_local_workspaces),
+                        (tr.nodes_cap_mgmt, caps.management_enabled),
+                        (tr.nodes_cap_lan, caps.lan_discovery),
+                    ];
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .children(badge_items.into_iter().map(|(label, on)| {
+                            div()
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(6.0))
+                                .bg(if on { t.selection } else { t.panel })
+                                .border_1()
+                                .border_color((if on { t.accent } else { t.border }).to_hsla())
+                                .text_size(px(11.0))
+                                .text_color((if on { t.accent } else { t.muted }).to_hsla())
+                                .child(label)
+                                .into_any_element()
+                        }))
+                        .into_any_element()
+                }
+            });
+
+            let can_expand =
+                !is_pending_handshake && (!peer.workspaces.is_empty() || peer_caps_bar.is_some());
+            let has_direct_link =
+                peer.inbound_worker_id.is_some() || peer.outbound_upstream_id.is_some();
+            let peer_provides_mcp = peer.capabilities.as_ref().is_some_and(|c| c.mcp_enabled);
+            let card_icon = if is_pending_handshake {
+                IconName::Link
+            } else {
+                IconName::Flow
+            };
 
             cards.push(
                 surface_card(
@@ -1394,11 +1625,7 @@ impl WaldoGuiView {
                                                 .items_center()
                                                 .justify_center()
                                                 .flex_none()
-                                                .child(svg_icon(
-                                                    IconName::Flow,
-                                                    16.5,
-                                                    status_color,
-                                                )),
+                                                .child(svg_icon(card_icon, 16.5, status_color)),
                                         )
                                         .child(
                                             div()
@@ -1416,12 +1643,44 @@ impl WaldoGuiView {
                                                                 .text_size(px(14.5))
                                                                 .font_weight(FontWeight::BOLD)
                                                                 .text_color(t.text.to_hsla())
-                                                                .child(worker.alias.clone()),
+                                                                .child(peer.alias.clone()),
                                                         )
+                                                        .when(peer.is_relayed, |row| {
+                                                            row.child(
+                                                                div()
+                                                                    .px(px(6.5))
+                                                                    .py(px(1.5))
+                                                                    .rounded(px(6.0))
+                                                                    .bg(t.secondary)
+                                                                    .text_size(px(10.0))
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(t.muted.to_hsla())
+                                                                    .child(
+                                                                        tr.nodes_mesh_relay_badge,
+                                                                    ),
+                                                            )
+                                                        })
+                                                        .when(peer_provides_mcp, |row| {
+                                                            row.child(
+                                                                div()
+                                                                    .px(px(6.5))
+                                                                    .py(px(1.5))
+                                                                    .rounded(px(6.0))
+                                                                    .bg(t.selection)
+                                                                    .text_size(px(10.0))
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(t.accent.to_hsla())
+                                                                    .child("MCP"),
+                                                            )
+                                                        })
                                                         .child(render_status_dot(
                                                             status_color,
                                                             None,
-                                                            worker.online,
+                                                            dot_active,
                                                         ))
                                                         .child(
                                                             div()
@@ -1436,13 +1695,7 @@ impl WaldoGuiView {
                                                         .font_family("monospace")
                                                         .text_size(px(11.0))
                                                         .text_color(t.muted.to_hsla())
-                                                        .child(format!(
-                                                            "{} · {}/{} · {}",
-                                                            worker.node_id,
-                                                            worker.os,
-                                                            worker.arch,
-                                                            worker.pubkey_fp
-                                                        )),
+                                                        .child(meta_line),
                                                 ),
                                         ),
                                 )
@@ -1454,438 +1707,109 @@ impl WaldoGuiView {
                                         .justify_end()
                                         .gap(px(6.0))
                                         .children(ceiling_chips)
-                                        .child(
-                                            div()
-                                                .id(("worker-mgr-tip-wrap", w_idx))
-                                                .tooltip(text_tooltip(tr.nodes_manager_role_tip))
-                                                .child(render_access_toggle_chip(
-                                                    t,
-                                                    ("worker-manager-chip", w_idx),
-                                                    tr.nodes_manager_role_chip.to_string(),
-                                                    worker.is_manager,
-                                                    cx.listener({
-                                                        let nid_m = nid.clone();
-                                                        move |this, _, _, cx| {
-                                                            this.app
-                                                                .lock()
-                                                                .expect("app lock")
-                                                                .toggle_worker_manager_role(&nid_m);
-                                                            cx.notify();
-                                                        }
-                                                    }),
-                                                )),
-                                        )
-                                        .child(waldo_button(
-                                            ("worker-expand-btn", w_idx),
-                                            t,
-                                            lang.fmt_node_ws_toggle(
-                                                worker.workspaces.len(),
-                                                is_expanded,
-                                            ),
-                                            ButtonVariant::Outline,
-                                            ButtonSize::Small,
-                                            Some(if is_expanded {
-                                                IconName::ChevronDown
-                                            } else {
-                                                IconName::ChevronRight
-                                            }),
-                                            false,
-                                            false,
-                                            None,
-                                            cx.listener(move |this, _, _, cx| {
-                                                let mut g = this.app.lock().expect("app lock");
-                                                if !g.expanded_worker_nodes.remove(&nid_expand) {
-                                                    g.expanded_worker_nodes
-                                                        .insert(nid_expand.clone());
-                                                }
-                                                drop(g);
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(waldo_button(
-                                            ("worker-revoke-btn", w_idx),
-                                            t,
-                                            tr.nodes_tip_revoke_worker,
-                                            ButtonVariant::Ghost,
-                                            ButtonSize::Small,
-                                            Some(IconName::Trash),
-                                            true,
-                                            false,
-                                            Some(tr.nodes_tip_revoke_worker.into()),
-                                            cx.listener(move |this, _, _, cx| {
-                                                let mut g = this.app.lock().expect("app lock");
-                                                g.pending_revoke_node_id = Some(nid_revoke.clone());
-                                                g.open_dialog(ActiveDialog::NodeRevokeConfirm);
-                                                drop(g);
-                                                cx.notify();
-                                            }),
-                                        )),
-                                ),
-                        )
-                        .when(is_expanded && !ws_rows.is_empty(), |col| {
-                            col.child(
-                                div()
-                                    .w_full()
-                                    .pt(px(10.0))
-                                    .border_t_1()
-                                    .border_color(t.border_subtle.to_hsla())
-                                    .gap(px(8.0))
-                                    .flex()
-                                    .flex_col()
-                                    .children(ws_rows),
-                            )
-                        }),
-                )
-                .into_any_element(),
-            );
-        }
-
-        // Managed Remote Hubs (when acting as delegated manager for a remote Gateway)
-        for (h_idx, hub) in snap.managed_hubs.iter().enumerate() {
-            let up_mint = hub.upstream_id.clone();
-
-            let peer_rows: Vec<AnyElement> = hub
-                .peers
-                .iter()
-                .enumerate()
-                .map(|(p_idx, peer)| {
-                    let p_color = if peer.online { t.success } else { t.danger };
-                    let rtt_str = peer
-                        .rtt_ms
-                        .map(|ms| format!(" · {ms}ms"))
-                        .unwrap_or_default();
-                    let ws_summary = if peer.workspaces.is_empty() {
-                        "-".to_string()
-                    } else {
-                        peer.workspaces
-                            .iter()
-                            .map(|w| w.alias.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    };
-
-                    let mode_chips: Vec<AnyElement> = [
-                        SecurityMode::ReadOnly,
-                        SecurityMode::WorkspaceWrite,
-                        SecurityMode::Full,
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(m_i, m)| {
-                        let active = peer.max_ceiling == m;
-                        let up_c = hub.upstream_id.clone();
-                        let nid_c = peer.node_id.clone();
-                        div()
-                            .id(("hub-peer-ceil", h_idx * 200 + p_idx * 10 + m_i))
-                            .px(px(7.0))
-                            .py(px(2.5))
-                            .rounded(px(6.0))
-                            .bg(if active { t.selection } else { t.panel })
-                            .border_1()
-                            .border_color((if active { t.accent } else { t.border }).to_hsla())
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.app
-                                    .lock()
-                                    .expect("app lock")
-                                    .dispatch_remote_hub_action(
-                                        up_c.clone(),
-                                        RemoteAdminAction::SetWorkerCeiling {
-                                            node_id: nid_c.clone(),
-                                            max_ceiling: m,
-                                        },
-                                    );
-                                cx.notify();
-                            }))
-                            .text_size(px(10.5))
-                            .text_color((if active { t.accent } else { t.muted }).to_hsla())
-                            .child(lang.mode_compact(m))
-                            .into_any_element()
-                    })
-                    .collect();
-
-                    let is_self = peer.pubkey_fp == snap.local_pubkey_fp;
-                    let up_rev = hub.upstream_id.clone();
-                    let nid_rev = peer.node_id.clone();
-
-                    div()
-                        .w_full()
-                        .p(px(10.0))
-                        .rounded(px(9.0))
-                        .bg(t.background)
-                        .border_1()
-                        .border_color(t.border_subtle.to_hsla())
-                        .flex()
-                        .flex_wrap()
-                        .justify_between()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(200.0))
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(7.0))
-                                        .flex_wrap()
-                                        .child(render_status_dot(p_color, None, peer.online))
-                                        .child(
-                                            div()
-                                                .text_size(px(13.0))
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(t.text.to_hsla())
-                                                .child(peer.alias.clone()),
-                                        )
-                                        .when(peer.is_manager, |row| {
-                                            row.child(
-                                                div()
-                                                    .px(px(6.0))
-                                                    .py(px(1.0))
-                                                    .rounded(px(5.0))
-                                                    .bg(t.selection)
-                                                    .text_size(px(10.0))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(t.accent.to_hsla())
-                                                    .child(tr.nodes_manager_role_chip),
-                                            )
-                                        })
-                                        .child(
-                                            div()
-                                                .font_family("monospace")
-                                                .text_size(px(11.0))
-                                                .text_color(p_color.to_hsla())
-                                                .child(format!(
-                                                    "{}{rtt_str}",
-                                                    if peer.online {
-                                                        tr.nodes_online_badge
-                                                    } else {
-                                                        tr.nodes_offline_badge
+                                        .when(can_expand, |row| {
+                                            row.child(waldo_button(
+                                                ("worker-expand-btn", p_idx),
+                                                t,
+                                                lang.fmt_node_ws_toggle(
+                                                    peer.workspaces.len(),
+                                                    is_expanded,
+                                                ),
+                                                ButtonVariant::Outline,
+                                                ButtonSize::Small,
+                                                Some(if is_expanded {
+                                                    IconName::ChevronDown
+                                                } else {
+                                                    IconName::ChevronRight
+                                                }),
+                                                false,
+                                                false,
+                                                None,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    let mut g = this.app.lock().expect("app lock");
+                                                    if !g.expanded_worker_nodes.remove(&nid_expand)
+                                                    {
+                                                        g.expanded_worker_nodes
+                                                            .insert(nid_expand.clone());
                                                     }
-                                                )),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .font_family("monospace")
-                                        .text_size(px(10.5))
-                                        .text_color(t.muted.to_hsla())
-                                        .child(format!(
-                                            "{} · {}/{} · {ws_summary}",
-                                            peer.node_id, peer.os, peer.arch
-                                        )),
+                                                    drop(g);
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                        })
+                                        .when(has_direct_link && is_pending_handshake, |row| {
+                                            row.child(waldo_button(
+                                                ("peer-disconnect-pending-btn", p_idx),
+                                                t,
+                                                tr.nodes_btn_disconnect_upstream,
+                                                ButtonVariant::Outline,
+                                                ButtonSize::Small,
+                                                None,
+                                                false,
+                                                false,
+                                                None,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    let mut g = this.app.lock().expect("app lock");
+                                                    g.revoke_worker_node_and_persist(
+                                                        &revoke_key_immediate,
+                                                    );
+                                                    let msg = g
+                                                        .language
+                                                        .tr()
+                                                        .nodes_toast_upstream_removed;
+                                                    g.show_toast(msg);
+                                                    drop(g);
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                        })
+                                        .when(has_direct_link && !is_pending_handshake, |row| {
+                                            row.child(waldo_button(
+                                                ("worker-revoke-btn", p_idx),
+                                                t,
+                                                tr.nodes_tip_revoke_worker,
+                                                ButtonVariant::Ghost,
+                                                ButtonSize::Small,
+                                                Some(IconName::Trash),
+                                                true,
+                                                false,
+                                                Some(tr.nodes_tip_revoke_worker.into()),
+                                                cx.listener(move |this, _, _, cx| {
+                                                    let mut g = this.app.lock().expect("app lock");
+                                                    g.pending_revoke_node_id =
+                                                        Some(revoke_key.clone());
+                                                    g.open_dialog(ActiveDialog::NodeRevokeConfirm);
+                                                    drop(g);
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                        }),
                                 ),
                         )
-                        .child(
-                            div()
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .justify_end()
-                                .gap(px(5.0))
-                                .children(mode_chips)
-                                .when(!is_self, |row| {
-                                    row.child(waldo_button(
-                                        ("hub-peer-revoke", h_idx * 100 + p_idx),
-                                        t,
-                                        tr.nodes_tip_revoke_worker,
-                                        ButtonVariant::Ghost,
-                                        ButtonSize::Small,
-                                        Some(IconName::Trash),
-                                        true,
-                                        false,
-                                        Some(tr.nodes_tip_revoke_worker.into()),
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.app
-                                                .lock()
-                                                .expect("app lock")
-                                                .dispatch_remote_hub_action(
-                                                    up_rev.clone(),
-                                                    RemoteAdminAction::RevokeWorker {
-                                                        node_id: nid_rev.clone(),
-                                                    },
-                                                );
-                                            cx.notify();
-                                        }),
-                                    ))
-                                }),
-                        )
-                        .into_any_element()
-                })
-                .collect();
-
-            let oauth_rows: Vec<AnyElement> = hub
-                .oauth_clients
-                .iter()
-                .enumerate()
-                .map(|(c_idx, oc)| {
-                    let up_oc = hub.upstream_id.clone();
-                    let cid_oc = oc.client_id.clone();
-                    let disp = oc
-                        .client_name
-                        .as_deref()
-                        .unwrap_or(oc.client_id.as_str())
-                        .to_string();
-                    let total_toks = oc.active_access_tokens + oc.active_refresh_tokens;
-
-                    div()
-                        .w_full()
-                        .px(px(10.0))
-                        .py(px(7.0))
-                        .rounded(px(8.0))
-                        .bg(t.background)
-                        .border_1()
-                        .border_color(t.border_subtle.to_hsla())
-                        .flex()
-                        .flex_wrap()
-                        .justify_between()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .font_family("monospace")
-                                .text_size(px(11.5))
-                                .text_color(t.text.to_hsla())
-                                .child(format!(
-                                    "{disp} · {} / {}",
-                                    oc.active_access_tokens, oc.active_refresh_tokens
-                                )),
-                        )
-                        .when(total_toks > 0, |row| {
-                            row.child(waldo_button(
-                                ("hub-oauth-rev", h_idx * 100 + c_idx),
-                                t,
-                                tr.nodes_hub_btn_revoke_tokens,
-                                ButtonVariant::Danger,
-                                ButtonSize::Small,
-                                None,
-                                false,
-                                false,
-                                None,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.app
-                                        .lock()
-                                        .expect("app lock")
-                                        .dispatch_remote_hub_action(
-                                            up_oc.clone(),
-                                            RemoteAdminAction::RevokeOAuthClientTokens {
-                                                client_id: cid_oc.clone(),
-                                            },
-                                        );
-                                    cx.notify();
-                                }),
-                            ))
-                        })
-                        .into_any_element()
-                })
-                .collect();
-
-            cards.push(
-                surface_card(
-                    t,
-                    radius,
-                    t.accent.alpha(0.65),
-                    div()
-                        .w_full()
-                        .px(px(18.0))
-                        .py(px(15.0))
-                        .gap(px(10.0))
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .flex_wrap()
-                                .justify_between()
-                                .items_center()
-                                .gap(px(10.0))
-                                .child(
+                        .when(
+                            is_expanded && (peer_caps_bar.is_some() || !ws_rows.is_empty()),
+                            |col| {
+                                col.child(
                                     div()
+                                        .w_full()
+                                        .pt(px(10.0))
+                                        .border_t_1()
+                                        .border_color(t.border_subtle.to_hsla())
+                                        .gap(px(9.0))
                                         .flex()
                                         .flex_col()
-                                        .gap(px(2.0))
-                                        .child(
-                                            div()
-                                                .text_size(px(14.0))
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(t.text.to_hsla())
-                                                .child(format!(
-                                                    "{} · {}",
-                                                    tr.nodes_hub_section_title, hub.hub_alias
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .font_family("monospace")
-                                                .text_size(px(11.0))
-                                                .text_color(t.muted.to_hsla())
-                                                .child(hub.hub_pubkey_fp.clone()),
-                                        ),
+                                        .when_some(peer_caps_bar, |d, bar| d.child(bar))
+                                        .children(ws_rows),
                                 )
-                                .child(waldo_button(
-                                    ("hub-mint-inv-btn", h_idx),
-                                    t,
-                                    tr.nodes_hub_btn_mint_invite,
-                                    ButtonVariant::Outline,
-                                    ButtonSize::Small,
-                                    Some(IconName::Copy),
-                                    false,
-                                    false,
-                                    None,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.app
-                                            .lock()
-                                            .expect("app lock")
-                                            .dispatch_remote_hub_action(
-                                                up_mint.clone(),
-                                                RemoteAdminAction::MintEnrollmentTicket {
-                                                    ttl_secs: 300,
-                                                    grant_management: false,
-                                                },
-                                            );
-                                        cx.notify();
-                                    }),
-                                )),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(t.muted.to_hsla())
-                                .child(format!(
-                                    "{} ({})",
-                                    tr.nodes_hub_peers_label,
-                                    peer_rows.len()
-                                )),
-                        )
-                        .children(peer_rows)
-                        .when(!oauth_rows.is_empty(), |col| {
-                            col.child(
-                                div()
-                                    .pt(px(4.0))
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.muted.to_hsla())
-                                    .child(format!(
-                                        "{} ({})",
-                                        tr.nodes_hub_oauth_clients_label,
-                                        oauth_rows.len()
-                                    )),
-                            )
-                            .children(oauth_rows)
-                        }),
+                            },
+                        ),
                 )
                 .into_any_element(),
             );
         }
 
-        // Focused Visual Empty State when no remote workers or managed hubs exist yet
-        if snap.workers.is_empty() && snap.managed_hubs.is_empty() {
+        // Focused Visual Empty State when no peer nodes exist in the mesh yet
+        if snap.peers.is_empty() {
             cards.push(
                 surface_card(
                     t,
@@ -1951,7 +1875,31 @@ impl WaldoGuiView {
                                         this.app
                                             .lock()
                                             .expect("app lock")
-                                            .mint_node_invite_with_role_and_open(false);
+                                            .mint_node_invite_and_open();
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(waldo_button(
+                                    "nodes-empty-join-btn",
+                                    t,
+                                    tr.nodes_btn_join_upstream,
+                                    ButtonVariant::Outline,
+                                    ButtonSize::Small,
+                                    Some(IconName::Link),
+                                    false,
+                                    false,
+                                    None,
+                                    cx.listener(move |this, _, window, cx| {
+                                        {
+                                            let mut g = this.app.lock().expect("app lock");
+                                            g.join_upstream_form =
+                                                JoinUpstreamForm::with_all_local_workspaces(
+                                                    &g.config,
+                                                );
+                                            g.open_dialog(ActiveDialog::NodeJoinUpstream);
+                                        }
+                                        this.sync_inputs_from_app(wide, cx);
+                                        this.join_uri_input.read(cx).focus(window);
                                         cx.notify();
                                     }),
                                 ))
@@ -1988,235 +1936,6 @@ impl WaldoGuiView {
             .flex()
             .flex_col()
             .children(cards)
-            .into_any_element()
-    }
-
-    fn render_nodes_upstreams_tab(
-        &self,
-        t: &Theme,
-        lang: crate::i18n::Language,
-        radius: f32,
-        wide: bool,
-        snap: &crate::cluster::ClusterSnapshot,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let tr = lang.tr();
-
-        if snap.upstreams.is_empty() {
-            return surface_card(
-                t,
-                radius,
-                t.border,
-                div()
-                    .w_full()
-                    .px(px(24.0))
-                    .py(px(30.0))
-                    .gap(px(12.0))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .child(
-                        div()
-                            .w(px(42.0))
-                            .h(px(42.0))
-                            .rounded(px(12.0))
-                            .bg(t.selection)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(svg_icon(IconName::Link, 19.0, t.accent)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .text_size(px(14.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(t.text.to_hsla())
-                                    .child(tr.nodes_upstreams_empty_title),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(t.muted.to_hsla())
-                                    .child(tr.nodes_upstreams_empty_sub),
-                            ),
-                    )
-                    .child(waldo_button(
-                        "nodes-upstreams-empty-join-btn",
-                        t,
-                        tr.nodes_btn_join_upstream,
-                        ButtonVariant::Primary,
-                        ButtonSize::Small,
-                        Some(IconName::Link),
-                        false,
-                        false,
-                        None,
-                        cx.listener(move |this, _, window, cx| {
-                            {
-                                let mut g = this.app.lock().expect("app lock");
-                                g.join_upstream_form =
-                                    JoinUpstreamForm::with_all_local_workspaces(&g.config);
-                                g.open_dialog(ActiveDialog::NodeJoinUpstream);
-                            }
-                            this.sync_inputs_from_app(wide, cx);
-                            this.join_uri_input.read(cx).focus(window);
-                            cx.notify();
-                        }),
-                    )),
-            )
-            .into_any_element();
-        }
-
-        let upstream_cards: Vec<AnyElement> = snap
-            .upstreams
-            .iter()
-            .enumerate()
-            .map(|(u_idx, up)| {
-                let up_id = up.id.clone();
-                let (phase_color, phase_text, is_mgr) = match &up.phase {
-                    UpstreamPhase::Connected {
-                        assigned_node_id,
-                        is_manager,
-                        ..
-                    } => (
-                        t.success,
-                        lang.fmt_upstream_connected(assigned_node_id, up.rtt_ms),
-                        *is_manager,
-                    ),
-                    UpstreamPhase::WaitingSasApproval { sas_code } => {
-                        (t.warning, lang.fmt_upstream_waiting_sas(sas_code), false)
-                    }
-                    UpstreamPhase::Connecting => {
-                        (t.muted, tr.nodes_upstream_connecting.to_string(), false)
-                    }
-                    UpstreamPhase::Disconnected { error } => (t.danger, error.clone(), false),
-                    UpstreamPhase::Disabled => {
-                        (t.muted, tr.nodes_upstream_disabled.to_string(), false)
-                    }
-                };
-
-                surface_card(
-                    t,
-                    radius,
-                    t.border,
-                    div()
-                        .w_full()
-                        .px(px(18.0))
-                        .py(px(14.0))
-                        .flex()
-                        .flex_wrap()
-                        .justify_between()
-                        .items_center()
-                        .gap(px(12.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(220.0))
-                                .flex()
-                                .items_center()
-                                .gap(px(11.0))
-                                .child(
-                                    div()
-                                        .w(px(36.0))
-                                        .h(px(36.0))
-                                        .rounded(px(10.0))
-                                        .bg(t.secondary)
-                                        .border_1()
-                                        .border_color(t.border.to_hsla())
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .flex_none()
-                                        .child(svg_icon(IconName::Link, 16.0, phase_color)),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(2.5))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(7.0))
-                                                .flex_wrap()
-                                                .child(
-                                                    div()
-                                                        .text_size(px(14.0))
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .text_color(t.text.to_hsla())
-                                                        .child(up.alias.clone()),
-                                                )
-                                                .when(is_mgr, |row| {
-                                                    row.child(
-                                                        div()
-                                                            .px(px(6.5))
-                                                            .py(px(1.5))
-                                                            .rounded(px(5.0))
-                                                            .bg(t.selection)
-                                                            .text_size(px(10.5))
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(t.accent.to_hsla())
-                                                            .child(tr.nodes_manager_role_chip),
-                                                    )
-                                                })
-                                                .child(render_status_dot(phase_color, None, true))
-                                                .child(
-                                                    div()
-                                                        .font_family("monospace")
-                                                        .text_size(px(11.5))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(phase_color.to_hsla())
-                                                        .child(phase_text),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .font_family("monospace")
-                                                .text_size(px(11.0))
-                                                .text_color(t.muted.to_hsla())
-                                                .child(format!(
-                                                    "{} · {}",
-                                                    up.url, up.gateway_pubkey_fp
-                                                )),
-                                        ),
-                                ),
-                        )
-                        .child(waldo_button(
-                            ("upstream-disconnect-btn", u_idx),
-                            t,
-                            tr.nodes_btn_disconnect_upstream,
-                            ButtonVariant::Outline,
-                            ButtonSize::Small,
-                            None,
-                            false,
-                            false,
-                            None,
-                            cx.listener(move |this, _, _, cx| {
-                                let mut g = this.app.lock().expect("app lock");
-                                g.disconnect_upstream_and_persist(&up_id);
-                                let msg = g.language.tr().nodes_toast_upstream_removed;
-                                g.show_toast(msg);
-                                drop(g);
-                                cx.notify();
-                            }),
-                        )),
-                )
-                .into_any_element()
-            })
-            .collect();
-
-        div()
-            .w_full()
-            .gap(px(12.0))
-            .flex()
-            .flex_col()
-            .children(upstream_cards)
             .into_any_element()
     }
 
@@ -2583,7 +2302,6 @@ impl WaldoGuiView {
             .map(|i| i.join_uri.clone())
             .unwrap_or_default();
         let rem_secs = invite_opt.as_ref().map(|i| i.remaining_secs).unwrap_or(0);
-        let is_mgmt_invite = invite_opt.as_ref().is_some_and(|i| i.grant_management);
         let fp = invite_opt
             .as_ref()
             .map(|i| i.pubkey_fp.clone())
@@ -2650,25 +2368,6 @@ impl WaldoGuiView {
                 div()
                     .w_full()
                     .flex()
-                    .items_center()
-                    .child(render_access_toggle_chip(
-                        t,
-                        "node-invite-grant-mgmt-toggle",
-                        tr.nodes_invite_grant_mgmt_chip.to_string(),
-                        is_mgmt_invite,
-                        cx.listener(move |this, _, _, cx| {
-                            this.app
-                                .lock()
-                                .expect("app lock")
-                                .mint_node_invite_with_role_and_open(!is_mgmt_invite);
-                            cx.notify();
-                        }),
-                    )),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .flex()
                     .justify_end()
                     .gap(px(8.0))
                     .child(waldo_button(
@@ -2714,7 +2413,7 @@ impl WaldoGuiView {
     }
 
     // =========================================================================
-    // Modal 2: Join Upstream Gateway Modal
+    // Modal 2: Connect Peer Node Modal
     // =========================================================================
 
     pub(crate) fn render_node_join_upstream_modal(
@@ -2726,49 +2425,11 @@ impl WaldoGuiView {
         scrim_corners: Corners<Pixels>,
         cx: &mut gpui::Context<Self>,
     ) -> AnyElement {
-        let (lang, workspaces, selected_ws, err_opt) = {
-            let mut g = self.app.lock().expect("app lock");
-            g.config.ensure_workspaces_populated();
-            (
-                g.language,
-                g.config.workspaces.clone(),
-                g.join_upstream_form.expose_workspaces.clone(),
-                g.join_upstream_form.error.clone(),
-            )
+        let (lang, err_opt) = {
+            let g = self.app.lock().expect("app lock");
+            (g.language, g.join_upstream_form.error.clone())
         };
         let tr = lang.tr();
-
-        let ws_chips: Vec<AnyElement> = workspaces
-            .iter()
-            .enumerate()
-            .map(|(idx, ws)| {
-                let checked = selected_ws.iter().any(|x| x == &ws.id);
-                let wid = ws.id.clone();
-                render_access_toggle_chip(
-                    t,
-                    ("join-expose-ws-chip", idx),
-                    ws.alias.clone(),
-                    checked,
-                    cx.listener(move |this, _, _, cx| {
-                        let mut g = this.app.lock().expect("app lock");
-                        if let Some(pos) = g
-                            .join_upstream_form
-                            .expose_workspaces
-                            .iter()
-                            .position(|x| x == &wid)
-                        {
-                            g.join_upstream_form.expose_workspaces.remove(pos);
-                        } else {
-                            g.join_upstream_form.expose_workspaces.push(wid.clone());
-                        }
-                        g.join_upstream_form.error = None;
-                        drop(g);
-                        cx.notify();
-                    }),
-                )
-                .into_any_element()
-            })
-            .collect();
 
         let body = div()
             .w_full()
@@ -2811,28 +2472,6 @@ impl WaldoGuiView {
                     )
                     .child(self.join_alias_input.clone()),
             )
-            .child(
-                div()
-                    .w_full()
-                    .gap(px(6.0))
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.text.to_hsla())
-                            .child(tr.nodes_join_expose_label),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .flex_wrap()
-                            .children(ws_chips),
-                    ),
-            )
             .when_some(err_opt, |col, err| {
                 col.child(
                     div()
@@ -2861,7 +2500,7 @@ impl WaldoGuiView {
                             let mut g = this.app.lock().expect("app lock");
                             match g.submit_join_upstream_form() {
                                 Ok(_) => {
-                                    g.nodes_subtab = NodesSubTab::Upstreams;
+                                    g.nodes_subtab = NodesSubTab::Peers;
                                     let msg = g.language.tr().nodes_toast_upstream_added;
                                     g.show_toast(msg);
                                     g.close_dialog(ActiveDialog::NodeJoinUpstream);
@@ -3118,7 +2757,7 @@ impl WaldoGuiView {
                             let mut g = this.app.lock().expect("app lock");
                             match g.approve_node_airlock(&pid_approve) {
                                 Ok(_) => {
-                                    g.nodes_subtab = NodesSubTab::Workers;
+                                    g.nodes_subtab = NodesSubTab::Peers;
                                     let msg = g.language.tr().nodes_toast_paired;
                                     g.show_toast(msg);
                                 }

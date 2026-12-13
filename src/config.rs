@@ -18,10 +18,14 @@ pub struct Config {
     /// Automatically migrated from `security.allowed_roots` when omitted in legacy `waldo.toml` files.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workspaces: Vec<WorkspaceProfile>,
-    /// Optional per-client workspace whitelist (`client_id` -> list of `workspace.id`s).
-    /// Clients absent from this map can access all configured workspaces.
+    /// Optional per-client workspace whitelist (`client_id` -> list of `workspace.id` or `<node>/<ws>`).
+    /// Clients absent from this map can access all configured workspaces across the mesh.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub client_workspaces: BTreeMap<String, Vec<String>>,
+    /// Optional per-client MCP entry-node whitelist (`client_id` -> list of `node_id` or `node_alias`).
+    /// Clients absent from this map can authenticate and connect on any MCP-enabled node in the mesh.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub client_mcp_nodes: BTreeMap<String, Vec<String>>,
     pub tools: ToolsConfig,
     pub audit: AuditConfig,
 }
@@ -116,8 +120,8 @@ pub struct ClusterConfig {
     pub node_id: String,
     /// Human-readable machine alias displayed in cluster topologies and SAS Pairing Airlocks.
     pub node_alias: String,
-    /// Enable the Management Node capability (approving peer node join requests & MCP OAuth 2.1
-    /// authorization requests locally and across connected hubs where this node is a trusted manager).
+    /// Enable this node's management capability for paired peers in either tunnel direction,
+    /// including OAuth client administration and peer/OAuth approvals.
     #[serde(default = "default_true")]
     pub management_enabled: bool,
     /// Accept inbound peer worker node connections at `/cluster/tunnel`.
@@ -140,7 +144,7 @@ pub struct ClusterConfig {
     /// Effective workspace mode is always `min(worker_ceiling, worker_local_workspace_mode)`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub worker_ceilings: BTreeMap<String, SecurityMode>,
-    /// Upstream Peer Hubs / Gateways that this Waldo connects to over outbound E2EE tunnels.
+    /// Peer nodes that this Waldo connects to over outbound E2EE tunnels (legacy field name).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub upstreams: Vec<UpstreamGatewayConfig>,
 }
@@ -204,7 +208,7 @@ pub struct ServerConfig {
     pub bind: String,
     pub auth_token_env: String,
     pub allow_unauthenticated: bool,
-    /// Expose local workspaces configured on this host to MCP clients (`true` by default).
+    /// Share local workspaces with MCP clients and paired peers, independently of `mcp_enabled`.
     /// Set `false` on a dedicated MCP Hub / public VPS to route exclusively to paired remote worker nodes.
     #[serde(default = "default_true")]
     pub expose_local_workspaces: bool,
@@ -578,7 +582,7 @@ pub const MIN_WINDOW_HEIGHT: u32 = 520;
 pub const MAX_WINDOW_WIDTH: u32 = 3840;
 pub const MAX_WINDOW_HEIGHT: u32 = 2400;
 
-fn default_true() -> bool {
+pub(crate) fn default_true() -> bool {
     true
 }
 
@@ -683,8 +687,8 @@ pub struct PersistedTrustedWorker {
     pub arch: String,
     pub max_ceiling: SecurityMode,
     pub paired_at: DateTime<Utc>,
-    /// When `true`, this peer's `Ed25519` identity is authorized as a remote Management Node
-    /// capable of reviewing and signing approvals for node join requests and MCP OAuth 2.1 requests.
+    /// Legacy manager-role metadata retained for compatibility with earlier cluster peers.
+    /// Current peer management is available in both directions after pairing.
     #[serde(default)]
     pub is_manager: bool,
 }
@@ -1848,6 +1852,32 @@ pub fn client_rules_allow_workspace(
                 && (r.eq_ignore_ascii_case(ws_id)
                     || (!ws_alias.is_empty() && r.eq_ignore_ascii_case(ws_alias)))
         }
+    })
+}
+
+/// Canonical `[client_mcp_nodes]` rule matcher controlling which MCP entry nodes a client is
+/// allowed to authenticate and connect through. Empty `rules` means allowed on all MCP nodes.
+pub fn client_rules_allow_mcp_node(
+    rules: &[String],
+    is_local: bool,
+    local_node_id: &str,
+    local_node_alias: &str,
+    node_id: &str,
+    node_alias: &str,
+) -> bool {
+    if rules.is_empty() {
+        return true;
+    }
+    rules.iter().any(|rule| {
+        let np = rule.trim();
+        np == "*"
+            || (!node_id.is_empty() && np.eq_ignore_ascii_case(node_id))
+            || (!node_alias.is_empty() && np.eq_ignore_ascii_case(node_alias))
+            || (is_local
+                && (np.eq_ignore_ascii_case("local")
+                    || np.eq_ignore_ascii_case("self")
+                    || (!local_node_id.is_empty() && np.eq_ignore_ascii_case(local_node_id))
+                    || (!local_node_alias.is_empty() && np.eq_ignore_ascii_case(local_node_alias))))
     })
 }
 

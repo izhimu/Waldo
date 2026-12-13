@@ -211,7 +211,8 @@ pub fn build_worker_init_signing_payload(
     worker_nonce: &[u8; 32],
     timestamp_unix: i64,
 ) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(256 + meta.node_id.len() + meta.alias.len() + meta.auth_binding.len());
+    let mut buf =
+        Vec::with_capacity(256 + meta.node_id.len() + meta.alias.len() + meta.auth_binding.len());
     buf.extend_from_slice(b"waldo-cluster-init-v2\0");
     push_length_prefixed_str(&mut buf, meta.protocol);
     push_length_prefixed_str(&mut buf, meta.node_id);
@@ -453,7 +454,11 @@ impl AeadHalf {
         let mut body = frame[8..].to_vec();
         let plain_len = self
             .aead
-            .open_in_place(Self::nonce_for_seq(wire_seq), Aad::from(&seq_bytes), &mut body)
+            .open_in_place(
+                Self::nonce_for_seq(wire_seq),
+                Aad::from(&seq_bytes),
+                &mut body,
+            )
             .map_err(|_| anyhow!("ChaCha20-Poly1305 authentication tag verification failed"))?
             .len();
         body.truncate(plain_len);
