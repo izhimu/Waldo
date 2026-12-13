@@ -1,13 +1,13 @@
 [package]
 name = "waldo"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Compliant remote-to-local MCP server inspired by pi-agent tools"
 license = "MIT"
 
 [features]
 default = ["gui"]
-gui = ["dep:gpui", "dep:perch-ui", "dep:tray-icon", "dep:png"]
+gui = ["dep:gpui", "dep:perch-ui", "dep:tray-icon", "dep:png", "dep:raw-window-handle", "dep:objc"]
 
 [dependencies]
 anyhow = "1"
@@ -24,6 +24,7 @@ ignore = "0.4"
 perch-ui = { git = "https://github.com/izhimu/perch-ui", rev = "ef120bafeffb68bbc914867eeab882705303c08a", optional = true }
 png = { version = "0.18", optional = true }
 rand = "0.9"
+raw-window-handle = { version = "0.6", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }
 ring = "0.17"
 semver = "1"
@@ -55,6 +56,10 @@ tar = "0.4"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui = { version = "=0.2.2", features = ["runtime_shaders"], optional = true }
+objc = { version = "0.2", optional = true }
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

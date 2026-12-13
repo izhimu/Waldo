@@ -16,29 +16,28 @@ use crate::gui::components::{
 use crate::gui::icons::{IconName, svg_icon};
 use crate::gui::{
     ActiveDialog, COMPACT_MAX_WIDTH, CONTENT_MAX_WIDTH, CommandPalette, FocusNext, FocusPrev,
-    NavTab, SIDEBAR_WIDTH, ServerStatus, TabLogs, TabNodes, TabOAuth, TabSettings, TabStatus,
-    TabWorkspaces, Theme, ToggleLanguage, ToggleTheme, WIDE_LAYOUT_BREAKPOINT, WINDOW_CORNER_RADIUS, WaldoGuiApp,
+    MACOS_TRAFFIC_LIGHT_CLEARANCE_X, NativeChromeSyncState, NavTab, SIDEBAR_WIDTH, ServerStatus,
+    TabLogs, TabNodes, TabOAuth, TabSettings, TabStatus, TabWorkspaces, Theme, ToggleLanguage,
+    ToggleTheme, UNIFIED_HEADER_HEIGHT, WIDE_LAYOUT_BREAKPOINT, WINDOW_CORNER_RADIUS, WaldoGuiApp,
     client_brand_name, client_monogram_char, expand_tilde_path, format_enabled_tools_two_lines,
-    mod_shortcut_prefix, theme_color, waldo_dark_theme,
+    handle_custom_titlebar_mouse_down, macos_traffic_light_inset_active, mod_shortcut_prefix,
+    sync_native_window_chrome, theme_color, uses_custom_window_controls, waldo_dark_theme,
 };
 use crate::i18n::Language;
-use perch_ui::{
-    Color, InputChanged, InputSubmitted, TextInput, ThemeId,
-    motion::{
-        COPY_FEEDBACK_HOLD, DURATION_ACCORDION, DURATION_AIRLOCK, DURATION_FAST,
-        DURATION_STANDARD, KeyedEntrance, PaletteCrossfade, ambient_pulse_window, animated_bool,
-        animated_transition, ease_out_cubic, is_reduced, lerp, spinning_icon,
-        track_focus_visibility,
-    },
-};
-use crate::update::{
-    UpdateBadgeState, UpdatePhase, open_releases_page, update_prompt_content,
-};
+use crate::update::{UpdateBadgeState, UpdatePhase, open_releases_page, update_prompt_content};
 use chrono::Utc;
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Corners, Entity, FocusHandle, Focusable, FontWeight,
     KeyDownEvent, MouseButton, MouseDownEvent, PathPromptOptions, Pixels, Subscription, Window,
     div, prelude::*, px,
+};
+use perch_ui::{
+    Color, InputChanged, InputSubmitted, TextInput, ThemeId,
+    motion::{
+        COPY_FEEDBACK_HOLD, DURATION_ACCORDION, DURATION_AIRLOCK, DURATION_FAST, DURATION_STANDARD,
+        KeyedEntrance, PaletteCrossfade, ambient_pulse_window, animated_bool, animated_transition,
+        ease_out_cubic, is_reduced, lerp, spinning_icon, track_focus_visibility,
+    },
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -58,6 +57,7 @@ pub struct WaldoGuiView {
     pub(crate) last_modal_target_label: String,
     pub(crate) was_in_airlock: bool,
     pub(crate) console_return_entrance: KeyedEntrance,
+    pub(crate) native_chrome_sync: Option<NativeChromeSyncState>,
 
     // Synchronized GPUI TextInput entities
     pub(crate) ws_path_input: Entity<TextInput>,
@@ -139,15 +139,9 @@ impl WaldoGuiView {
         }
 
         let tr = lang.tr();
-        let ws_path_input =
-            cx.new(|cx| TextInput::new(cx, ws_path, tr.modal_ws_path_placeholder));
-        let ws_alias_input = cx.new(|cx| {
-            TextInput::new(
-                cx,
-                ws_alias,
-                lang.fmt_alias_auto_placeholder("my-project"),
-            )
-        });
+        let ws_path_input = cx.new(|cx| TextInput::new(cx, ws_path, tr.modal_ws_path_placeholder));
+        let ws_alias_input = cx
+            .new(|cx| TextInput::new(cx, ws_alias, lang.fmt_alias_auto_placeholder("my-project")));
         let log_search_input = cx.new(|cx| {
             TextInput::new(cx, log_search, tr.logs_search_wide_placeholder)
                 .with_leading_icon(IconName::Search)
@@ -184,41 +178,50 @@ impl WaldoGuiView {
         window.focus(&root_focus);
 
         let mut subs = Vec::new();
-        subs.push(cx.subscribe(&ws_path_input, |this, input, _: &InputChanged, cx| {
-            if this.syncing_inputs {
-                return;
-            }
-            let text = input.read(cx).text();
-            let auto_alias = {
-                let raw = text.trim();
-                if raw.is_empty() {
-                    "my-project".to_string()
-                } else {
-                    default_workspace_alias(&expand_tilde_path(raw))
+        subs.push(
+            cx.subscribe(&ws_path_input, |this, input, _: &InputChanged, cx| {
+                if this.syncing_inputs {
+                    return;
                 }
-            };
-            let placeholder = {
-                let mut g = this.app.lock().expect("app lock");
-                g.workspace_form.path_input = text;
-                g.language.fmt_alias_auto_placeholder(&auto_alias)
-            };
-            this.ws_alias_input
-                .update(cx, |inp, cx| inp.set_placeholder(placeholder, cx));
-            cx.notify();
-        }));
-        subs.push(cx.subscribe(&ws_alias_input, |this, input, _: &InputChanged, cx| {
-            if !this.syncing_inputs {
-                this.app.lock().expect("app lock").workspace_form.alias_input =
-                    input.read(cx).text();
+                let text = input.read(cx).text();
+                let auto_alias = {
+                    let raw = text.trim();
+                    if raw.is_empty() {
+                        "my-project".to_string()
+                    } else {
+                        default_workspace_alias(&expand_tilde_path(raw))
+                    }
+                };
+                let placeholder = {
+                    let mut g = this.app.lock().expect("app lock");
+                    g.workspace_form.path_input = text;
+                    g.language.fmt_alias_auto_placeholder(&auto_alias)
+                };
+                this.ws_alias_input
+                    .update(cx, |inp, cx| inp.set_placeholder(placeholder, cx));
                 cx.notify();
-            }
-        }));
-        subs.push(cx.subscribe(&log_search_input, |this, input, _: &InputChanged, cx| {
-            if !this.syncing_inputs {
-                this.app.lock().expect("app lock").log_search = input.read(cx).text();
-                cx.notify();
-            }
-        }));
+            }),
+        );
+        subs.push(
+            cx.subscribe(&ws_alias_input, |this, input, _: &InputChanged, cx| {
+                if !this.syncing_inputs {
+                    this.app
+                        .lock()
+                        .expect("app lock")
+                        .workspace_form
+                        .alias_input = input.read(cx).text();
+                    cx.notify();
+                }
+            }),
+        );
+        subs.push(
+            cx.subscribe(&log_search_input, |this, input, _: &InputChanged, cx| {
+                if !this.syncing_inputs {
+                    this.app.lock().expect("app lock").log_search = input.read(cx).text();
+                    cx.notify();
+                }
+            }),
+        );
         subs.push(cx.subscribe(
             &enable_oauth_cid_input,
             |this, input, _: &InputChanged, cx| {
@@ -249,11 +252,8 @@ impl WaldoGuiView {
             &new_client_cid_input,
             |this, input, _: &InputChanged, cx| {
                 if !this.syncing_inputs {
-                    this.app
-                        .lock()
-                        .expect("app lock")
-                        .new_client_form
-                        .client_id = input.read(cx).text();
+                    this.app.lock().expect("app lock").new_client_form.client_id =
+                        input.read(cx).text();
                     cx.notify();
                 }
             },
@@ -271,41 +271,34 @@ impl WaldoGuiView {
                 }
             },
         ));
+        subs.push(
+            cx.subscribe(&settings_bind_input, |this, input, _: &InputChanged, cx| {
+                if !this.syncing_inputs {
+                    this.app.lock().expect("app lock").settings_draft.bind = input.read(cx).text();
+                    cx.notify();
+                }
+            }),
+        );
         subs.push(cx.subscribe(
-            &settings_bind_input,
+            &settings_bearer_input,
             |this, input, _: &InputChanged, cx| {
                 if !this.syncing_inputs {
-                    this.app.lock().expect("app lock").settings_draft.bind =
+                    this.app.lock().expect("app lock").settings_draft.auth_token =
                         input.read(cx).text();
                     cx.notify();
                 }
             },
         ));
-        subs.push(cx.subscribe(
-            &settings_bearer_input,
-            |this, input, _: &InputChanged, cx| {
-                if !this.syncing_inputs {
-                    this.app
-                        .lock()
-                        .expect("app lock")
-                        .settings_draft
-                        .auth_token = input.read(cx).text();
-                    cx.notify();
-                }
-            },
-        ));
-        subs.push(cx.subscribe(
-            &command_query_input,
-            |this, input, _: &InputChanged, cx| {
+        subs.push(
+            cx.subscribe(&command_query_input, |this, input, _: &InputChanged, cx| {
                 if !this.syncing_inputs {
                     this.app.lock().expect("app lock").command_query = input.read(cx).text();
                     cx.notify();
                 }
-            },
-        ));
-        subs.push(cx.subscribe(
-            &join_uri_input,
-            |this, input, _: &InputChanged, cx| {
+            }),
+        );
+        subs.push(
+            cx.subscribe(&join_uri_input, |this, input, _: &InputChanged, cx| {
                 if !this.syncing_inputs {
                     let mut g = this.app.lock().expect("app lock");
                     g.join_upstream_form.uri_input = input.read(cx).text();
@@ -313,11 +306,10 @@ impl WaldoGuiView {
                     drop(g);
                     cx.notify();
                 }
-            },
-        ));
-        subs.push(cx.subscribe(
-            &join_alias_input,
-            |this, input, _: &InputChanged, cx| {
+            }),
+        );
+        subs.push(
+            cx.subscribe(&join_alias_input, |this, input, _: &InputChanged, cx| {
                 if !this.syncing_inputs {
                     this.app
                         .lock()
@@ -326,8 +318,8 @@ impl WaldoGuiView {
                         .alias_input = input.read(cx).text();
                     cx.notify();
                 }
-            },
-        ));
+            }),
+        );
         subs.push(cx.subscribe(
             &command_query_input,
             |this, input, _: &InputSubmitted, cx| {
@@ -374,6 +366,7 @@ impl WaldoGuiView {
             last_modal_target_label: String::new(),
             was_in_airlock: false,
             console_return_entrance: KeyedEntrance::default(),
+            native_chrome_sync: None,
             ws_path_input,
             ws_alias_input,
             log_search_input,
@@ -460,7 +453,7 @@ impl WaldoGuiView {
                 changed = true;
             }
             let (tray_show, tray_quit) = g.poll_tray_commands();
-            if tray_show || std::mem::take(&mut g.pending_window_wakeup) {
+            if tray_show || g.take_pending_window_wakeup() {
                 should_activate = true;
                 changed = true;
             }
@@ -620,11 +613,7 @@ impl WaldoGuiView {
         self.syncing_inputs = false;
     }
 
-    pub(crate) fn prompt_workspace_directories(
-        &mut self,
-        for_modal: bool,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn prompt_workspace_directories(&mut self, for_modal: bool, cx: &mut Context<Self>) {
         let prompt_title = {
             let g = self.app.lock().expect("app lock");
             g.language.tr().dialog_pick_workspace_title.to_string()
@@ -843,20 +832,44 @@ impl WaldoGuiView {
         let total_chars = code_chars.len();
 
         let maximized = window.is_maximized() || window.is_fullscreen();
+        let client_decorated = matches!(
+            window.window_decorations(),
+            gpui::Decorations::Client { .. }
+        );
+        let show_custom_controls = uses_custom_window_controls(window);
+        let macos_traffic_inset =
+            macos_traffic_light_inset_active(cfg!(target_os = "macos"), window.is_fullscreen());
         let outer_corners = window_corner_radii(window, WINDOW_CORNER_RADIUS);
         let focused = window.is_window_active();
         let dark_t_theme = waldo_dark_theme();
         let rise_y = (1.0 - airlock_t) * 12.0;
         let body_alpha = lerp(0.32, 1.0, airlock_t);
 
+        sync_native_window_chrome(
+            window,
+            &mut self.native_chrome_sync,
+            true,
+            airlock_bg,
+            text_primary,
+            frame_border,
+        );
+
+        let airlock_pl = if macos_traffic_inset {
+            MACOS_TRAFFIC_LIGHT_CLEARANCE_X
+        } else if show_custom_controls {
+            14.0
+        } else {
+            18.0
+        };
+        let airlock_pr = if show_custom_controls { 9.0 } else { 18.0 };
+
         let root = apply_corners(
             div().size_full().flex().flex_col().bg(airlock_bg),
             outer_corners,
         )
-        .when(!maximized, |d| {
-            d.overflow_hidden()
-                .border_1()
-                .border_color(frame_border.to_hsla())
+        .overflow_hidden()
+        .when(client_decorated && !maximized, |d| {
+            d.border_1().border_color(frame_border.to_hsla())
         })
         // Sticky Airlock Titlebar
         .child(
@@ -866,309 +879,308 @@ impl WaldoGuiView {
                 .flex()
                 .flex_col()
                 .child(
-                        div()
-                            .id("airlock-titlebar")
-                            .w_full()
-                            .h(px(44.0))
-                            .pl(px(14.0))
-                            .pr(px(9.0))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .on_mouse_down(MouseButton::Left, |ev: &MouseDownEvent, window, _| {
-                                if ev.click_count >= 2 {
-                                    window.zoom_window();
-                                } else {
-                                    window.start_window_move();
-                                }
+                    div()
+                        .id("airlock-titlebar")
+                        .w_full()
+                        .h(px(UNIFIED_HEADER_HEIGHT))
+                        .pl(px(airlock_pl))
+                        .pr(px(airlock_pr))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .when(!cfg!(target_os = "windows"), |d| {
+                            d.on_mouse_down(MouseButton::Left, |ev: &MouseDownEvent, window, _| {
+                                handle_custom_titlebar_mouse_down(ev, window);
                             })
-                            .child(
-                                div()
-                                    .id("airlock-back-btn")
-                                    .h(px(30.0))
-                                    .px(px(9.0))
-                                    .gap(px(5.0))
-                                    .rounded(px(8.0))
-                                    .flex()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(Color::hex(0xffffff).alpha(0.06)))
-                                    .active(|s| s.bg(Color::hex(0xffffff).alpha(0.11)))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let mut g = this.app.lock().expect("app lock");
-                                        g.inspecting_consent_nonce = None;
-                                        g.dismissed_consent_nonce = Some(nonce_later.clone());
-                                        drop(g);
-                                        cx.notify();
-                                    }))
-                                    .child(svg_icon(
-                                        IconName::ChevronLeft,
-                                        15.0,
-                                        Color::hex(0xb9c9c0),
-                                    ))
-                                    .child(
-                                        div()
-                                            .text_size(px(13.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(Color::hex(0xc7d5cd).to_hsla())
-                                            .child(tr.airlock_later),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .child(
-                                        div()
-                                            .font_family("monospace")
-                                            .text_size(px(10.5))
-                                            .text_color(Color::hex(0x6d8275).to_hsla())
-                                            .child(format!("REQUEST {req_index:02} / {req_total:02}")),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("airlock-lang-btn")
-                                            .min_w(px(28.0))
-                                            .h(px(24.0))
-                                            .px(px(6.0))
-                                            .rounded(px(6.0))
-                                            .bg(Color::hex(0x1b2b23))
-                                            .border_1()
-                                            .border_color(Color::hex(0x314a3d).to_hsla())
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .tooltip(text_tooltip(
-                                                lang.fmt_language_tooltip(mod_shortcut_prefix()),
-                                            ))
-                                            .hover(|s| s.bg(Color::hex(0x25392f)))
-                                            .active(|s| s.bg(Color::hex(0x2d463a)))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.toggle_language(wide, cx);
-                                            }))
-                                            .child(
+                        })
+                        .child(
+                            div()
+                                .id("airlock-back-btn")
+                                .h(px(30.0))
+                                .px(px(9.0))
+                                .gap(px(5.0))
+                                .rounded(px(8.0))
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(Color::hex(0xffffff).alpha(0.06)))
+                                .active(|s| s.bg(Color::hex(0xffffff).alpha(0.11)))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let mut g = this.app.lock().expect("app lock");
+                                    g.inspecting_consent_nonce = None;
+                                    g.dismissed_consent_nonce = Some(nonce_later.clone());
+                                    drop(g);
+                                    cx.notify();
+                                }))
+                                .child(svg_icon(IconName::ChevronLeft, 15.0, Color::hex(0xb9c9c0)))
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(Color::hex(0xc7d5cd).to_hsla())
+                                        .child(tr.airlock_later),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    div()
+                                        .font_family("monospace")
+                                        .text_size(px(10.5))
+                                        .text_color(Color::hex(0x6d8275).to_hsla())
+                                        .child(format!("REQUEST {req_index:02} / {req_total:02}")),
+                                )
+                                .child(
+                                    div()
+                                        .id("airlock-lang-btn")
+                                        .min_w(px(28.0))
+                                        .h(px(24.0))
+                                        .px(px(6.0))
+                                        .rounded(px(6.0))
+                                        .bg(Color::hex(0x1b2b23))
+                                        .border_1()
+                                        .border_color(Color::hex(0x314a3d).to_hsla())
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .tooltip(text_tooltip(
+                                            lang.fmt_language_tooltip(mod_shortcut_prefix()),
+                                        ))
+                                        .hover(|s| s.bg(Color::hex(0x25392f)))
+                                        .active(|s| s.bg(Color::hex(0x2d463a)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_language(wide, cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .font_family("monospace")
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(Color::hex(0xcce2d5).to_hsla())
+                                                .child(lang.topbar_badge()),
+                                        ),
+                                )
+                                .when(show_custom_controls, |row| {
+                                    row.child(div().w(px(1.0)).h(px(15.0)).bg(Color::hex(0x263a30)))
+                                        .child(render_window_controls(
+                                            &dark_t_theme,
+                                            WindowChromeTone::Airlock,
+                                            lang,
+                                            focused,
+                                            maximized,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.handle_window_close_request(window, cx);
+                                            }),
+                                        ))
+                                }),
+                        ),
+                )
+                .child(div().w_full().h(px(1.0)).bg(chrome_hairline)),
+        )
+        // Scrollable Airlock Content
+        .child(
+            div()
+                .id("airlock-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(26.0))
+                        .pt(px(18.0))
+                        .pb(px(24.0))
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .relative()
+                                .top(px(rise_y))
+                                .opacity(body_alpha)
+                                .w_full()
+                                .max_w(px(472.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(18.0))
+                                // Key Squircle Emblem (52x52)
+                                .child(
+                                    div()
+                                        .w(px(52.0))
+                                        .h(px(52.0))
+                                        .rounded(px(15.0))
+                                        .bg(badge_bg)
+                                        .border_1()
+                                        .border_color(badge_border.to_hsla())
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(svg_icon(
+                                            IconName::KeyDiagonal,
+                                            23.0,
+                                            Color::hex(0xa2d7b5),
+                                        )),
+                                )
+                                // Eyebrow + 2-Line Bold Display Title + Calm Guidance
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(eyebrow_green.to_hsla())
+                                                .child(tr.airlock_eyebrow),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(27.0))
+                                                        .line_height(px(35.0))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(text_primary.to_hsla())
+                                                        .child(headline_line1),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(27.0))
+                                                        .line_height(px(35.0))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(text_primary.to_hsla())
+                                                        .child(headline_line2),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(13.0))
+                                                .line_height(px(20.0))
+                                                .text_color(text_secondary.to_hsla())
+                                                .child(tr.airlock_guidance),
+                                        ),
+                                )
+                                // Pairing Code Showcase Card
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .px(px(20.0))
+                                        .py(px(22.0))
+                                        .gap(px(10.0))
+                                        .rounded(px(18.0))
+                                        .bg(code_box_bg)
+                                        .border_1()
+                                        .border_color(code_box_border.to_hsla())
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .text_color(Color::hex(0x88a092).to_hsla())
+                                                .child(tr.airlock_code_title),
+                                        )
+                                        .child(div().flex().items_center().gap(px(6.0)).children(
+                                            code_chars.into_iter().enumerate().map(|(idx, ch)| {
+                                                let char_t = KeyedEntrance::staggered(
+                                                    airlock_t,
+                                                    idx,
+                                                    total_chars,
+                                                );
                                                 div()
+                                                    .relative()
+                                                    .top(px((1.0 - char_t) * 6.0))
+                                                    .opacity(lerp(0.25, 1.0, char_t))
                                                     .font_family("monospace")
-                                                    .text_size(px(10.5))
+                                                    .text_size(px(31.0))
                                                     .font_weight(FontWeight::BOLD)
-                                                    .text_color(Color::hex(0xcce2d5).to_hsla())
-                                                    .child(lang.topbar_badge()),
-                                            ),
-                                    )
-                                    .child(div().w(px(1.0)).h(px(15.0)).bg(Color::hex(0x263a30)))
-                                    .child(render_window_controls(
-                                        &dark_t_theme,
-                                        WindowChromeTone::Airlock,
-                                        lang,
-                                        focused,
-                                        maximized,
-                                        cx.listener(|this, _, window, cx| {
-                                            this.handle_window_close_request(window, cx);
-                                        }),
-                                    )),
-                            ),
-                    )
-                    .child(div().w_full().h(px(1.0)).bg(chrome_hairline)),
-            )
-            // Scrollable Airlock Content
-            .child(
-                div()
-                    .id("airlock-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(
-                        div()
-                            .w_full()
-                            .px(px(26.0))
-                            .pt(px(18.0))
-                            .pb(px(24.0))
-                            .flex()
-                            .justify_center()
-                            .child(
-                                div()
-                                    .relative()
-                                    .top(px(rise_y))
-                                    .opacity(body_alpha)
-                                    .w_full()
-                                    .max_w(px(472.0))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(18.0))
-                                    // Key Squircle Emblem (52x52)
-                                    .child(
-                                        div()
-                                            .w(px(52.0))
-                                            .h(px(52.0))
-                                            .rounded(px(15.0))
-                                            .bg(badge_bg)
-                                            .border_1()
-                                            .border_color(badge_border.to_hsla())
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(svg_icon(
-                                                IconName::KeyDiagonal,
-                                                23.0,
-                                                Color::hex(0xa2d7b5),
-                                            )),
-                                    )
-                                    // Eyebrow + 2-Line Bold Display Title + Calm Guidance
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(8.0))
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.5))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(eyebrow_green.to_hsla())
-                                                    .child(tr.airlock_eyebrow),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(2.0))
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(27.0))
-                                                            .line_height(px(35.0))
-                                                            .font_weight(FontWeight::BOLD)
-                                                            .text_color(text_primary.to_hsla())
-                                                            .child(headline_line1),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(27.0))
-                                                            .line_height(px(35.0))
-                                                            .font_weight(FontWeight::BOLD)
-                                                            .text_color(text_primary.to_hsla())
-                                                            .child(headline_line2),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(13.0))
-                                                    .line_height(px(20.0))
-                                                    .text_color(text_secondary.to_hsla())
-                                                    .child(tr.airlock_guidance),
-                                            ),
-                                    )
-                                    // Pairing Code Showcase Card
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .px(px(20.0))
-                                            .py(px(22.0))
-                                            .gap(px(10.0))
-                                            .rounded(px(18.0))
-                                            .bg(code_box_bg)
-                                            .border_1()
-                                            .border_color(code_box_border.to_hsla())
-                                            .flex()
-                                            .flex_col()
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.0))
-                                                    .text_color(Color::hex(0x88a092).to_hsla())
-                                                    .child(tr.airlock_code_title),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(6.0))
-                                                    .children(code_chars.into_iter().enumerate().map(
-                                                        |(idx, ch)| {
-                                                            let char_t = KeyedEntrance::staggered(
-                                                                airlock_t,
-                                                                idx,
-                                                                total_chars,
-                                                            );
+                                                    .text_color(text_primary.to_hsla())
+                                                    .child(ch)
+                                            }),
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(Color::hex(0x789082).to_hsla())
+                                                .child(tr.airlock_code_warning),
+                                        ),
+                                )
+                                // 4 Hairline-Divided Key-Value Metadata Rows
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .pt(px(2.0))
+                                        .flex()
+                                        .flex_col()
+                                        .child(div().w_full().h(px(1.0)).bg(hairline))
+                                        .child(airlock_meta_row(
+                                            tr.airlock_meta_client,
+                                            &pending.client_id,
+                                            true,
+                                            text_label,
+                                            text_primary,
+                                        ))
+                                        .child(div().w_full().h(px(1.0)).bg(hairline))
+                                        .child(airlock_meta_row(
+                                            tr.airlock_meta_callback,
+                                            &host,
+                                            false,
+                                            text_label,
+                                            text_primary,
+                                        ))
+                                        .child(div().w_full().h(px(1.0)).bg(hairline))
+                                        .child(airlock_meta_row(
+                                            tr.airlock_meta_permission,
+                                            current_mode,
+                                            false,
+                                            text_label,
+                                            text_primary,
+                                        ))
+                                        .child(div().w_full().h(px(1.0)).bg(hairline))
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .py(px(13.0))
+                                                .gap(px(16.0))
+                                                .flex()
+                                                .justify_between()
+                                                .items_start()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.5))
+                                                        .text_color(text_label.to_hsla())
+                                                        .child(tr.airlock_meta_tools),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(4.0))
+                                                        .items_end()
+                                                        .child(
                                                             div()
-                                                                .relative()
-                                                                .top(px((1.0 - char_t) * 6.0))
-                                                                .opacity(lerp(0.25, 1.0, char_t))
                                                                 .font_family("monospace")
-                                                                .text_size(px(31.0))
-                                                                .font_weight(FontWeight::BOLD)
+                                                                .text_size(px(12.5))
+                                                                .font_weight(FontWeight::SEMIBOLD)
                                                                 .text_color(text_primary.to_hsla())
-                                                                .child(ch)
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.5))
-                                                    .text_color(Color::hex(0x789082).to_hsla())
-                                                    .child(tr.airlock_code_warning),
-                                            ),
-                                    )
-                                    // 4 Hairline-Divided Key-Value Metadata Rows
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .pt(px(2.0))
-                                            .flex()
-                                            .flex_col()
-                                            .child(div().w_full().h(px(1.0)).bg(hairline))
-                                            .child(airlock_meta_row(
-                                                tr.airlock_meta_client,
-                                                &pending.client_id,
-                                                true,
-                                                text_label,
-                                                text_primary,
-                                            ))
-                                            .child(div().w_full().h(px(1.0)).bg(hairline))
-                                            .child(airlock_meta_row(
-                                                tr.airlock_meta_callback,
-                                                &host,
-                                                false,
-                                                text_label,
-                                                text_primary,
-                                            ))
-                                            .child(div().w_full().h(px(1.0)).bg(hairline))
-                                            .child(airlock_meta_row(
-                                                tr.airlock_meta_permission,
-                                                current_mode,
-                                                false,
-                                                text_label,
-                                                text_primary,
-                                            ))
-                                            .child(div().w_full().h(px(1.0)).bg(hairline))
-                                            .child(
-                                                div()
-                                                    .w_full()
-                                                    .py(px(13.0))
-                                                    .gap(px(16.0))
-                                                    .flex()
-                                                    .justify_between()
-                                                    .items_start()
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(12.5))
-                                                            .text_color(text_label.to_hsla())
-                                                            .child(tr.airlock_meta_tools),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .flex_col()
-                                                            .gap(px(4.0))
-                                                            .items_end()
-                                                            .child(
+                                                                .child(tools_line_1),
+                                                        )
+                                                        .when_some(tools_line_2, |col, l2| {
+                                                            col.child(
                                                                 div()
                                                                     .font_family("monospace")
                                                                     .text_size(px(12.5))
@@ -1178,178 +1190,158 @@ impl WaldoGuiView {
                                                                     .text_color(
                                                                         text_primary.to_hsla(),
                                                                     )
-                                                                    .child(tools_line_1),
+                                                                    .child(l2),
                                                             )
-                                                            .when_some(tools_line_2, |col, l2| {
-                                                                col.child(
-                                                                    div()
-                                                                        .font_family("monospace")
-                                                                        .text_size(px(12.5))
-                                                                        .font_weight(
-                                                                            FontWeight::SEMIBOLD,
-                                                                        )
-                                                                        .text_color(
-                                                                            text_primary.to_hsla(),
-                                                                        )
-                                                                        .child(l2),
+                                                        }),
+                                                ),
+                                        )
+                                        .child(div().w_full().h(px(1.0)).bg(hairline)),
+                                )
+                                // Countdown + Split Reject/Approve Action Row + Footer Notice
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .pt(px(4.0))
+                                        .gap(px(13.0))
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(7.0))
+                                                .child(svg_icon(
+                                                    IconName::Clock,
+                                                    14.0,
+                                                    countdown_amber,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.5))
+                                                        .text_color(countdown_amber.to_hsla())
+                                                        .child(lang.fmt_airlock_countdown(
+                                                            pending.remaining_secs,
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .flex()
+                                                .gap(px(12.0))
+                                                .child(
+                                                    div()
+                                                        .id("airlock-reject-btn")
+                                                        .flex_1()
+                                                        .h(px(48.0))
+                                                        .rounded(px(14.0))
+                                                        .bg(reject_bg)
+                                                        .border_1()
+                                                        .border_color(reject_border.to_hsla())
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .cursor_pointer()
+                                                        .hover(move |s| s.bg(reject_hover))
+                                                        .active(|s| s.bg(Color::hex(0x25382f)))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                let mut g = this
+                                                                    .app
+                                                                    .lock()
+                                                                    .expect("app lock");
+                                                                g.inspecting_consent_nonce = None;
+                                                                if let Some(ref svc) = g.oauth {
+                                                                    svc.reject_pending_consent(
+                                                                        &nonce_reject,
+                                                                    );
+                                                                }
+                                                                g.refresh_oauth_snapshot();
+                                                                let msg = g
+                                                                    .language
+                                                                    .tr()
+                                                                    .toast_oauth_rejected;
+                                                                g.show_toast(msg);
+                                                                drop(g);
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(14.0))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(
+                                                                    Color::hex(0xe6eee9).to_hsla(),
                                                                 )
-                                                            }),
-                                                    ),
-                                            )
-                                            .child(div().w_full().h(px(1.0)).bg(hairline)),
-                                    )
-                                    // Countdown + Split Reject/Approve Action Row + Footer Notice
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .pt(px(4.0))
-                                            .gap(px(13.0))
-                                            .flex()
-                                            .flex_col()
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(7.0))
-                                                    .child(svg_icon(
-                                                        IconName::Clock,
-                                                        14.0,
-                                                        countdown_amber,
-                                                    ))
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(12.5))
-                                                            .text_color(countdown_amber.to_hsla())
-                                                            .child(lang.fmt_airlock_countdown(
-                                                                pending.remaining_secs,
-                                                            )),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w_full()
-                                                    .flex()
-                                                    .gap(px(12.0))
-                                                    .child(
-                                                        div()
-                                                            .id("airlock-reject-btn")
-                                                            .flex_1()
-                                                            .h(px(48.0))
-                                                            .rounded(px(14.0))
-                                                            .bg(reject_bg)
-                                                            .border_1()
-                                                            .border_color(reject_border.to_hsla())
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .cursor_pointer()
-                                                            .hover(move |s| s.bg(reject_hover))
-                                                            .active(|s| s.bg(Color::hex(0x25382f)))
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    let mut g = this
-                                                                        .app
-                                                                        .lock()
-                                                                        .expect("app lock");
-                                                                    g.inspecting_consent_nonce =
-                                                                        None;
-                                                                    if let Some(ref svc) = g.oauth {
-                                                                        svc.reject_pending_consent(
-                                                                            &nonce_reject,
-                                                                        );
-                                                                    }
-                                                                    g.refresh_oauth_snapshot();
-                                                                    let msg = g
-                                                                        .language
-                                                                        .tr()
-                                                                        .toast_oauth_rejected;
-                                                                    g.show_toast(msg);
-                                                                    drop(g);
-                                                                    cx.notify();
-                                                                },
-                                                            ))
-                                                            .child(
-                                                                div()
-                                                                    .text_size(px(14.0))
-                                                                    .font_weight(
-                                                                        FontWeight::SEMIBOLD,
-                                                                    )
-                                                                    .text_color(
-                                                                        Color::hex(0xe6eee9)
-                                                                            .to_hsla(),
-                                                                    )
-                                                                    .child(tr.airlock_reject),
-                                                            ),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .id("airlock-approve-btn")
-                                                            .flex_grow()
-                                                            .flex_basis(px(72.0))
-                                                            .h(px(48.0))
-                                                            .rounded(px(14.0))
-                                                            .bg(approve_mint)
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .cursor_pointer()
-                                                            .hover(move |s| s.bg(approve_hover))
-                                                            .active(|s| s.bg(Color::hex(0xbfdfba)))
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    let mut g = this
-                                                                        .app
-                                                                        .lock()
-                                                                        .expect("app lock");
-                                                                    g.inspecting_consent_nonce =
-                                                                        None;
-                                                                    if let Some(ref svc) = g.oauth {
-                                                                        svc.approve_pending_consent(
-                                                                            &nonce_approve,
-                                                                        );
-                                                                    }
-                                                                    g.refresh_oauth_snapshot();
-                                                                    let msg = g
-                                                                        .language
-                                                                        .tr()
-                                                                        .toast_oauth_approved;
-                                                                    g.show_toast(msg);
-                                                                    drop(g);
-                                                                    cx.notify();
-                                                                },
-                                                            ))
-                                                            .child(
-                                                                div()
-                                                                    .text_size(px(14.0))
-                                                                    .font_weight(FontWeight::BOLD)
-                                                                    .text_color(
-                                                                        approve_fg.to_hsla(),
-                                                                    )
-                                                                    .child(tr.airlock_approve),
-                                                            ),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.5))
-                                                    .text_color(
-                                                        if security_mode == SecurityMode::Full {
-                                                            countdown_amber.to_hsla()
-                                                        } else {
-                                                            Color::hex(0x687c70).to_hsla()
-                                                        },
-                                                    )
-                                                    .child(if security_mode == SecurityMode::Full {
-                                                        tr.airlock_full_mode_notice
+                                                                .child(tr.airlock_reject),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("airlock-approve-btn")
+                                                        .flex_grow()
+                                                        .flex_basis(px(72.0))
+                                                        .h(px(48.0))
+                                                        .rounded(px(14.0))
+                                                        .bg(approve_mint)
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .cursor_pointer()
+                                                        .hover(move |s| s.bg(approve_hover))
+                                                        .active(|s| s.bg(Color::hex(0xbfdfba)))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                let mut g = this
+                                                                    .app
+                                                                    .lock()
+                                                                    .expect("app lock");
+                                                                g.inspecting_consent_nonce = None;
+                                                                if let Some(ref svc) = g.oauth {
+                                                                    svc.approve_pending_consent(
+                                                                        &nonce_approve,
+                                                                    );
+                                                                }
+                                                                g.refresh_oauth_snapshot();
+                                                                let msg = g
+                                                                    .language
+                                                                    .tr()
+                                                                    .toast_oauth_approved;
+                                                                g.show_toast(msg);
+                                                                drop(g);
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(14.0))
+                                                                .font_weight(FontWeight::BOLD)
+                                                                .text_color(approve_fg.to_hsla())
+                                                                .child(tr.airlock_approve),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(
+                                                    if security_mode == SecurityMode::Full {
+                                                        countdown_amber.to_hsla()
                                                     } else {
-                                                        tr.airlock_safe_notice
-                                                    }),
-                                            ),
-                                    ),
-                            ),
-                    ),
-            );
+                                                        Color::hex(0x687c70).to_hsla()
+                                                    },
+                                                )
+                                                .child(if security_mode == SecurityMode::Full {
+                                                    tr.airlock_full_mode_notice
+                                                } else {
+                                                    tr.airlock_safe_notice
+                                                }),
+                                        ),
+                                ),
+                        ),
+                ),
+        );
 
         Some(root.into_any_element())
     }
@@ -1499,10 +1491,12 @@ impl WaldoGuiView {
                                                     div()
                                                         .text_size(px(12.0))
                                                         .text_color(sub_fg.to_hsla())
-                                                        .child(lang.fmt_pending_banner_wide_suffix(
-                                                            mode_label,
-                                                            pending.remaining_secs,
-                                                        )),
+                                                        .child(
+                                                            lang.fmt_pending_banner_wide_suffix(
+                                                                mode_label,
+                                                                pending.remaining_secs,
+                                                            ),
+                                                        ),
                                                 ),
                                         ),
                                 ),
@@ -2102,8 +2096,14 @@ impl WaldoGuiView {
                     cx.notify();
                 }))
                 .child(if is_in_progress {
-                    spinning_icon("top-update-pill-spin", true, IconName::Refresh.path(), 12.5, fg)
-                        .into_any_element()
+                    spinning_icon(
+                        "top-update-pill-spin",
+                        true,
+                        IconName::Refresh.path(),
+                        12.5,
+                        fg,
+                    )
+                    .into_any_element()
                 } else {
                     svg_icon(IconName::Refresh, 12.5, fg).into_any_element()
                 })
@@ -2128,9 +2128,18 @@ impl WaldoGuiView {
         t: &Theme,
         pulse: Option<f32>,
         inner_corners: Corners<Pixels>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (lang, active_tab, pending_count, nodes_airlock_count, settings_badge, server_status, bind) = {
+        let (
+            lang,
+            active_tab,
+            pending_count,
+            nodes_airlock_count,
+            settings_badge,
+            server_status,
+            bind,
+        ) = {
             let g = self.app.lock().expect("app lock");
             let pending = g
                 .oauth_snapshot
@@ -2255,6 +2264,18 @@ impl WaldoGuiView {
             ServerStatus::Stopped => tr.sidebar_paused,
         };
 
+        let macos_traffic_inset =
+            macos_traffic_light_inset_active(cfg!(target_os = "macos"), window.is_fullscreen());
+        let sidebar_pt = if macos_traffic_inset {
+            2.0
+        } else if cfg!(target_os = "windows") {
+            8.0
+        } else {
+            12.0
+        };
+        let brand_pb = if macos_traffic_inset { 10.0 } else { 14.0 };
+        let brand_logo_side = if macos_traffic_inset { 34.0 } else { 36.0 };
+
         div()
             .h_full()
             .flex_none()
@@ -2263,134 +2284,161 @@ impl WaldoGuiView {
                 div()
                     .w(px(SIDEBAR_WIDTH as f32))
                     .h_full()
-                    .px(px(14.0))
-                    .pt(px(12.0))
-                    .pb(px(18.0))
-                    .gap(px(8.0))
                     .rounded_tl(inner_corners.top_left)
                     .rounded_bl(inner_corners.bottom_left)
                     .bg(nav_bg)
                     .flex()
                     .flex_col()
-                    // Draggable Brand Lockup
+                    // Dedicated 44px macOS Traffic-Light Header Zone (1:1 aligned with `wide-top-chrome`)
+                    .when(macos_traffic_inset, |col| {
+                        col.child(
+                            div()
+                                .id("sidebar-macos-traffic-drag")
+                                .w_full()
+                                .h(px(UNIFIED_HEADER_HEIGHT))
+                                .flex_none()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    |ev: &MouseDownEvent, window, _| {
+                                        handle_custom_titlebar_mouse_down(ev, window);
+                                    },
+                                ),
+                        )
+                    })
                     .child(
                         div()
-                            .id("sidebar-brand-drag")
                             .w_full()
-                            .pl(px(6.0))
-                            .pr(px(2.0))
-                            .pt(px(4.0))
-                            .pb(px(14.0))
-                            .gap(px(11.0))
+                            .flex_1()
+                            .min_h_0()
+                            .px(px(14.0))
+                            .pt(px(sidebar_pt))
+                            .pb(px(18.0))
+                            .gap(px(8.0))
                             .flex()
-                            .items_center()
-                            .on_mouse_down(MouseButton::Left, |ev: &MouseDownEvent, window, _| {
-                                if ev.click_count >= 2 {
-                                    window.zoom_window();
-                                } else {
-                                    window.start_window_move();
-                                }
-                            })
-                            .child(render_waldo_logo(36.0))
+                            .flex_col()
+                            // Draggable Brand Lockup
                             .child(
                                 div()
+                                    .id("sidebar-brand-drag")
+                                    .w_full()
+                                    .pl(px(6.0))
+                                    .pr(px(2.0))
+                                    .pt(px(4.0))
+                                    .pb(px(brand_pb))
+                                    .gap(px(11.0))
                                     .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .min_w_0()
+                                    .items_center()
+                                    .when(!cfg!(target_os = "windows"), |d| {
+                                        d.on_mouse_down(
+                                            MouseButton::Left,
+                                            |ev: &MouseDownEvent, window, _| {
+                                                handle_custom_titlebar_mouse_down(ev, window);
+                                            },
+                                        )
+                                    })
+                                    .child(render_waldo_logo(brand_logo_side))
                                     .child(
                                         div()
-                                            .text_size(px(16.5))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(t.text.to_hsla())
-                                            .whitespace_nowrap()
-                                            .child("Waldo"),
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_size(px(16.5))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(t.text.to_hsla())
+                                                    .whitespace_nowrap()
+                                                    .child("Waldo"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family("monospace")
+                                                    .text_size(px(9.5))
+                                                    .text_color(t.muted.to_hsla())
+                                                    .whitespace_nowrap()
+                                                    .child("LOCAL MCP GATEWAY"),
+                                            ),
+                                    ),
+                            )
+                            // Uppercase Group Eyebrow
+                            .child(
+                                div()
+                                    .w_full()
+                                    .px(px(8.0))
+                                    .pb(px(4.0))
+                                    .font_family("monospace")
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(
+                                        theme_color(t, Color::hex(0x748175), Color::hex(0x63747d))
+                                            .to_hsla(),
+                                    )
+                                    .child("WORKSPACE"),
+                            )
+                            // 6 Gliding Navigation Items
+                            .child(render_sidebar_nav_track(t, active_nav_idx, nav_items))
+                            .child(div().flex_1())
+                            // Bottom Server Status Card
+                            .child(
+                                div()
+                                    .w_full()
+                                    .px(px(14.0))
+                                    .py(px(12.0))
+                                    .gap(px(6.0))
+                                    .rounded(px(12.0))
+                                    .bg(status_card_bg)
+                                    .border_1()
+                                    .border_color(status_card_border.to_hsla())
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .gap(px(8.0))
+                                            .flex()
+                                            .items_center()
+                                            .child(render_status_dot(dot_color, pulse, is_running))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(t.text.to_hsla())
+                                                    .truncate()
+                                                    .child(status_label),
+                                            ),
                                     )
                                     .child(
                                         div()
+                                            .w_full()
+                                            .pl(px(16.0))
                                             .font_family("monospace")
-                                            .text_size(px(9.5))
+                                            .text_size(px(11.5))
                                             .text_color(t.muted.to_hsla())
-                                            .whitespace_nowrap()
-                                            .child("LOCAL MCP GATEWAY"),
-                                    ),
-                            ),
-                    )
-                    // Uppercase Group Eyebrow
-                    .child(
-                        div()
-                            .w_full()
-                            .px(px(8.0))
-                            .pb(px(4.0))
-                            .font_family("monospace")
-                            .text_size(px(10.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(
-                                theme_color(t, Color::hex(0x748175), Color::hex(0x63747d))
-                                    .to_hsla(),
-                            )
-                            .child("WORKSPACE"),
-                    )
-                    // 5 Gliding Navigation Items
-                    .child(render_sidebar_nav_track(t, active_nav_idx, nav_items))
-                    .child(div().flex_1())
-                    // Bottom Server Status Card
-                    .child(
-                        div()
-                            .w_full()
-                            .px(px(14.0))
-                            .py(px(12.0))
-                            .gap(px(6.0))
-                            .rounded(px(12.0))
-                            .bg(status_card_bg)
-                            .border_1()
-                            .border_color(status_card_border.to_hsla())
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .w_full()
-                                    .gap(px(8.0))
-                                    .flex()
-                                    .items_center()
-                                    .child(render_status_dot(dot_color, pulse, is_running))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(t.text.to_hsla())
                                             .truncate()
-                                            .child(status_label),
+                                            .child(bind),
                                     ),
                             )
+                            // Version Footer
                             .child(
                                 div()
                                     .w_full()
-                                    .pl(px(16.0))
+                                    .px(px(6.0))
+                                    .pt(px(6.0))
                                     .font_family("monospace")
-                                    .text_size(px(11.5))
-                                    .text_color(t.muted.to_hsla())
-                                    .truncate()
-                                    .child(bind),
+                                    .text_size(px(9.5))
+                                    .text_color(
+                                        theme_color(t, Color::hex(0x7c887d), Color::hex(0x566670))
+                                            .to_hsla(),
+                                    )
+                                    .child(format!("WALDO {}", env!("CARGO_PKG_VERSION"))),
                             ),
-                    )
-                    // Version Footer
-                    .child(
-                        div()
-                            .w_full()
-                            .px(px(6.0))
-                            .pt(px(6.0))
-                            .font_family("monospace")
-                            .text_size(px(9.5))
-                            .text_color(
-                                theme_color(t, Color::hex(0x7c887d), Color::hex(0x566670))
-                                    .to_hsla(),
-                            )
-                            .child(format!("WALDO {}", env!("CARGO_PKG_VERSION"))),
                     ),
             )
-            // 1px Right Vertical Sidebar Divider
-            .child(div().w(px(1.0)).h_full().bg(nav_divider))
+            // 1px Right Vertical Sidebar Divider (on Windows, the inset workspace sheet renders its own L-border)
+            .when(!cfg!(target_os = "windows"), |row| {
+                row.child(div().w(px(1.0)).h_full().bg(nav_divider))
+            })
     }
 
     fn render_wide_top_chrome(
@@ -2433,6 +2481,8 @@ impl WaldoGuiView {
         let muted = t.secondary;
         let focused = window.is_window_active();
         let maximized = window.is_maximized() || window.is_fullscreen();
+        let show_custom_controls = uses_custom_window_controls(window);
+        let wide_pr = if show_custom_controls { 9.0 } else { 28.0 };
 
         div()
             .w_full()
@@ -2443,19 +2493,17 @@ impl WaldoGuiView {
                 div()
                     .id("wide-top-chrome")
                     .w_full()
-                    .h(px(44.0))
+                    .h(px(UNIFIED_HEADER_HEIGHT))
                     .pl(px(28.0))
-                    .pr(px(9.0))
+                    .pr(px(wide_pr))
                     .gap(px(12.0))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .on_mouse_down(MouseButton::Left, |ev: &MouseDownEvent, window, _| {
-                        if ev.click_count >= 2 {
-                            window.zoom_window();
-                        } else {
-                            window.start_window_move();
-                        }
+                    .when(!cfg!(target_os = "windows"), |d| {
+                        d.on_mouse_down(MouseButton::Left, |ev: &MouseDownEvent, window, _| {
+                            handle_custom_titlebar_mouse_down(ev, window);
+                        })
                     })
                     .child(
                         div()
@@ -2520,11 +2568,7 @@ impl WaldoGuiView {
                                             .flex()
                                             .items_center()
                                             .gap(px(7.0))
-                                            .child(svg_icon(
-                                                IconName::Search,
-                                                13.0,
-                                                t.muted,
-                                            ))
+                                            .child(svg_icon(IconName::Search, 13.0, t.muted))
                                             .child(
                                                 div()
                                                     .text_size(px(12.0))
@@ -2543,11 +2587,7 @@ impl WaldoGuiView {
                                             .border_color(kbd_border.to_hsla())
                                             .flex()
                                             .items_center()
-                                            .child(svg_icon(
-                                                IconName::CmdClover,
-                                                9.0,
-                                                t.muted,
-                                            ))
+                                            .child(svg_icon(IconName::CmdClover, 9.0, t.muted))
                                             .child(
                                                 div()
                                                     .font_family("monospace")
@@ -2622,23 +2662,25 @@ impl WaldoGuiView {
                                         t.muted,
                                     )),
                             )
-                            .child(
-                                div()
-                                    .px(px(3.0))
-                                    .flex()
-                                    .items_center()
-                                    .child(div().w(px(1.0)).h(px(16.0)).bg(divider_c)),
-                            )
-                            .child(render_window_controls(
-                                t,
-                                WindowChromeTone::Standard,
-                                lang,
-                                focused,
-                                maximized,
-                                cx.listener(|this, _, window, cx| {
-                                    this.handle_window_close_request(window, cx);
-                                }),
-                            )),
+                            .when(show_custom_controls, |row| {
+                                row.child(
+                                    div()
+                                        .px(px(3.0))
+                                        .flex()
+                                        .items_center()
+                                        .child(div().w(px(1.0)).h(px(16.0)).bg(divider_c)),
+                                )
+                                .child(render_window_controls(
+                                    t,
+                                    WindowChromeTone::Standard,
+                                    lang,
+                                    focused,
+                                    maximized,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.handle_window_close_request(window, cx);
+                                    }),
+                                ))
+                            }),
                     ),
             )
             .child(div().w_full().h(px(1.0)).bg(hairline))
@@ -2694,12 +2736,20 @@ impl WaldoGuiView {
     fn render_compact_top_chrome(
         &self,
         t: &Theme,
+        pulse: Option<f32>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (lang, is_dark, active_tab) = {
+        let (lang, is_dark, active_tab, server_status, bind, security_mode) = {
             let g = self.app.lock().expect("app lock");
-            (g.language, g.is_dark, g.active_tab)
+            (
+                g.language,
+                g.is_dark,
+                g.active_tab,
+                g.server_status.clone(),
+                g.config.server.bind.clone(),
+                g.config.security.mode,
+            )
         };
         let hairline = theme_color(t, Color::hex(0xe3e8de), Color::hex(0x202a32));
         let divider_c = theme_color(t, Color::hex(0xd4dcd0), Color::hex(0x28353e));
@@ -2711,6 +2761,132 @@ impl WaldoGuiView {
         let muted = t.secondary;
         let focused = window.is_window_active();
         let maximized = window.is_maximized() || window.is_fullscreen();
+        let show_custom_controls = uses_custom_window_controls(window);
+        let macos_traffic_inset =
+            macos_traffic_light_inset_active(cfg!(target_os = "macos"), window.is_fullscreen());
+        let compact_h = if show_custom_controls {
+            50.0
+        } else {
+            UNIFIED_HEADER_HEIGHT
+        };
+        let compact_pl = if macos_traffic_inset {
+            MACOS_TRAFFIC_LIGHT_CLEARANCE_X + 2.0
+        } else if cfg!(target_os = "windows") {
+            22.0
+        } else {
+            18.0
+        };
+        let compact_pr = if show_custom_controls {
+            9.0
+        } else if cfg!(target_os = "windows") {
+            22.0
+        } else {
+            18.0
+        };
+        let compact_logo_side = if cfg!(target_os = "macos") {
+            28.0
+        } else {
+            32.0
+        };
+
+        let left_lead: AnyElement = if cfg!(target_os = "windows") {
+            // On Windows, the native DWM titlebar directly above already renders `[Waldo Icon] Waldo`;
+            // surface the live server endpoint + security mode pill instead of repeating the title twice.
+            let bind_label = match server_status {
+                ServerStatus::Running { .. } => bind,
+                ServerStatus::Error(_) => lang.fmt_top_bind_status(&bind, true),
+                ServerStatus::Stopped => lang.fmt_top_bind_status(&bind, false),
+            };
+            let mode_label = lang.mode_short(security_mode);
+            let is_running_top = matches!(server_status, ServerStatus::Running { .. });
+            let dot_color = match server_status {
+                ServerStatus::Running { .. } => t.success,
+                ServerStatus::Error(_) => t.warning,
+                ServerStatus::Stopped => t.muted,
+            };
+            div()
+                .id("compact-brand-home")
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .min_w_0()
+                .when(active_tab != NavTab::Status, |d| {
+                    d.cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.app.lock().expect("app lock").active_tab = NavTab::Status;
+                            cx.notify();
+                        }))
+                })
+                .child(render_status_dot(dot_color, pulse, is_running_top))
+                .child(
+                    div()
+                        .font_family("monospace")
+                        .text_size(px(11.5))
+                        .text_color(t.muted.to_hsla())
+                        .truncate()
+                        .child(bind_label),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(t.muted.alpha(0.55).to_hsla())
+                        .child("·"),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text.alpha(0.82).to_hsla())
+                        .whitespace_nowrap()
+                        .child(mode_label),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .id("compact-brand-home")
+                .flex()
+                .items_center()
+                .gap(px(9.0))
+                .when(active_tab != NavTab::Status, |d| {
+                    d.cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.app.lock().expect("app lock").active_tab = NavTab::Status;
+                            cx.notify();
+                        }))
+                })
+                .child(render_waldo_logo(compact_logo_side))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .child(
+                            div()
+                                .text_size(px(if cfg!(target_os = "macos") {
+                                    14.5
+                                } else {
+                                    15.5
+                                }))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(t.text.to_hsla())
+                                .child("Waldo"),
+                        )
+                        .child(
+                            div()
+                                .font_family("monospace")
+                                .text_size(px(8.8))
+                                .text_color(t.muted.to_hsla())
+                                .child("LOCAL GATEWAY"),
+                        ),
+                )
+                .into_any_element()
+        };
 
         div()
             .w_full()
@@ -2721,59 +2897,19 @@ impl WaldoGuiView {
                 div()
                     .id("compact-top-chrome")
                     .w_full()
-                    .h(px(50.0))
-                    .pl(px(18.0))
-                    .pr(px(9.0))
+                    .h(px(compact_h))
+                    .pl(px(compact_pl))
+                    .pr(px(compact_pr))
                     .gap(px(10.0))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .on_mouse_down(MouseButton::Left, |ev: &MouseDownEvent, window, _| {
-                        if ev.click_count >= 2 {
-                            window.zoom_window();
-                        } else {
-                            window.start_window_move();
-                        }
+                    .when(!cfg!(target_os = "windows"), |d| {
+                        d.on_mouse_down(MouseButton::Left, |ev: &MouseDownEvent, window, _| {
+                            handle_custom_titlebar_mouse_down(ev, window);
+                        })
                     })
-                    .child(
-                        div()
-                            .id("compact-brand-home")
-                            .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .when(active_tab != NavTab::Status, |d| {
-                                d.cursor_pointer()
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.app.lock().expect("app lock").active_tab =
-                                            NavTab::Status;
-                                        cx.notify();
-                                    }))
-                            })
-                            .child(render_waldo_logo(32.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(1.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(15.5))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(t.text.to_hsla())
-                                            .child("Waldo"),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family("monospace")
-                                            .text_size(px(9.0))
-                                            .text_color(t.muted.to_hsla())
-                                            .child("LOCAL GATEWAY"),
-                                    ),
-                            ),
-                    )
+                    .child(left_lead)
                     .child(
                         div()
                             .flex()
@@ -2824,8 +2960,7 @@ impl WaldoGuiView {
                                     .rounded(px(15.0))
                                     .bg(moon_bg)
                                     .when(t.is_dark(), |d| {
-                                        d.border_1()
-                                            .border_color(Color::hex(0x334b3f).to_hsla())
+                                        d.border_1().border_color(Color::hex(0x334b3f).to_hsla())
                                     })
                                     .flex()
                                     .items_center()
@@ -2849,23 +2984,25 @@ impl WaldoGuiView {
                                         Color::hex(0xebf3ed),
                                     )),
                             )
-                            .child(
-                                div()
-                                    .px(px(3.0))
-                                    .flex()
-                                    .items_center()
-                                    .child(div().w(px(1.0)).h(px(16.0)).bg(divider_c)),
-                            )
-                            .child(render_window_controls(
-                                t,
-                                WindowChromeTone::Standard,
-                                lang,
-                                focused,
-                                maximized,
-                                cx.listener(|this, _, window, cx| {
-                                    this.handle_window_close_request(window, cx);
-                                }),
-                            )),
+                            .when(show_custom_controls, |row| {
+                                row.child(
+                                    div()
+                                        .px(px(3.0))
+                                        .flex()
+                                        .items_center()
+                                        .child(div().w(px(1.0)).h(px(16.0)).bg(divider_c)),
+                                )
+                                .child(render_window_controls(
+                                    t,
+                                    WindowChromeTone::Standard,
+                                    lang,
+                                    focused,
+                                    maximized,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.handle_window_close_request(window, cx);
+                                    }),
+                                ))
+                            }),
                     ),
             )
             .child(div().w_full().h(px(1.0)).bg(hairline))
@@ -3310,13 +3447,11 @@ impl WaldoGuiView {
             )
             // 4-Column Typographic Metrics Strip
             .child(
-                div()
-                    .w_full()
-                    .pt(px(4.0))
-                    .flex()
-                    .items_center()
-                    .children(metrics.into_iter().enumerate().flat_map(
-                        |(idx, (val, label, warn_hi))| {
+                div().w_full().pt(px(4.0)).flex().items_center().children(
+                    metrics
+                        .into_iter()
+                        .enumerate()
+                        .flat_map(|(idx, (val, label, warn_hi))| {
                             let mut els: Vec<AnyElement> = Vec::with_capacity(2);
                             if idx > 0 {
                                 els.push(
@@ -3361,8 +3496,8 @@ impl WaldoGuiView {
                                     .into_any_element(),
                             );
                             els
-                        },
-                    )),
+                        }),
+                ),
             );
 
         div()
@@ -3370,7 +3505,9 @@ impl WaldoGuiView {
             .flex()
             .flex_col()
             .gap(px(16.0))
-            .child(render_hero_surface_with_glow(t, glow_time, is_running, 16.0, hero_body))
+            .child(render_hero_surface_with_glow(
+                t, glow_time, is_running, 16.0, hero_body,
+            ))
             .child(
                 div()
                     .w_full()
@@ -3604,171 +3741,174 @@ impl WaldoGuiView {
         let total_clients = snapshot.as_ref().map(|s| s.clients.len()).unwrap_or(0);
         let link_label = lang.fmt_all_clients_link(total_clients);
 
-        let body: AnyElement = match snapshot {
-            None => div()
-                .w_full()
-                .py(px(18.0))
-                .gap(px(5.0))
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.text.to_hsla())
-                        .child(tr.oauth_not_enabled_title),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(t.muted.to_hsla())
-                        .child(tr.oauth_not_enabled_desc),
-                )
-                .into_any_element(),
-            Some(ref snap) if snap.clients.is_empty() => div()
-                .w_full()
-                .py(px(18.0))
-                .gap(px(5.0))
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.text.to_hsla())
-                        .child(tr.no_clients_title),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(t.muted.to_hsla())
-                        .child(tr.no_clients_desc),
-                )
-                .into_any_element(),
-            Some(ref snap) => {
-                let row_divider = theme_color(t, Color::hex(0xe9ece4), Color::hex(0x232d35));
-                div()
+        let body: AnyElement =
+            match snapshot {
+                None => div()
                     .w_full()
-                    .gap(px(16.0))
+                    .py(px(18.0))
+                    .gap(px(5.0))
                     .flex()
                     .flex_col()
-                    .children(snap.clients.iter().take(2).enumerate().flat_map(
-                        |(idx, client)| {
-                            let mut els: Vec<AnyElement> = Vec::with_capacity(2);
-                            if idx > 0 {
-                                els.push(
-                                    div().w_full().h(px(1.0)).bg(row_divider).into_any_element(),
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text.to_hsla())
+                            .child(tr.oauth_not_enabled_title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(t.muted.to_hsla())
+                            .child(tr.oauth_not_enabled_desc),
+                    )
+                    .into_any_element(),
+                Some(ref snap) if snap.clients.is_empty() => div()
+                    .w_full()
+                    .py(px(18.0))
+                    .gap(px(5.0))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text.to_hsla())
+                            .child(tr.no_clients_title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(t.muted.to_hsla())
+                            .child(tr.no_clients_desc),
+                    )
+                    .into_any_element(),
+                Some(ref snap) => {
+                    let row_divider = theme_color(t, Color::hex(0xe9ece4), Color::hex(0x232d35));
+                    div()
+                        .w_full()
+                        .gap(px(16.0))
+                        .flex()
+                        .flex_col()
+                        .children(snap.clients.iter().take(2).enumerate().flat_map(
+                            |(idx, client)| {
+                                let mut els: Vec<AnyElement> = Vec::with_capacity(2);
+                                if idx > 0 {
+                                    els.push(
+                                        div()
+                                            .w_full()
+                                            .h(px(1.0))
+                                            .bg(row_divider)
+                                            .into_any_element(),
+                                    );
+                                }
+                                let client_access: Vec<_> = snap
+                                    .access_tokens
+                                    .iter()
+                                    .filter(|tok| tok.client_id == client.client_id)
+                                    .collect();
+                                let active = client_access.len();
+                                let refresh = snap
+                                    .refresh_tokens
+                                    .iter()
+                                    .filter(|tok| tok.client_id == client.client_id)
+                                    .count();
+                                let monogram = client_monogram_char(&client.client_id);
+                                let detail = lang.fmt_overview_client_token_line(
+                                    active,
+                                    refresh,
+                                    client_access.first().map(|tok| tok.remaining_secs),
                                 );
-                            }
-                            let client_access: Vec<_> = snap
-                                .access_tokens
-                                .iter()
-                                .filter(|tok| tok.client_id == client.client_id)
-                                .collect();
-                            let active = client_access.len();
-                            let refresh = snap
-                                .refresh_tokens
-                                .iter()
-                                .filter(|tok| tok.client_id == client.client_id)
-                                .count();
-                            let monogram = client_monogram_char(&client.client_id);
-                            let detail = lang.fmt_overview_client_token_line(
-                                active,
-                                refresh,
-                                client_access.first().map(|tok| tok.remaining_secs),
-                            );
-                            let (dot_c, label, text_c) = if active > 0 {
-                                (t.success, tr.status_connected, link_color)
-                            } else {
-                                (t.muted, tr.status_idle, t.muted)
-                            };
+                                let (dot_c, label, text_c) = if active > 0 {
+                                    (t.success, tr.status_connected, link_color)
+                                } else {
+                                    (t.muted, tr.status_idle, t.muted)
+                                };
 
-                            els.push(
-                                div()
-                                    .w_full()
-                                    .gap(px(12.0))
-                                    .flex()
-                                    .justify_between()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(12.0))
-                                            .child(
-                                                div()
-                                                    .w(px(36.0))
-                                                    .h(px(36.0))
-                                                    .flex_none()
-                                                    .rounded(px(10.0))
-                                                    .bg(avatar_bg)
-                                                    .border_1()
-                                                    .border_color(avatar_border.to_hsla())
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .text_size(px(13.5))
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(t.text.to_hsla())
-                                                    .child(monogram),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(3.0))
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(13.5))
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(t.text.to_hsla())
-                                                            .truncate()
-                                                            .child(client.client_id.clone()),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(11.5))
-                                                            .text_color(
-                                                                t.muted.to_hsla(),
-                                                            )
-                                                            .truncate()
-                                                            .child(detail),
-                                                    ),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .child(
-                                                div()
-                                                    .w(px(6.0))
-                                                    .h(px(6.0))
-                                                    .rounded_full()
-                                                    .bg(dot_c),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.0))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(text_c.to_hsla())
-                                                    .child(label),
-                                            ),
-                                    )
-                                    .into_any_element(),
-                            );
-                            els
-                        },
-                    ))
-                    .into_any_element()
-            }
-        };
+                                els.push(
+                                    div()
+                                        .w_full()
+                                        .gap(px(12.0))
+                                        .flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(12.0))
+                                                .child(
+                                                    div()
+                                                        .w(px(36.0))
+                                                        .h(px(36.0))
+                                                        .flex_none()
+                                                        .rounded(px(10.0))
+                                                        .bg(avatar_bg)
+                                                        .border_1()
+                                                        .border_color(avatar_border.to_hsla())
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_size(px(13.5))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(t.text.to_hsla())
+                                                        .child(monogram),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(3.0))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(13.5))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(t.text.to_hsla())
+                                                                .truncate()
+                                                                .child(client.client_id.clone()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.5))
+                                                                .text_color(t.muted.to_hsla())
+                                                                .truncate()
+                                                                .child(detail),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .w(px(6.0))
+                                                        .h(px(6.0))
+                                                        .rounded_full()
+                                                        .bg(dot_c),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(text_c.to_hsla())
+                                                        .child(label),
+                                                ),
+                                        )
+                                        .into_any_element(),
+                                );
+                                els
+                            },
+                        ))
+                        .into_any_element()
+                }
+            };
 
         surface_card_stretch(
             t,
@@ -3809,7 +3949,11 @@ impl WaldoGuiView {
         )
     }
 
-    fn render_wide_activity_table_card(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_wide_activity_table_card(
+        &self,
+        t: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let (lang, top_rows) = {
             let g = self.app.lock().expect("app lock");
             let rows: Vec<_> = g
@@ -3935,15 +4079,7 @@ impl WaldoGuiView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (
-            lang,
-            server_status,
-            endpoint,
-            connected,
-            current_mode,
-            top_logs,
-            copied_active,
-        ) = {
+        let (lang, server_status, endpoint, connected, current_mode, top_logs, copied_active) = {
             let mut g = self.app.lock().expect("app lock");
             let copied = g.check_endpoint_copy_feedback();
             let top: Vec<_> = g.logs.iter().take(3).cloned().collect();
@@ -4280,7 +4416,9 @@ impl WaldoGuiView {
                     ),
             )
             // Hero Card
-            .child(render_hero_surface_with_glow(t, glow_time, is_running, 22.0, hero_body))
+            .child(render_hero_surface_with_glow(
+                t, glow_time, is_running, 22.0, hero_body,
+            ))
             // Security Permissions Card
             .child(surface_card(
                 t,
@@ -4457,7 +4595,9 @@ impl WaldoGuiView {
                 .render_wide_status_view(t, pulse, window, cx)
                 .into_any_element(),
             NavTab::Workspaces => self.render_workspaces_view(t, true, cx).into_any_element(),
-            NavTab::Nodes => self.render_nodes_view(t, true, cx).into_any_element(),
+            NavTab::Nodes => self
+                .render_nodes_view(t, pulse, true, cx)
+                .into_any_element(),
             NavTab::Logs => self.render_logs_view(t, true, cx).into_any_element(),
             NavTab::OAuth => self.render_oauth_view(t, true, cx).into_any_element(),
             NavTab::Settings => self.render_settings_view(t, true, cx).into_any_element(),
@@ -4526,7 +4666,9 @@ impl WaldoGuiView {
                 .render_compact_status_view(t, pulse, window, cx)
                 .into_any_element(),
             NavTab::Workspaces => self.render_workspaces_view(t, false, cx).into_any_element(),
-            NavTab::Nodes => self.render_nodes_view(t, false, cx).into_any_element(),
+            NavTab::Nodes => self
+                .render_nodes_view(t, pulse, false, cx)
+                .into_any_element(),
             NavTab::Logs => self.render_logs_view(t, false, cx).into_any_element(),
             NavTab::OAuth => self.render_oauth_view(t, false, cx).into_any_element(),
             NavTab::Settings => self.render_settings_view(t, false, cx).into_any_element(),
@@ -4661,17 +4803,31 @@ impl Render for WaldoGuiView {
 
         let pulse = ambient_pulse_window(window, cx, self.pulse_origin, is_server_running);
         let canvas_bg = current_theme.background;
-        let frame_border =
-            theme_color(&current_theme, Color::hex(0xd9dfd4), Color::hex(0x27333c));
+        let nav_bg = theme_color(&current_theme, Color::hex(0xecefe7), Color::hex(0x14191f));
+        let nav_divider = theme_color(&current_theme, Color::hex(0xdce1d6), Color::hex(0x232b33));
+        let frame_border = theme_color(&current_theme, Color::hex(0xd9dfd4), Color::hex(0x27333c));
+        let client_decorated = matches!(
+            window.window_decorations(),
+            gpui::Decorations::Client { .. }
+        );
         let outer_corners = window_corner_radii(window, WINDOW_CORNER_RADIUS);
         let inner_corners = inner_window_corner_radii(window, WINDOW_CORNER_RADIUS);
+
+        sync_native_window_chrome(
+            window,
+            &mut self.native_chrome_sync,
+            current_theme.is_dark(),
+            if wide { nav_bg } else { canvas_bg },
+            current_theme.text,
+            frame_border,
+        );
 
         let main_layout = if wide {
             div()
                 .size_full()
                 .opacity(lerp(0.45, 1.0, console_t))
                 .flex()
-                .child(self.render_sidebar(&current_theme, pulse, inner_corners, cx))
+                .child(self.render_sidebar(&current_theme, pulse, inner_corners, window, cx))
                 .child(
                     div()
                         .flex_1()
@@ -4680,6 +4836,14 @@ impl Render for WaldoGuiView {
                         .h_full()
                         .flex()
                         .flex_col()
+                        .bg(canvas_bg)
+                        .when(cfg!(target_os = "windows"), |d| {
+                            d.rounded_tl(px(10.0))
+                                .overflow_hidden()
+                                .border_t_1()
+                                .border_l_1()
+                                .border_color(nav_divider.to_hsla())
+                        })
                         .child(self.render_wide_top_chrome(&current_theme, pulse, window, cx))
                         .child(self.render_wide_scroll(&current_theme, pulse, window, cx)),
                 )
@@ -4690,13 +4854,17 @@ impl Render for WaldoGuiView {
                 .opacity(lerp(0.45, 1.0, console_t))
                 .flex()
                 .flex_col()
-                .child(self.render_compact_top_chrome(&current_theme, window, cx))
+                .child(self.render_compact_top_chrome(&current_theme, pulse, window, cx))
                 .child(self.render_compact_scroll(&current_theme, pulse, window, cx))
                 .into_any_element()
         };
 
-        let modal_layer =
-            self.render_active_modal_layer(&current_theme, wide, inner_corners, cx);
+        let modal_layer = self.render_active_modal_layer(&current_theme, wide, inner_corners, cx);
+        let shell_bg = if cfg!(target_os = "windows") && wide {
+            nav_bg
+        } else {
+            canvas_bg
+        };
 
         let framed = apply_corners(
             div()
@@ -4704,14 +4872,13 @@ impl Render for WaldoGuiView {
                 .relative()
                 .flex()
                 .flex_col()
-                .bg(canvas_bg)
+                .bg(shell_bg)
                 .text_color(current_theme.text.to_hsla()),
             outer_corners,
         )
-        .when(!maximized, |d| {
-            d.overflow_hidden()
-                .border_1()
-                .border_color(frame_border.to_hsla())
+        .overflow_hidden()
+        .when(client_decorated && !maximized, |d| {
+            d.border_1().border_color(frame_border.to_hsla())
         })
         .child(main_layout)
         .child(modal_layer)
@@ -4818,8 +4985,14 @@ fn airlock_meta_row(
         )
         .child(
             div()
-                .when(mono, |d| d.font_family("monospace").text_size(px(13.0)).font_weight(FontWeight::MEDIUM))
-                .when(!mono, |d| d.text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD))
+                .when(mono, |d| {
+                    d.font_family("monospace")
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                })
+                .when(!mono, |d| {
+                    d.text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD)
+                })
                 .text_color(value_c.to_hsla())
                 .child(value.to_string()),
         )

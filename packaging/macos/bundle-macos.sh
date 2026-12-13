@@ -25,6 +25,10 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/waldo"
 chmod +x "$APP_DIR/Contents/MacOS/waldo"
 cp "packaging/macos/Info.plist" "$APP_DIR/Contents/Info.plist"
+MANIFEST_VERSION="$(awk -F' *= *' '/^\[package\]/{in_pkg=1; next} /^\[/{in_pkg=0} in_pkg && $1=="version"{gsub(/"/, "", $2); print $2; exit}' Cargo.toml)"
+if [[ -x /usr/libexec/PlistBuddy && -n "$MANIFEST_VERSION" ]]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $MANIFEST_VERSION" "$APP_DIR/Contents/Info.plist"
+fi
 cp "LICENSE" "$APP_DIR/Contents/Resources/LICENSE"
 mkdir -p "$APP_DIR/Contents/Resources/licenses"
 cp "licenses/gpui-input-APACHE-2.0.txt" "$APP_DIR/Contents/Resources/licenses/gpui-input-APACHE-2.0.txt"

@@ -14,7 +14,9 @@ use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 use waldo::audit::AuditLogger;
 use waldo::cluster::{
-    ActiveInviteInfo, ClusterManager, UpstreamPhase, crypto::NodeIdentity, extract_port_from_bind,
+    ActiveInviteInfo, ClusterManager, UpstreamPhase,
+    crypto::NodeIdentity,
+    extract_port_from_bind,
     protocol::{
         LocalAdminAirlockDecisionRequest, LocalAdminInviteRequest, LocalAdminKnockDecisionRequest,
         LocalAdminOAuthDecisionRequest, LocalAdminOAuthRevokeRequest,
@@ -22,9 +24,9 @@ use waldo::cluster::{
     },
 };
 use waldo::config::{
-    Config, InstanceLock, PersistedSecrets, SecurityMode, TransportMode, default_user_config_path,
-    load_or_bootstrap_user_config, load_readonly_user_config, secrets_path_for_config,
-    user_data_dir, write_private_file,
+    Config, DEFAULT_HTTP_PORT, InstanceLock, PersistedSecrets, SecurityMode, TransportMode,
+    default_user_config_path, load_or_bootstrap_user_config, load_readonly_user_config,
+    secrets_path_for_config, user_data_dir, write_private_file,
 };
 use waldo::file_queue::FileMutationQueue;
 use waldo::i18n::Language;
@@ -373,8 +375,18 @@ fn resolve_cli_config_and_secrets(
     }
 }
 
-fn main() -> Result<()> {
+fn main() {
+    configure_windows_gpui_defaults();
     attach_windows_parent_console_if_cli();
+    install_windows_gui_panic_hook();
+
+    if let Err(err) = try_main() {
+        report_fatal_startup_error(&err);
+        std::process::exit(1);
+    }
+}
+
+fn try_main() -> Result<()> {
     let cli = Cli::parse();
 
     if cli.has_gui {
@@ -443,8 +455,7 @@ fn main() -> Result<()> {
         Commands::Check { config } => {
             let (cfg, resolved_path, secrets, cfg_existed, secrets_existed) =
                 resolve_cli_config_and_secrets_readonly(config)?;
-            let _registry =
-                ToolRegistry::from_config(&cfg, Arc::new(FileMutationQueue::new()))?;
+            let _registry = ToolRegistry::from_config(&cfg, Arc::new(FileMutationQueue::new()))?;
             let workspaces = cfg.effective_workspaces();
             let enabled = cfg.effective_enabled_tools();
             let auth_status = match (
@@ -601,6 +612,7 @@ fn main() -> Result<()> {
             let (mut cfg, resolved_path, _secrets) = resolve_cli_config_and_secrets(config)?;
             cfg.server.transport = TransportMode::Http;
             apply_overrides(&mut cfg, None, bind, mode, roots, allow_unauthenticated);
+            let _ = cfg.recover_missing_workspaces_for_gui();
             cfg.validate()?;
             init_tracing(TransportMode::Http);
             waldo::gui::run_gui(cfg, Some(resolved_path))
@@ -799,8 +811,7 @@ async fn run_serve(cfg: Config, config_path: PathBuf, mut secrets: PersistedSecr
                         tokio::time::sleep(Duration::from_millis(250)).await;
                         while matches!(
                             cluster_rx.try_recv(),
-                            Ok(())
-                                | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
+                            Ok(()) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
                         ) {}
                         let next_workers = cluster_bg.export_trusted_workers();
                         let snap_secrets = {
@@ -880,7 +891,9 @@ async fn run_serve(cfg: Config, config_path: PathBuf, mut secrets: PersistedSecr
                                 while matches!(
                                     rx.try_recv(),
                                     Ok(())
-                                        | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
+                                        | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(
+                                            _
+                                        ))
                                 ) {}
 
                                 let snapshot = {
@@ -1230,7 +1243,10 @@ fn run_cli_node_command(action: NodeCommands) -> Result<()> {
                 .cloned()
                 .unwrap_or_default();
 
-            println!("Local Pending SAS Node Pairing Airlocks ({}):", airlocks.len());
+            println!(
+                "Local Pending SAS Node Pairing Airlocks ({}):",
+                airlocks.len()
+            );
             for item in &airlocks {
                 let gm = if item["grant_management_requested"].as_bool() == Some(true) {
                     " [REQUESTS MANAGER]"
@@ -1279,7 +1295,10 @@ fn run_cli_node_command(action: NodeCommands) -> Result<()> {
                     }
                 }
             }
-            println!("Pending Incoming LAN Pairing Invitations ({}):", knocks.len());
+            println!(
+                "Pending Incoming LAN Pairing Invitations ({}):",
+                knocks.len()
+            );
             for item in &knocks {
                 println!(
                     "  - knock_id={}  gateway='{}' from={} fp={} ({}s left)",
@@ -1314,7 +1333,10 @@ fn run_cli_node_command(action: NodeCommands) -> Result<()> {
                         },
                     })?),
                 )?;
-                println!("{}", resp["message"].as_str().unwrap_or("Approved remotely."));
+                println!(
+                    "{}",
+                    resp["message"].as_str().unwrap_or("Approved remotely.")
+                );
                 return Ok(());
             }
             let resp = call_local_admin_json(
@@ -1354,7 +1376,10 @@ fn run_cli_node_command(action: NodeCommands) -> Result<()> {
                         },
                     })?),
                 )?;
-                println!("{}", resp["message"].as_str().unwrap_or("Rejected remotely."));
+                println!(
+                    "{}",
+                    resp["message"].as_str().unwrap_or("Rejected remotely.")
+                );
                 return Ok(());
             }
             let _ = call_local_admin_json(
@@ -1411,7 +1436,10 @@ fn run_cli_node_command(action: NodeCommands) -> Result<()> {
                         },
                     })?),
                 )?;
-                println!("{}", resp["message"].as_str().unwrap_or("Revoked remotely."));
+                println!(
+                    "{}",
+                    resp["message"].as_str().unwrap_or("Revoked remotely.")
+                );
                 return Ok(());
             }
             // Try live daemon revocation first so active WebSocket tunnels close immediately
@@ -1434,8 +1462,8 @@ fn run_cli_node_command(action: NodeCommands) -> Result<()> {
             let mut revoked_ids_and_aliases: Vec<String> = Vec::new();
             let before_w = secrets.trusted_workers.len();
             secrets.trusted_workers.retain(|w| {
-                let matched =
-                    w.node_id.eq_ignore_ascii_case(&target) || w.alias.eq_ignore_ascii_case(&target);
+                let matched = w.node_id.eq_ignore_ascii_case(&target)
+                    || w.alias.eq_ignore_ascii_case(&target);
                 if matched {
                     revoked_ids_and_aliases.push(w.node_id.clone());
                     if !w.alias.is_empty() {
@@ -1589,7 +1617,10 @@ fn run_cli_oauth_command(action: OauthCommands) -> Result<()> {
                     action: RemoteAdminAction::ApproveOAuthConsent { target },
                 })?),
             )?;
-            println!("{}", resp["message"].as_str().unwrap_or("Approved remotely."));
+            println!(
+                "{}",
+                resp["message"].as_str().unwrap_or("Approved remotely.")
+            );
             Ok(())
         }
         OauthCommands::Reject {
@@ -1634,7 +1665,10 @@ fn run_cli_oauth_command(action: OauthCommands) -> Result<()> {
                     action: RemoteAdminAction::RejectOAuthConsent { target },
                 })?),
             )?;
-            println!("{}", resp["message"].as_str().unwrap_or("Rejected remotely."));
+            println!(
+                "{}",
+                resp["message"].as_str().unwrap_or("Rejected remotely.")
+            );
             Ok(())
         }
         OauthCommands::Clients { config } => {
@@ -1663,10 +1697,7 @@ fn run_cli_oauth_command(action: OauthCommands) -> Result<()> {
                 for hub in hubs {
                     let h_alias = hub["hub_alias"].as_str().unwrap_or("-");
                     let h_id = hub["upstream_id"].as_str().unwrap_or("-");
-                    let r_clients = hub["oauth_clients"]
-                        .as_array()
-                        .cloned()
-                        .unwrap_or_default();
+                    let r_clients = hub["oauth_clients"].as_array().cloned().unwrap_or_default();
                     println!(
                         "Remote Hub '{}' (--hub {}) OAuth 2.1 Clients ({}):",
                         h_alias,
@@ -1746,7 +1777,7 @@ fn resolve_local_admin_endpoint(explicit_config: Option<PathBuf>) -> Result<(Str
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(cfg.server.bind.as_str())
     };
-    let port = extract_port_from_bind(bind_addr).unwrap_or(8787);
+    let port = extract_port_from_bind(bind_addr).unwrap_or(DEFAULT_HTTP_PORT);
     let parsed_host_ip = bind_addr
         .trim()
         .rsplit_once(':')
@@ -1810,31 +1841,167 @@ fn call_local_admin_json(
 }
 
 #[cfg(all(windows, feature = "gui"))]
+fn configure_windows_gpui_defaults() {
+    // Waldo uses native Win32/DWM window chrome (`appears_transparent: false`, `Opaque` background)
+    // on Windows. Disabling GPUI's frameless DirectComposition path (`WS_EX_NOREDIRECTIONBITMAP` +
+    // `CreateSwapChainForComposition`) switches to standard DXGI `CreateSwapChainForHwnd`, keeping
+    // the Win32 non-client DWM titlebar redirection surface intact and ensuring reliable startup
+    // across physical GPUs, hybrid laptops, Remote Desktop (RDP), and virtual machines.
+    if std::env::var_os("GPUI_DISABLE_DIRECT_COMPOSITION").is_none() {
+        // SAFETY: Executed synchronously on the main thread at process start before any threads exist.
+        unsafe {
+            std::env::set_var("GPUI_DISABLE_DIRECT_COMPOSITION", "1");
+        }
+    }
+}
+
+#[cfg(not(all(windows, feature = "gui")))]
+fn configure_windows_gpui_defaults() {}
+
+#[cfg(all(windows, feature = "gui"))]
 fn attach_windows_parent_console_if_cli() {
     // When compiled with `windows_subsystem = "windows"`, double-clicking `waldo.exe` opens no
     // console window. If invoked from PowerShell/cmd with CLI flags (other than piped stdio MCP),
-    // re-attach to the parent console so `--help`, `check`, and logs display normally.
+    // re-attach to the parent console so `--help`, `check`, and logs display normally — while
+    // preserving any caller-redirected stdout/stderr pipes (`$out = & waldo.exe --version`).
     let args: Vec<String> = std::env::args().collect();
     if args.len() <= 1 {
         return;
     }
-    let is_stdio = args.iter().any(|a| a.eq_ignore_ascii_case("stdio"));
-    if is_stdio {
+    if args.iter().any(|a| a.eq_ignore_ascii_case("stdio")) {
         return;
     }
     const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+    const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6;
+    const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5;
+    const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4;
+    const FILE_TYPE_UNKNOWN: u32 = 0;
+
     unsafe extern "system" {
         fn AttachConsole(dw_process_id: u32) -> i32;
+        fn GetStdHandle(n_std_handle: u32) -> *mut core::ffi::c_void;
+        fn SetStdHandle(n_std_handle: u32, h_handle: *mut core::ffi::c_void) -> i32;
+        fn GetFileType(h_file: *mut core::ffi::c_void) -> u32;
     }
-    // SAFETY: `AttachConsole(ATTACH_PARENT_PROCESS)` is a standard Win32 kernel32 call with no
-    // pointer arguments; failure (return 0) is harmless when no parent console exists.
+
+    // SAFETY: Standard Win32 `kernel32` handle inspection & restoration around `AttachConsole`.
     unsafe {
-        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        let saved: [(u32, *mut core::ffi::c_void); 3] =
+            [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|slot| {
+                let h = GetStdHandle(slot);
+                let valid =
+                    !h.is_null() && (h as isize) != -1 && GetFileType(h) != FILE_TYPE_UNKNOWN;
+                (slot, if valid { h } else { core::ptr::null_mut() })
+            });
+        if AttachConsole(ATTACH_PARENT_PROCESS) != 0 {
+            for (slot, handle) in saved {
+                if !handle.is_null() {
+                    let _ = SetStdHandle(slot, handle);
+                }
+            }
+        }
     }
 }
 
 #[cfg(not(all(windows, feature = "gui")))]
 fn attach_windows_parent_console_if_cli() {}
+
+#[cfg(all(windows, feature = "gui"))]
+fn is_windows_gui_invocation_without_console() -> bool {
+    unsafe extern "system" {
+        fn GetConsoleWindow() -> *mut core::ffi::c_void;
+    }
+    // SAFETY: `GetConsoleWindow` takes no arguments and returns NULL when no console is attached.
+    let has_console = !unsafe { GetConsoleWindow() }.is_null();
+    if has_console {
+        return false;
+    }
+    let mut args = std::env::args();
+    let _ = args.next();
+    match args.next() {
+        None => true,
+        Some(first) => first.eq_ignore_ascii_case("gui"),
+    }
+}
+
+#[cfg(all(windows, feature = "gui"))]
+fn write_windows_startup_error_log(kind: &str, details: &str) -> PathBuf {
+    let log_dir = user_data_dir();
+    let _ = std::fs::create_dir_all(&log_dir);
+    let log_path = log_dir.join("startup-error.log");
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
+        let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%:z");
+        let _ = writeln!(
+            file,
+            "[{ts}] Waldo v{} ({kind})\n{details}\n",
+            env!("CARGO_PKG_VERSION")
+        );
+    }
+    log_path
+}
+
+#[cfg(all(windows, feature = "gui"))]
+fn show_windows_error_message_box(title: &str, body: &str) {
+    const MB_OK: u32 = 0x0000_0000;
+    const MB_ICONERROR: u32 = 0x0000_0010;
+    const MB_SETFOREGROUND: u32 = 0x0001_0000;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MessageBoxW(
+            hwnd: *mut core::ffi::c_void,
+            lp_text: *const u16,
+            lp_caption: *const u16,
+            u_type: u32,
+        ) -> i32;
+    }
+
+    let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let body_w: Vec<u16> = body.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: Null-terminated UTF-16 slices remain valid for the duration of `MessageBoxW`.
+    unsafe {
+        let _ = MessageBoxW(
+            core::ptr::null_mut(),
+            body_w.as_ptr(),
+            title_w.as_ptr(),
+            MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
+        );
+    }
+}
+
+#[cfg(all(windows, feature = "gui"))]
+fn install_windows_gui_panic_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        prev(info);
+        let msg = info.to_string();
+        let log_path = write_windows_startup_error_log("PANIC", &msg);
+        if is_windows_gui_invocation_without_console() {
+            let lang = Language::detect_env();
+            let body = lang.fmt_win_startup_panic_body(env!("CARGO_PKG_VERSION"), &msg, &log_path);
+            show_windows_error_message_box(lang.tr().win_startup_panic_title, &body);
+        }
+    }));
+}
+
+#[cfg(not(all(windows, feature = "gui")))]
+fn install_windows_gui_panic_hook() {}
+
+fn report_fatal_startup_error(err: &anyhow::Error) {
+    eprintln!("Error: {err:?}");
+    #[cfg(all(windows, feature = "gui"))]
+    if is_windows_gui_invocation_without_console() {
+        let details = format!("{err:#}");
+        let log_path = write_windows_startup_error_log("ERROR", &details);
+        let lang = Language::detect_env();
+        let body = lang.fmt_win_startup_error_body(env!("CARGO_PKG_VERSION"), &details, &log_path);
+        show_windows_error_message_box(lang.tr().win_startup_error_title, &body);
+    }
+}
 
 fn init_tracing(transport: TransportMode) {
     // Suppress harmless `sctk_adwaita::buttons` warnings when the user's Linux GTK/GNOME
@@ -1897,7 +2064,9 @@ fn find_installed_gui_binary() -> Option<PathBuf> {
 
     #[cfg(target_os = "macos")]
     {
-        candidates.push(PathBuf::from("/Applications/Waldo.app/Contents/MacOS/waldo"));
+        candidates.push(PathBuf::from(
+            "/Applications/Waldo.app/Contents/MacOS/waldo",
+        ));
         if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
             candidates.push(home.join("Applications/Waldo.app/Contents/MacOS/waldo"));
         }
@@ -2031,9 +2200,9 @@ fn run_cli_update(
             );
         }
         match lang {
-            Language::ZhCn => print!(
-                "发现新版本 Waldo v{target}，是否立即下载、校验 SHA-256 并安装？[y/N]: "
-            ),
+            Language::ZhCn => {
+                print!("发现新版本 Waldo v{target}，是否立即下载、校验 SHA-256 并安装？[y/N]: ")
+            }
             Language::EnUs => print!(
                 "Waldo v{target} is available. Download, verify SHA-256, and install now? [y/N]: "
             ),

@@ -2,18 +2,19 @@
 //! Enrollment Invite Ticket Modal, Join Upstream Gateway Modal, and Node Revoke Alert Dialog.
 
 use crate::cluster::{UpstreamPhase, protocol::RemoteAdminAction};
-use crate::config::{SecurityMode, TransportMode};
+use crate::config::{SecurityMode, TransportMode, WorkspaceProfile};
 use crate::gui::components::{
-    ButtonSize, ButtonVariant, ToggleBadgeTone, render_access_toggle_chip,
-    render_alert_dialog_overlay, render_hero_surface_with_glow, render_modal_overlay,
-    render_status_dot, render_toggle_option_card, surface_card, waldo_button,
+    ButtonSize, ButtonVariant, render_access_toggle_chip, render_alert_dialog_overlay,
+    render_hero_surface_with_glow, render_modal_overlay, render_pill_item,
+    render_sliding_pill_group, render_status_dot, surface_card, text_tooltip, waldo_button,
 };
 use crate::gui::icons::{IconName, svg_icon};
 use crate::gui::views::WaldoGuiView;
-use crate::gui::{ActiveDialog, JoinUpstreamForm, Theme, shorten_home_path, theme_color};
-use gpui::{
-    AnyElement, ClipboardItem, Corners, FontWeight, Pixels, div, prelude::*, px,
+use crate::gui::{
+    ActiveDialog, JoinUpstreamForm, NodesSubTab, ServerStatus, Theme, shorten_home_path,
+    theme_color,
 };
+use gpui::{AnyElement, ClipboardItem, Corners, FontWeight, Pixels, div, prelude::*, px};
 use perch_ui::Color;
 use std::path::Path;
 
@@ -21,18 +22,19 @@ impl WaldoGuiView {
     pub(crate) fn render_nodes_view(
         &mut self,
         t: &Theme,
+        pulse: Option<f32>,
         wide: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let (
             lang,
+            subtab,
+            server_status,
             snap,
             local_workspaces,
             registered_clients,
-            local_pending_oauth,
             transport_mode,
             expanded_set,
-            is_dark,
         ) = {
             let mut g = self.app.lock().expect("app lock");
             g.config.ensure_workspaces_populated();
@@ -41,33 +43,34 @@ impl WaldoGuiView {
                 .as_ref()
                 .map(|s| s.clients.iter().map(|c| c.client_id.clone()).collect())
                 .unwrap_or_default();
-            let pending_oauth = g
-                .oauth_snapshot
-                .as_ref()
-                .map(|s| s.pending_consents.clone())
-                .unwrap_or_default();
             (
                 g.language,
+                g.nodes_subtab,
+                g.server_status.clone(),
                 g.cluster_snapshot.clone(),
                 g.config.workspaces.clone(),
                 clients,
-                pending_oauth,
                 g.config.server.transport,
                 g.expanded_worker_nodes.clone(),
-                g.is_dark,
             )
         };
 
         let tr = lang.tr();
-        let radius = if wide { 15.0 } else { 20.0 };
+        let radius = if wide { 15.0 } else { 18.0 };
         let tunnel_url = self
             .app
             .lock()
             .expect("app lock")
             .cluster
             .default_gateway_tunnel_url();
+        let is_running = matches!(server_status, ServerStatus::Running { .. });
+        let is_mesh_active = is_running || !snap.upstreams.is_empty();
+        let glow_time = pulse.map(|_| self.pulse_origin.elapsed().as_secs_f32());
 
-        // 1. Optional Pending SAS Airlock Alert Banner
+        // =====================================================================
+        // 1. Priority Pending Approvals (Conditional, Zero Local OAuth Duplication)
+        // =====================================================================
+
         let airlock_banner: Option<AnyElement> = snap.pending_airlocks.first().map(|pending| {
             let pid = pending.pairing_id.clone();
             let pid_reject = pending.pairing_id.clone();
@@ -87,7 +90,7 @@ impl WaldoGuiView {
                     .bg(warn_bg)
                     .rounded(px(radius))
                     .px(px(18.0))
-                    .py(px(14.0))
+                    .py(px(13.0))
                     .gap(px(12.0))
                     .flex()
                     .flex_wrap()
@@ -96,16 +99,16 @@ impl WaldoGuiView {
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(240.0))
+                            .min_w(px(220.0))
                             .flex()
                             .items_center()
-                            .gap(px(12.0))
-                            .child(svg_icon(IconName::Shield, 20.0, t.warning))
+                            .gap(px(11.0))
+                            .child(svg_icon(IconName::Shield, 19.0, t.warning))
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(3.0))
+                                    .gap(px(2.5))
                                     .child(
                                         div()
                                             .flex()
@@ -122,14 +125,14 @@ impl WaldoGuiView {
                                             .child(
                                                 div()
                                                     .px(px(8.0))
-                                                    .py(px(2.0))
+                                                    .py(px(1.5))
                                                     .rounded(px(6.0))
                                                     .bg(t.surface)
                                                     .font_family("monospace")
                                                     .text_size(px(11.5))
                                                     .font_weight(FontWeight::BOLD)
                                                     .text_color(t.warning.to_hsla())
-                                                    .child(format!("SAS {sas}")),
+                                                    .child(sas),
                                             ),
                                     )
                                     .child(
@@ -137,7 +140,7 @@ impl WaldoGuiView {
                                             .font_family("monospace")
                                             .text_size(px(11.5))
                                             .text_color(t.muted.to_hsla())
-                                            .child(format!("{alias} ({addr}) · {fp}")),
+                                            .child(format!("{alias} · {addr} · {fp}")),
                                     ),
                             ),
                     )
@@ -188,7 +191,6 @@ impl WaldoGuiView {
             .into_any_element()
         });
 
-        // 1b. Optional Incoming LAN Knock Confirmation Banner (requires explicit local approval!)
         let lan_knock_banner: Option<AnyElement> = snap.pending_lan_knocks.first().map(|knock| {
             let kid_accept = knock.knock_id.clone();
             let kid_dismiss = knock.knock_id.clone();
@@ -207,7 +209,7 @@ impl WaldoGuiView {
                     .bg(info_bg)
                     .rounded(px(radius))
                     .px(px(18.0))
-                    .py(px(14.0))
+                    .py(px(13.0))
                     .gap(px(12.0))
                     .flex()
                     .flex_wrap()
@@ -216,16 +218,16 @@ impl WaldoGuiView {
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(240.0))
+                            .min_w(px(220.0))
                             .flex()
                             .items_center()
-                            .gap(px(12.0))
-                            .child(svg_icon(IconName::Link, 19.0, t.accent))
+                            .gap(px(11.0))
+                            .child(svg_icon(IconName::Link, 18.0, t.accent))
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(3.0))
+                                    .gap(px(2.5))
                                     .child(
                                         div()
                                             .text_size(px(13.5))
@@ -238,7 +240,7 @@ impl WaldoGuiView {
                                             .font_family("monospace")
                                             .text_size(px(11.5))
                                             .text_color(t.muted.to_hsla())
-                                            .child(format!("{gw_alias} ({sender_ip}) · {fp}")),
+                                            .child(format!("{gw_alias} · {sender_ip} · {fp}")),
                                     ),
                             ),
                     )
@@ -261,6 +263,7 @@ impl WaldoGuiView {
                                     let mut g = this.app.lock().expect("app lock");
                                     match g.accept_pending_lan_knock(&kid_accept) {
                                         Ok(_) => {
+                                            g.nodes_subtab = NodesSubTab::Upstreams;
                                             let msg = g.language.tr().nodes_toast_knock_accepted;
                                             g.show_toast(msg);
                                         }
@@ -294,1090 +297,10 @@ impl WaldoGuiView {
             .into_any_element()
         });
 
-        // 2. Cluster Identity & Gateway Posture Hero Card
-        let fp_for_copy = snap.local_pubkey_fp.clone();
-        let hero_card = render_hero_surface_with_glow(
-            t,
-            None,
-            is_dark,
-            radius + 1.0,
-            div()
-                .w_full()
-                .px(px(20.0))
-                .py(px(18.0))
-                .gap(px(14.0))
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_wrap()
-                        .justify_between()
-                        .items_start()
-                        .gap(px(12.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(240.0))
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .flex_wrap()
-                                        .child(
-                                            div()
-                                                .px(px(9.0))
-                                                .py(px(2.5))
-                                                .rounded(px(999.0))
-                                                .bg(t.selection)
-                                                .text_size(px(11.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(t.accent.to_hsla())
-                                                .child(tr.nodes_role_badge),
-                                        )
-                                        .child(
-                                            div()
-                                                .font_family("monospace")
-                                                .text_size(px(11.5))
-                                                .text_color(t.muted.to_hsla())
-                                                .child(format!(
-                                                    "node: \"local\" ({})",
-                                                    snap.local_node_alias
-                                                )),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(17.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(t.text.to_hsla())
-                                        .child(tr.nodes_hero_title),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(12.0))
-                                        .flex_wrap()
-                                        .child(
-                                            div()
-                                                .font_family("monospace")
-                                                .text_size(px(11.5))
-                                                .text_color(t.muted.to_hsla())
-                                                .child(tunnel_url),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("nodes-copy-local-fp")
-                                                .cursor_pointer()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(5.0))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.write_to_clipboard(
-                                                        ClipboardItem::new_string(
-                                                            fp_for_copy.clone(),
-                                                        ),
-                                                    );
-                                                    let mut g = this.app.lock().expect("app lock");
-                                                    let msg = g.language.tr().nodes_fp_copied_toast;
-                                                    g.show_toast(msg);
-                                                    drop(g);
-                                                    cx.notify();
-                                                }))
-                                                .child(
-                                                    div()
-                                                        .font_family("monospace")
-                                                        .text_size(px(11.5))
-                                                        .text_color(t.accent.to_hsla())
-                                                        .child(snap.local_pubkey_fp.clone()),
-                                                )
-                                                .child(svg_icon(IconName::Copy, 12.0, t.accent)),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .flex_wrap()
-                                .child(waldo_button(
-                                    "nodes-open-join-modal-btn",
-                                    t,
-                                    tr.nodes_btn_join_upstream,
-                                    ButtonVariant::Outline,
-                                    ButtonSize::Small,
-                                    Some(IconName::Link),
-                                    false,
-                                    false,
-                                    None,
-                                    cx.listener(move |this, _, window, cx| {
-                                        {
-                                            let mut g = this.app.lock().expect("app lock");
-                                            g.join_upstream_form =
-                                                JoinUpstreamForm::with_all_local_workspaces(
-                                                    &g.config,
-                                                );
-                                            g.open_dialog(ActiveDialog::NodeJoinUpstream);
-                                        }
-                                        this.sync_inputs_from_app(wide, cx);
-                                        this.join_uri_input.read(cx).focus(window);
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(waldo_button(
-                                    "nodes-mint-mgmt-invite-btn",
-                                    t,
-                                    tr.nodes_invite_grant_mgmt_btn,
-                                    ButtonVariant::Outline,
-                                    ButtonSize::Small,
-                                    Some(IconName::ShieldCheck),
-                                    false,
-                                    false,
-                                    None,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.app
-                                            .lock()
-                                            .expect("app lock")
-                                            .mint_node_invite_with_role_and_open(true);
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(waldo_button(
-                                    "nodes-mint-invite-btn",
-                                    t,
-                                    tr.nodes_btn_invite,
-                                    ButtonVariant::Primary,
-                                    ButtonSize::Small,
-                                    Some(IconName::Plus),
-                                    false,
-                                    false,
-                                    None,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.app
-                                            .lock()
-                                            .expect("app lock")
-                                            .mint_node_invite_with_role_and_open(false);
-                                        cx.notify();
-                                    }),
-                                )),
-                        ),
-                ),
-        );
-
-        // 3. Local Node Card + Managed Remote Worker Node Cards
-        let local_expanded = expanded_set.contains("local");
-        let local_ws_rows: Vec<AnyElement> = local_workspaces
-            .iter()
-            .enumerate()
-            .map(|(idx, ws)| {
-                self.render_qualified_workspace_subrow(
-                    t,
-                    ("local-node-ws", idx),
-                    "local",
-                    &ws.id,
-                    &ws.alias,
-                    &shorten_home_path(&ws.path),
-                    ws.mode,
-                    &registered_clients,
-                    cx,
-                )
-            })
-            .collect();
-
-        let local_card = surface_card(
-            t,
-            radius,
-            t.border,
-            div()
-                .w_full()
-                .px(px(18.0))
-                .py(px(15.0))
-                .gap(px(12.0))
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .justify_between()
-                        .items_center()
-                        .gap(px(12.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .items_center()
-                                .gap(px(11.0))
-                                .child(
-                                    div()
-                                        .w(px(38.0))
-                                        .h(px(38.0))
-                                        .rounded(px(10.0))
-                                        .bg(t.selection)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(svg_icon(IconName::Cpu, 18.0, t.accent)),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(3.0))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(7.0))
-                                                .flex_wrap()
-                                                .child(
-                                                    div()
-                                                        .text_size(px(14.5))
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .text_color(t.text.to_hsla())
-                                                        .child(snap.local_node_alias.clone()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .px(px(7.0))
-                                                        .py(px(1.5))
-                                                        .rounded(px(6.0))
-                                                        .bg(t.selection)
-                                                        .text_size(px(10.5))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(t.accent.to_hsla())
-                                                        .child(tr.nodes_local_badge),
-                                                )
-                                                .child(render_status_dot(t.success, None, true)),
-                                        )
-                                        .child(
-                                            div()
-                                                .font_family("monospace")
-                                                .text_size(px(11.0))
-                                                .text_color(t.muted.to_hsla())
-                                                .child(format!(
-                                                    "node=\"local\" · {}/{} · {} workspaces",
-                                                    std::env::consts::OS,
-                                                    std::env::consts::ARCH,
-                                                    local_workspaces.len()
-                                                )),
-                                        ),
-                                ),
-                        )
-                        .child(waldo_button(
-                            "toggle-expand-local-node",
-                            t,
-                            if local_expanded {
-                                tr.nav_workspaces
-                            } else {
-                                tr.ws_all_chip
-                            },
-                            ButtonVariant::Outline,
-                            ButtonSize::Small,
-                            Some(if local_expanded {
-                                IconName::ChevronDown
-                            } else {
-                                IconName::ChevronRight
-                            }),
-                            false,
-                            false,
-                            None,
-                            cx.listener(|this, _, _, cx| {
-                                let mut g = this.app.lock().expect("app lock");
-                                if !g.expanded_worker_nodes.remove("local") {
-                                    g.expanded_worker_nodes.insert("local".to_string());
-                                }
-                                drop(g);
-                                cx.notify();
-                            }),
-                        )),
-                )
-                .when(local_expanded, |col| {
-                    col.child(
-                        div()
-                            .w_full()
-                            .pt(px(10.0))
-                            .border_t_1()
-                            .border_color(t.border_subtle.to_hsla())
-                            .gap(px(8.0))
-                            .flex()
-                            .flex_col()
-                            .children(local_ws_rows),
-                    )
-                }),
-        )
-        .into_any_element();
-
-        let mut worker_cards: Vec<AnyElement> = Vec::with_capacity(snap.workers.len() + 2);
-        worker_cards.push(local_card);
-
-        if snap.workers.is_empty() {
-            worker_cards.push(
-                surface_card(
-                    t,
-                    radius,
-                    t.border,
-                    div()
-                        .w_full()
-                        .px(px(18.0))
-                        .py(px(16.0))
-                        .text_size(px(12.5))
-                        .text_color(t.muted.to_hsla())
-                        .child(tr.nodes_empty_workers),
-                )
-                .into_any_element(),
-            );
-        } else {
-            for (w_idx, worker) in snap.workers.iter().enumerate() {
-                let is_expanded = expanded_set.contains(&worker.node_id);
-                let nid = worker.node_id.clone();
-                let nid_expand = worker.node_id.clone();
-                let nid_revoke = worker.node_id.clone();
-                let status_color = if worker.online { t.success } else { t.danger };
-                let status_text = match (worker.online, worker.rtt_ms) {
-                    (true, Some(rtt)) => format!("{} · {}ms", tr.nodes_online_badge, rtt),
-                    (true, None) => tr.nodes_online_badge.to_string(),
-                    (false, _) => tr.nodes_offline_badge.to_string(),
-                };
-
-                let ceiling_chips: Vec<AnyElement> = [
-                    SecurityMode::ReadOnly,
-                    SecurityMode::WorkspaceWrite,
-                    SecurityMode::Full,
-                ]
-                .into_iter()
-                .enumerate()
-                .map(|(m_idx, mode)| {
-                    let active = worker.max_ceiling == mode;
-                    let nid_c = nid.clone();
-                    let bg = if active { t.selection } else { t.panel };
-                    let bd = if active { t.accent } else { t.border };
-                    let fg = if active { t.accent } else { t.muted };
-                    div()
-                        .id(("worker-ceiling-chip", w_idx * 10 + m_idx))
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(6.0))
-                        .bg(bg)
-                        .border_1()
-                        .border_color(bd.to_hsla())
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let mut g = this.app.lock().expect("app lock");
-                            g.set_worker_node_ceiling(&nid_c, mode);
-                            let msg = g.language.tr().nodes_toast_ceiling_updated;
-                            g.show_toast(msg);
-                            drop(g);
-                            cx.notify();
-                        }))
-                        .text_size(px(11.0))
-                        .font_weight(if active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(fg.to_hsla())
-                        .child(lang.mode_short(mode))
-                        .into_any_element()
-                })
-                .collect();
-
-                let ws_rows: Vec<AnyElement> = worker
-                    .workspaces
-                    .iter()
-                    .enumerate()
-                    .map(|(r_idx, rws)| {
-                        let eff_mode = rws.mode.min(worker.max_ceiling);
-                        let display_path = shorten_home_path(Path::new(&rws.path));
-                        self.render_qualified_workspace_subrow(
-                            t,
-                            ("remote-node-ws", w_idx * 100 + r_idx),
-                            &worker.node_id,
-                            &rws.id,
-                            &rws.alias,
-                            &display_path,
-                            eff_mode,
-                            &registered_clients,
-                            cx,
-                        )
-                    })
-                    .collect();
-
-                worker_cards.push(
-                    surface_card(
-                        t,
-                        radius,
-                        t.border,
-                        div()
-                            .w_full()
-                            .px(px(18.0))
-                            .py(px(15.0))
-                            .gap(px(12.0))
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .flex_wrap()
-                                    .justify_between()
-                                    .items_center()
-                                    .gap(px(12.0))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(220.0))
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(11.0))
-                                            .child(
-                                                div()
-                                                    .w(px(38.0))
-                                                    .h(px(38.0))
-                                                    .rounded(px(10.0))
-                                                    .bg(t.secondary)
-                                                    .border_1()
-                                                    .border_color(t.border.to_hsla())
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .child(svg_icon(
-                                                        IconName::Flow,
-                                                        17.0,
-                                                        status_color,
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(3.0))
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap(px(7.0))
-                                                            .flex_wrap()
-                                                            .child(
-                                                                div()
-                                                                    .text_size(px(14.5))
-                                                                    .font_weight(FontWeight::BOLD)
-                                                                    .text_color(t.text.to_hsla())
-                                                                    .child(worker.alias.clone()),
-                                                            )
-                                                            .child(render_status_dot(
-                                                                status_color,
-                                                                None,
-                                                                worker.online,
-                                                            ))
-                                                            .child(
-                                                                div()
-                                                                    .font_family("monospace")
-                                                                    .text_size(px(11.0))
-                                                                    .text_color(
-                                                                        status_color.to_hsla(),
-                                                                    )
-                                                                    .child(status_text),
-                                                            ),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .font_family("monospace")
-                                                            .text_size(px(11.0))
-                                                            .text_color(t.muted.to_hsla())
-                                                            .child(format!(
-                                                                "node=\"{}\" · {}/{} · {}",
-                                                                worker.node_id,
-                                                                worker.os,
-                                                                worker.arch,
-                                                                worker.pubkey_fp
-                                                            )),
-                                                    ),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .flex_wrap()
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.0))
-                                                    .text_color(t.muted.to_hsla())
-                                                    .child(format!("{}:", tr.nodes_ceiling_label)),
-                                            )
-                                            .children(ceiling_chips)
-                                            .child(render_access_toggle_chip(
-                                                t,
-                                                ("worker-manager-chip", w_idx),
-                                                tr.nodes_manager_role_chip.to_string(),
-                                                worker.is_manager,
-                                                cx.listener({
-                                                    let nid_m = nid.clone();
-                                                    move |this, _, _, cx| {
-                                                        this.app
-                                                            .lock()
-                                                            .expect("app lock")
-                                                            .toggle_worker_manager_role(&nid_m);
-                                                        cx.notify();
-                                                    }
-                                                }),
-                                            ))
-                                            .child(waldo_button(
-                                                ("worker-expand-btn", w_idx),
-                                                t,
-                                                format!("{}", worker.workspaces.len()),
-                                                ButtonVariant::Outline,
-                                                ButtonSize::Small,
-                                                Some(if is_expanded {
-                                                    IconName::ChevronDown
-                                                } else {
-                                                    IconName::ChevronRight
-                                                }),
-                                                false,
-                                                false,
-                                                None,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    let mut g = this.app.lock().expect("app lock");
-                                                    if !g.expanded_worker_nodes.remove(&nid_expand)
-                                                    {
-                                                        g.expanded_worker_nodes
-                                                            .insert(nid_expand.clone());
-                                                    }
-                                                    drop(g);
-                                                    cx.notify();
-                                                }),
-                                            ))
-                                            .child(waldo_button(
-                                                ("worker-revoke-btn", w_idx),
-                                                t,
-                                                tr.nodes_btn_revoke,
-                                                ButtonVariant::Danger,
-                                                ButtonSize::Small,
-                                                Some(IconName::Trash),
-                                                false,
-                                                false,
-                                                None,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    let mut g = this.app.lock().expect("app lock");
-                                                    g.pending_revoke_node_id =
-                                                        Some(nid_revoke.clone());
-                                                    g.open_dialog(ActiveDialog::NodeRevokeConfirm);
-                                                    drop(g);
-                                                    cx.notify();
-                                                }),
-                                            )),
-                                    ),
-                            )
-                            .when(is_expanded && !ws_rows.is_empty(), |col| {
-                                col.child(
-                                    div()
-                                        .w_full()
-                                        .pt(px(10.0))
-                                        .border_t_1()
-                                        .border_color(t.border_subtle.to_hsla())
-                                        .gap(px(8.0))
-                                        .flex()
-                                        .flex_col()
-                                        .children(ws_rows),
-                                )
-                            }),
-                    )
-                    .into_any_element(),
-                );
-            }
-        }
-
-        // 4. Zero-Config LAN Discovery Section
-        let lan_body: AnyElement = {
-            let peer_rows: Vec<AnyElement> = if snap.lan_peers.is_empty() {
-                vec![
-                    div()
-                        .w_full()
-                        .py(px(6.0))
-                        .flex()
-                        .justify_between()
-                        .items_center()
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(t.muted.to_hsla())
-                                .child(tr.nodes_lan_empty),
-                        )
-                        .child(waldo_button(
-                            "nodes-lan-scan-btn",
-                            t,
-                            tr.nodes_lan_btn_scan,
-                            ButtonVariant::Outline,
-                            ButtonSize::Small,
-                            Some(IconName::Refresh),
-                            false,
-                            false,
-                            None,
-                            cx.listener(|this, _, _, cx| {
-                                this.app.lock().expect("app lock").cluster.probe_lan_peers();
-                                cx.notify();
-                            }),
-                        ))
-                        .into_any_element(),
-                ]
-            } else {
-                snap.lan_peers
-                    .iter()
-                    .enumerate()
-                    .map(|(p_idx, peer)| {
-                        let pubkey_for_knock = peer.pubkey_b64.clone();
-                        div()
-                            .w_full()
-                            .p(px(11.0))
-                            .rounded(px(10.0))
-                            .bg(t.background)
-                            .border_1()
-                            .border_color(t.border_subtle.to_hsla())
-                            .flex()
-                            .flex_wrap()
-                            .justify_between()
-                            .items_center()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(13.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(t.text.to_hsla())
-                                            .child(format!(
-                                                "{} ({})",
-                                                peer.alias,
-                                                peer.endpoint_host_port()
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family("monospace")
-                                            .text_size(px(11.0))
-                                            .text_color(t.muted.to_hsla())
-                                            .child(format!(
-                                                "{}/{} · {}",
-                                                peer.os, peer.arch, peer.pubkey_fp
-                                            )),
-                                    ),
-                            )
-                            .child(waldo_button(
-                                ("lan-peer-knock-btn", p_idx),
-                                t,
-                                tr.nodes_lan_btn_pair,
-                                ButtonVariant::Primary,
-                                ButtonSize::Small,
-                                Some(IconName::Link),
-                                false,
-                                false,
-                                None,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.app
-                                        .lock()
-                                        .expect("app lock")
-                                        .initiate_lan_peer_knock(pubkey_for_knock.clone());
-                                    cx.notify();
-                                }),
-                            ))
-                            .into_any_element()
-                    })
-                    .collect()
-            };
-
-            div()
-                .w_full()
-                .pt(px(6.0))
-                .gap(px(8.0))
-                .flex()
-                .flex_col()
-                .children(peer_rows)
-                .into_any_element()
-        };
-
-        let lan_card = render_toggle_option_card(
-            t,
-            "nodes-lan-discovery-toggle",
-            snap.lan_discovery,
-            tr.nodes_lan_title,
-            Some((tr.nodes_lan_badge, ToggleBadgeTone::Accent)),
-            tr.nodes_lan_desc,
-            snap.lan_discovery.then_some(lan_body),
-            cx.listener(|this, _, _, cx| {
-                this.app.lock().expect("app lock").toggle_lan_discovery();
-                cx.notify();
-            }),
-        );
-
-        // 5. Upstream Gateways Card (Symmetric Worker Role)
-        let upstream_rows: Vec<AnyElement> = if snap.upstreams.is_empty() {
-            vec![
-                div()
-                    .text_size(px(12.0))
-                    .text_color(t.muted.to_hsla())
-                    .child(tr.nodes_upstreams_empty)
-                    .into_any_element(),
-            ]
-        } else {
-            snap.upstreams
-                .iter()
-                .enumerate()
-                .map(|(u_idx, up)| {
-                    let up_id = up.id.clone();
-                    let (phase_color, phase_text) = match &up.phase {
-                        UpstreamPhase::Connected {
-                            assigned_node_id,
-                            is_manager,
-                            ..
-                        } => {
-                            let base = lang.fmt_upstream_connected(assigned_node_id, up.rtt_ms);
-                            let full = if *is_manager {
-                                format!("{base} · [{}]", tr.nodes_manager_role_chip)
-                            } else {
-                                base
-                            };
-                            (t.success, full)
-                        }
-                        UpstreamPhase::WaitingSasApproval { sas_code } => {
-                            (t.warning, lang.fmt_upstream_waiting_sas(sas_code))
-                        }
-                        UpstreamPhase::Connecting => {
-                            (t.muted, tr.nodes_upstream_connecting.to_string())
-                        }
-                        UpstreamPhase::Disconnected { error } => (t.danger, error.clone()),
-                        UpstreamPhase::Disabled => {
-                            (t.muted, tr.nodes_upstream_disabled.to_string())
-                        }
-                    };
-
-                    div()
-                        .w_full()
-                        .p(px(12.0))
-                        .rounded(px(10.0))
-                        .bg(t.background)
-                        .border_1()
-                        .border_color(t.border_subtle.to_hsla())
-                        .flex()
-                        .flex_wrap()
-                        .justify_between()
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(220.0))
-                                .flex()
-                                .flex_col()
-                                .gap(px(3.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .flex_wrap()
-                                        .child(render_status_dot(phase_color, None, true))
-                                        .child(
-                                            div()
-                                                .text_size(px(13.5))
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(t.text.to_hsla())
-                                                .child(up.alias.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .font_family("monospace")
-                                                .text_size(px(11.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(phase_color.to_hsla())
-                                                .child(phase_text),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .font_family("monospace")
-                                        .text_size(px(11.0))
-                                        .text_color(t.muted.to_hsla())
-                                        .child(format!("{} · {}", up.url, up.gateway_pubkey_fp)),
-                                ),
-                        )
-                        .child(waldo_button(
-                            ("upstream-disconnect-btn", u_idx),
-                            t,
-                            tr.nodes_btn_disconnect_upstream,
-                            ButtonVariant::Danger,
-                            ButtonSize::Small,
-                            None,
-                            false,
-                            false,
-                            None,
-                            cx.listener(move |this, _, _, cx| {
-                                let mut g = this.app.lock().expect("app lock");
-                                g.disconnect_upstream_and_persist(&up_id);
-                                let msg = g.language.tr().nodes_toast_upstream_removed;
-                                g.show_toast(msg);
-                                drop(g);
-                                cx.notify();
-                            }),
-                        ))
-                        .into_any_element()
-                })
-                .collect()
-        };
-
-        let upstreams_card = surface_card(
-            t,
-            radius,
-            t.border,
-            div()
-                .w_full()
-                .px(px(18.0))
-                .py(px(15.0))
-                .gap(px(10.0))
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.0))
-                        .child(
-                            div()
-                                .text_size(px(14.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(t.text.to_hsla())
-                                .child(tr.nodes_upstreams_title),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(t.muted.to_hsla())
-                                .child(tr.nodes_upstreams_desc),
-                        ),
-                )
-                .children(upstream_rows),
-        );
-
-        // 2b. Peer Node Capabilities (MCP Server + Management Node Toggles)
-        let mcp_extra: Option<AnyElement> = snap.mcp_enabled.then(|| {
-            let transport_str = match transport_mode {
-                TransportMode::Http => "HTTP /mcp",
-                TransportMode::Stdio => "Stdio",
-            };
-            div()
-                .w_full()
-                .pt(px(6.0))
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .flex_wrap()
-                .child(
-                    div()
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(6.0))
-                        .bg(t.secondary)
-                        .font_family("monospace")
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.accent.to_hsla())
-                        .child(transport_str),
-                )
-                .child(render_access_toggle_chip(
-                    t,
-                    "nodes-expose-local-ws-chip",
-                    tr.nodes_feat_local_ws_chip.to_string(),
-                    snap.expose_local_workspaces,
-                    cx.listener(|this, _, _, cx| {
-                        this.app
-                            .lock()
-                            .expect("app lock")
-                            .toggle_expose_local_workspaces();
-                        cx.notify();
-                    }),
-                ))
-                .into_any_element()
-        });
-
-        let mcp_feature_card = render_toggle_option_card(
-            t,
-            "nodes-mcp-feature-toggle",
-            snap.mcp_enabled,
-            tr.nodes_feat_mcp_title,
-            Some((tr.nodes_feat_mcp_badge, ToggleBadgeTone::Accent)),
-            tr.nodes_feat_mcp_desc,
-            mcp_extra,
-            cx.listener(|this, _, _, cx| {
-                this.app
-                    .lock()
-                    .expect("app lock")
-                    .toggle_mcp_server_feature();
-                cx.notify();
-            }),
-        );
-
-        let mgmt_feature_card = render_toggle_option_card(
-            t,
-            "nodes-mgmt-feature-toggle",
-            snap.management_enabled,
-            tr.nodes_feat_mgmt_title,
-            Some((tr.nodes_feat_mgmt_badge, ToggleBadgeTone::Accent)),
-            tr.nodes_feat_mgmt_desc,
-            None,
-            cx.listener(|this, _, _, cx| {
-                this.app
-                    .lock()
-                    .expect("app lock")
-                    .toggle_management_feature();
-                cx.notify();
-            }),
-        );
-
-        // 2c. Unified Approval Banners (Local + Remote Hub Pending OAuth 2.1 & Node Airlocks)
         let mut remote_approval_banners: Vec<AnyElement> = Vec::new();
         if snap.management_enabled {
             let warn_bg = theme_color(t, Color::hex(0xf8ecda), Color::hex(0x302418));
             let warn_bd = theme_color(t, Color::hex(0xe2c391), Color::hex(0x5a4329));
-
-            for (lo_idx, pending) in local_pending_oauth.iter().enumerate() {
-                let nonce_ok = pending.nonce.clone();
-                let nonce_rej = pending.nonce.clone();
-                let client_disp = pending
-                    .client_name
-                    .as_deref()
-                    .map(|n| format!("{n} ({})", pending.client_id))
-                    .unwrap_or_else(|| pending.client_id.clone());
-                remote_approval_banners.push(
-                    surface_card(
-                        t,
-                        radius,
-                        warn_bd,
-                        div()
-                            .w_full()
-                            .bg(warn_bg)
-                            .rounded(px(radius))
-                            .px(px(18.0))
-                            .py(px(13.0))
-                            .gap(px(10.0))
-                            .flex()
-                            .flex_wrap()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(240.0))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(3.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(8.0))
-                                            .flex_wrap()
-                                            .child(
-                                                div()
-                                                    .text_size(px(13.5))
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(t.text.to_hsla())
-                                                    .child(format!(
-                                                        "{} [local]",
-                                                        tr.nodes_remote_oauth_banner_title
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .px(px(8.0))
-                                                    .py(px(2.0))
-                                                    .rounded(px(6.0))
-                                                    .bg(t.surface)
-                                                    .font_family("monospace")
-                                                    .text_size(px(11.5))
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(t.warning.to_hsla())
-                                                    .child(pending.pairing_code.clone()),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family("monospace")
-                                            .text_size(px(11.5))
-                                            .text_color(t.muted.to_hsla())
-                                            .child(format!(
-                                                "{client_disp} -> {} ({}s)",
-                                                pending.redirect_uri, pending.remaining_secs
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(waldo_button(
-                                        ("local-oauth-approve-btn", lo_idx),
-                                        t,
-                                        tr.nodes_btn_approve_oauth,
-                                        ButtonVariant::Primary,
-                                        ButtonSize::Small,
-                                        Some(IconName::ShieldCheck),
-                                        false,
-                                        false,
-                                        None,
-                                        cx.listener(move |this, _, _, cx| {
-                                            let mut g = this.app.lock().expect("app lock");
-                                            if let Some(ref svc) = g.oauth
-                                                && svc.approve_pending_consent(&nonce_ok)
-                                            {
-                                                g.refresh_oauth_snapshot();
-                                                let msg = g.language.tr().toast_oauth_approved;
-                                                g.show_toast(msg);
-                                            }
-                                            drop(g);
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(waldo_button(
-                                        ("local-oauth-reject-btn", lo_idx),
-                                        t,
-                                        tr.airlock_reject,
-                                        ButtonVariant::Danger,
-                                        ButtonSize::Small,
-                                        None,
-                                        false,
-                                        false,
-                                        None,
-                                        cx.listener(move |this, _, _, cx| {
-                                            let mut g = this.app.lock().expect("app lock");
-                                            if let Some(ref svc) = g.oauth
-                                                && svc.reject_pending_consent(&nonce_rej)
-                                            {
-                                                g.refresh_oauth_snapshot();
-                                                let msg = g.language.tr().toast_oauth_rejected;
-                                                g.show_toast(msg);
-                                            }
-                                            drop(g);
-                                            cx.notify();
-                                        }),
-                                    )),
-                            ),
-                    )
-                    .into_any_element(),
-                );
-            }
 
             for (h_idx, hub) in snap.managed_hubs.iter().enumerate() {
                 for (po_idx, po) in hub.pending_oauth_consents.iter().enumerate() {
@@ -1388,8 +311,8 @@ impl WaldoGuiView {
                     let client_disp = po
                         .client_name
                         .as_deref()
-                        .map(|n| format!("{n} ({})", po.client_id))
-                        .unwrap_or_else(|| po.client_id.clone());
+                        .unwrap_or(po.client_id.as_str())
+                        .to_string();
 
                     remote_approval_banners.push(
                         surface_card(
@@ -1410,10 +333,10 @@ impl WaldoGuiView {
                                 .child(
                                     div()
                                         .flex_1()
-                                        .min_w(px(240.0))
+                                        .min_w(px(220.0))
                                         .flex()
                                         .flex_col()
-                                        .gap(px(3.0))
+                                        .gap(px(2.5))
                                         .child(
                                             div()
                                                 .flex()
@@ -1426,7 +349,7 @@ impl WaldoGuiView {
                                                         .font_weight(FontWeight::BOLD)
                                                         .text_color(t.text.to_hsla())
                                                         .child(format!(
-                                                            "{} [{}]",
+                                                            "{} · {}",
                                                             tr.nodes_remote_oauth_banner_title,
                                                             hub.hub_alias
                                                         )),
@@ -1434,7 +357,7 @@ impl WaldoGuiView {
                                                 .child(
                                                     div()
                                                         .px(px(8.0))
-                                                        .py(px(2.0))
+                                                        .py(px(1.5))
                                                         .rounded(px(6.0))
                                                         .bg(t.surface)
                                                         .font_family("monospace")
@@ -1450,8 +373,8 @@ impl WaldoGuiView {
                                                 .text_size(px(11.5))
                                                 .text_color(t.muted.to_hsla())
                                                 .child(format!(
-                                                    "{client_disp} -> {} ({}s)",
-                                                    po.redirect_uri, po.remaining_secs
+                                                    "{client_disp} · {}s",
+                                                    po.remaining_secs
                                                 )),
                                         ),
                                 )
@@ -1540,10 +463,10 @@ impl WaldoGuiView {
                                 .child(
                                     div()
                                         .flex_1()
-                                        .min_w(px(240.0))
+                                        .min_w(px(220.0))
                                         .flex()
                                         .flex_col()
-                                        .gap(px(3.0))
+                                        .gap(px(2.5))
                                         .child(
                                             div()
                                                 .flex()
@@ -1556,7 +479,7 @@ impl WaldoGuiView {
                                                         .font_weight(FontWeight::BOLD)
                                                         .text_color(t.text.to_hsla())
                                                         .child(format!(
-                                                            "{} [{}]",
+                                                            "{} · {}",
                                                             tr.nodes_remote_airlock_banner_title,
                                                             hub.hub_alias
                                                         )),
@@ -1564,14 +487,14 @@ impl WaldoGuiView {
                                                 .child(
                                                     div()
                                                         .px(px(8.0))
-                                                        .py(px(2.0))
+                                                        .py(px(1.5))
                                                         .rounded(px(6.0))
                                                         .bg(t.surface)
                                                         .font_family("monospace")
                                                         .text_size(px(11.5))
                                                         .font_weight(FontWeight::BOLD)
                                                         .text_color(t.warning.to_hsla())
-                                                        .child(format!("SAS {}", pa.sas_code)),
+                                                        .child(pa.sas_code.clone()),
                                                 ),
                                         )
                                         .child(
@@ -1580,22 +503,18 @@ impl WaldoGuiView {
                                                 .text_size(px(11.5))
                                                 .text_color(t.muted.to_hsla())
                                                 .child(format!(
-                                                    "{} ({}/{}) · {} · {} ({}s)",
-                                                    pa.alias,
-                                                    pa.os,
-                                                    pa.arch,
-                                                    pa.remote_addr,
-                                                    pa.pubkey_fp,
-                                                    pa.remaining_secs
+                                                    "{} · {} · {}s",
+                                                    pa.alias, pa.pubkey_fp, pa.remaining_secs
                                                 )),
                                         ),
                                 )
                                 .child(
                                     div()
+                                        .flex_none()
                                         .flex()
                                         .items_center()
+                                        .justify_end()
                                         .gap(px(8.0))
-                                        .flex_wrap()
                                         .child(waldo_button(
                                             ("rem-air-rw", h_idx * 32 + pa_idx),
                                             t,
@@ -1678,257 +597,1198 @@ impl WaldoGuiView {
             }
         }
 
-        // 2d. Managed Remote Hubs (Synchronized Peer Directory & OAuth Sessions)
-        let managed_hub_cards: Vec<AnyElement> = snap
-            .managed_hubs
+        // =====================================================================
+        // 2. Primary Visual Focal Point — Mesh Identity & Capability Hero Card
+        // =====================================================================
+
+        let online_workers = snap.workers.iter().filter(|w| w.online).count();
+        let total_workers = snap.workers.len();
+        let connected_upstreams = snap
+            .upstreams
             .iter()
-            .enumerate()
-            .map(|(h_idx, hub)| {
-                let up_mint = hub.upstream_id.clone();
+            .filter(|u| matches!(u.phase, UpstreamPhase::Connected { .. }))
+            .count();
+        let total_upstreams = snap.upstreams.len();
+        let local_ws_exposed = snap.mcp_enabled && snap.expose_local_workspaces;
 
-                let peer_rows: Vec<AnyElement> = hub
-                    .peers
-                    .iter()
-                    .enumerate()
-                    .map(|(p_idx, peer)| {
-                        let p_color = if peer.online { t.success } else { t.danger };
-                        let rtt_str = peer
-                            .rtt_ms
-                            .map(|ms| format!(" · {ms}ms"))
-                            .unwrap_or_default();
-                        let ws_summary = if peer.workspaces.is_empty() {
-                            "-".to_string()
-                        } else {
-                            peer.workspaces
-                                .iter()
-                                .map(|w| w.alias.as_str())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        };
+        let workers_kpi_val = if total_workers == 0 {
+            "0".to_string()
+        } else {
+            format!("{online_workers} / {total_workers}")
+        };
+        let workers_kpi_color = if online_workers > 0 {
+            t.success
+        } else {
+            t.text
+        };
 
-                        let mode_chips: Vec<AnyElement> = [
-                            SecurityMode::ReadOnly,
-                            SecurityMode::WorkspaceWrite,
-                            SecurityMode::Full,
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        .map(|(m_i, m)| {
-                            let active = peer.max_ceiling == m;
-                            let up_c = hub.upstream_id.clone();
-                            let nid_c = peer.node_id.clone();
+        let upstreams_kpi_val = if total_upstreams == 0 {
+            "0".to_string()
+        } else {
+            format!("{connected_upstreams} / {total_upstreams}")
+        };
+        let upstreams_kpi_color = if connected_upstreams > 0 {
+            t.success
+        } else {
+            t.text
+        };
+
+        let (local_ws_kpi_val, local_ws_kpi_color) = if local_ws_exposed {
+            (format!("{}", local_workspaces.len()), t.text)
+        } else {
+            (tr.nodes_kpi_hidden.to_string(), t.muted)
+        };
+
+        let metric_divider = theme_color(t, Color::hex(0xc9d8c6), Color::hex(0x273839));
+        let fp_for_copy = snap.local_pubkey_fp.clone();
+        let mcp_cap_label = match transport_mode {
+            TransportMode::Http => tr.nodes_cap_mcp_http,
+            TransportMode::Stdio => tr.nodes_cap_mcp_stdio,
+        };
+
+        let kpi_items: [(&'static str, String, &'static str, Color, NodesSubTab, bool); 3] = [
+            (
+                "nodes-kpi-workers",
+                workers_kpi_val,
+                tr.nodes_kpi_workers,
+                workers_kpi_color,
+                NodesSubTab::Workers,
+                false,
+            ),
+            (
+                "nodes-kpi-upstreams",
+                upstreams_kpi_val,
+                tr.nodes_kpi_upstreams,
+                upstreams_kpi_color,
+                NodesSubTab::Upstreams,
+                false,
+            ),
+            (
+                "nodes-kpi-local-ws",
+                local_ws_kpi_val,
+                tr.nodes_kpi_local_ws,
+                local_ws_kpi_color,
+                NodesSubTab::Workers,
+                true,
+            ),
+        ];
+
+        let hero_radius = if wide { 16.0 } else { 22.0 };
+        let hero_px = if wide { 24.0 } else { 22.0 };
+        let hero_py = if wide { 22.0 } else { 20.0 };
+
+        let hero_card = render_hero_surface_with_glow(
+            t,
+            glow_time,
+            is_mesh_active,
+            hero_radius,
+            div()
+                .w_full()
+                .px(px(hero_px))
+                .py(px(hero_py))
+                .gap(px(16.0))
+                .flex()
+                .flex_col()
+                // Row 1: Local Host Identity + 2 Focused CTAs
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .when(!wide, |d| d.flex_wrap())
+                        .justify_between()
+                        .items_center()
+                        .gap(px(16.0))
+                        .child(
                             div()
-                                .id(("hub-peer-ceil", h_idx * 200 + p_idx * 10 + m_i))
-                                .px(px(7.0))
-                                .py(px(2.5))
-                                .rounded(px(6.0))
-                                .bg(if active { t.selection } else { t.panel })
-                                .border_1()
-                                .border_color(
-                                    (if active { t.accent } else { t.border }).to_hsla(),
+                                .flex_1()
+                                .when(wide, |d| d.min_w_0())
+                                .when(!wide, |d| d.min_w(px(230.0)))
+                                .flex()
+                                .items_center()
+                                .gap(px(13.0))
+                                .child(
+                                    div()
+                                        .w(px(42.0))
+                                        .h(px(42.0))
+                                        .rounded(px(11.0))
+                                        .bg(t.selection)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .flex_none()
+                                        .child(svg_icon(IconName::Cpu, 20.0, t.accent)),
                                 )
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.app
-                                        .lock()
-                                        .expect("app lock")
-                                        .dispatch_remote_hub_action(
-                                            up_c.clone(),
-                                            RemoteAdminAction::SetWorkerCeiling {
-                                                node_id: nid_c.clone(),
-                                                max_ceiling: m,
-                                            },
-                                        );
-                                    cx.notify();
-                                }))
-                                .text_size(px(10.5))
-                                .text_color((if active { t.accent } else { t.muted }).to_hsla())
-                                .child(lang.mode_short(m))
-                                .into_any_element()
-                        })
-                        .collect();
-
-                        let is_self = peer.pubkey_fp == snap.local_pubkey_fp;
-                        let up_rev = hub.upstream_id.clone();
-                        let nid_rev = peer.node_id.clone();
-
-                        div()
-                            .w_full()
-                            .p(px(10.0))
-                            .rounded(px(9.0))
-                            .bg(t.background)
-                            .border_1()
-                            .border_color(t.border_subtle.to_hsla())
-                            .flex()
-                            .flex_wrap()
-                            .justify_between()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .flex_wrap()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(19.5))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(t.text.to_hsla())
+                                                        .child(snap.local_node_alias.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .px(px(8.0))
+                                                        .py(px(1.5))
+                                                        .rounded(px(999.0))
+                                                        .bg(t.selection)
+                                                        .text_size(px(10.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(t.accent.to_hsla())
+                                                        .child(tr.nodes_local_badge),
+                                                )
+                                                .child(render_status_dot(
+                                                    if is_mesh_active {
+                                                        t.success
+                                                    } else {
+                                                        t.muted
+                                                    },
+                                                    pulse,
+                                                    is_mesh_active,
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(10.0))
+                                                .flex_wrap()
+                                                .child(
+                                                    div()
+                                                        .font_family("monospace")
+                                                        .text_size(px(11.5))
+                                                        .text_color(t.muted.to_hsla())
+                                                        .child(tunnel_url),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("nodes-copy-local-fp")
+                                                        .px(px(7.0))
+                                                        .py(px(1.5))
+                                                        .rounded(px(6.0))
+                                                        .bg(t.panel.alpha(0.65))
+                                                        .cursor_pointer()
+                                                        .tooltip(text_tooltip(tr.nodes_fp_copy_tip))
+                                                        .hover(|s| s.opacity(0.88))
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(5.0))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cx.write_to_clipboard(
+                                                                    ClipboardItem::new_string(
+                                                                        fp_for_copy.clone(),
+                                                                    ),
+                                                                );
+                                                                let mut g = this
+                                                                    .app
+                                                                    .lock()
+                                                                    .expect("app lock");
+                                                                let msg = g
+                                                                    .language
+                                                                    .tr()
+                                                                    .nodes_fp_copied_toast;
+                                                                g.show_toast(msg);
+                                                                drop(g);
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .font_family("monospace")
+                                                                .text_size(px(11.0))
+                                                                .text_color(t.accent.to_hsla())
+                                                                .child(
+                                                                    snap.local_pubkey_fp.clone(),
+                                                                ),
+                                                        )
+                                                        .child(svg_icon(
+                                                            IconName::Copy,
+                                                            11.0,
+                                                            t.accent,
+                                                        )),
+                                                ),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(10.0))
+                                .child(waldo_button(
+                                    "nodes-open-join-modal-btn",
+                                    t,
+                                    tr.nodes_btn_join_upstream,
+                                    ButtonVariant::Outline,
+                                    ButtonSize::Normal,
+                                    Some(IconName::Link),
+                                    false,
+                                    false,
+                                    None,
+                                    cx.listener(move |this, _, window, cx| {
+                                        {
+                                            let mut g = this.app.lock().expect("app lock");
+                                            g.join_upstream_form =
+                                                JoinUpstreamForm::with_all_local_workspaces(
+                                                    &g.config,
+                                                );
+                                            g.open_dialog(ActiveDialog::NodeJoinUpstream);
+                                        }
+                                        this.sync_inputs_from_app(wide, cx);
+                                        this.join_uri_input.read(cx).focus(window);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(waldo_button(
+                                    "nodes-mint-invite-btn",
+                                    t,
+                                    tr.nodes_btn_invite,
+                                    ButtonVariant::Primary,
+                                    ButtonSize::Normal,
+                                    Some(IconName::Plus),
+                                    false,
+                                    false,
+                                    None,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.app
+                                            .lock()
+                                            .expect("app lock")
+                                            .mint_node_invite_with_role_and_open(false);
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
+                )
+                // Row 2: 3-Column Glanceable KPI Strip
+                .child(div().w_full().pt(px(4.0)).flex().items_center().children(
+                    kpi_items.into_iter().enumerate().flat_map(
+                        |(idx, (kpi_id, val, label, num_color, target_tab, toggle_local))| {
+                            let mut els: Vec<AnyElement> = Vec::with_capacity(2);
+                            if idx > 0 {
+                                els.push(
+                                    div()
+                                        .w(px(1.0))
+                                        .h(px(38.0))
+                                        .flex_none()
+                                        .bg(metric_divider)
+                                        .into_any_element(),
+                                );
+                            }
+                            els.push(
                                 div()
+                                    .id(kpi_id)
                                     .flex_1()
-                                    .min_w(px(200.0))
+                                    .pl(px(if idx == 0 { 2.0 } else { 20.0 }))
+                                    .gap(px(4.0))
                                     .flex()
                                     .flex_col()
-                                    .gap(px(2.0))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let mut g = this.app.lock().expect("app lock");
+                                        g.nodes_subtab = target_tab;
+                                        if toggle_local && !g.expanded_worker_nodes.remove("local")
+                                        {
+                                            g.expanded_worker_nodes.insert("local".to_string());
+                                        }
+                                        drop(g);
+                                        cx.notify();
+                                    }))
                                     .child(
                                         div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(7.0))
-                                            .flex_wrap()
-                                            .child(render_status_dot(p_color, None, peer.online))
-                                            .child(
-                                                div()
-                                                    .text_size(px(13.0))
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(t.text.to_hsla())
-                                                    .child(format!(
-                                                        "{}{}",
-                                                        peer.alias,
-                                                        if peer.is_manager {
-                                                            format!(
-                                                                " [{}]",
-                                                                tr.nodes_manager_role_chip
-                                                            )
-                                                        } else {
-                                                            String::new()
-                                                        }
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .font_family("monospace")
-                                                    .text_size(px(11.0))
-                                                    .text_color(p_color.to_hsla())
-                                                    .child(format!(
-                                                        "{}{rtt_str}",
-                                                        if peer.online {
-                                                            tr.nodes_online_badge
-                                                        } else {
-                                                            tr.nodes_offline_badge
-                                                        }
-                                                    )),
-                                            ),
+                                            .text_size(px(22.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(num_color.to_hsla())
+                                            .child(val),
                                     )
                                     .child(
                                         div()
-                                            .font_family("monospace")
-                                            .text_size(px(10.5))
+                                            .text_size(px(11.5))
                                             .text_color(t.muted.to_hsla())
-                                            .child(format!(
-                                                "node=\"{}\" · {}/{} · ws: [{ws_summary}]",
-                                                peer.node_id, peer.os, peer.arch
-                                            )),
-                                    ),
-                            )
-                            .child(
+                                            .child(label),
+                                    )
+                                    .into_any_element(),
+                            );
+                            els
+                        },
+                    ),
+                ))
+                // Row 3: Compact Inline Capability Toggle Bar (Tooltips replace manual prose)
+                .child(
+                    div()
+                        .w_full()
+                        .pt(px(13.0))
+                        .border_t_1()
+                        .border_color(metric_divider.to_hsla())
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .pr(px(4.0))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.muted.to_hsla())
+                                .child(tr.nodes_cap_label),
+                        )
+                        .child(
+                            div()
+                                .id("nodes-cap-mcp-wrap")
+                                .tooltip(text_tooltip(tr.nodes_cap_mcp_tip))
+                                .child(render_access_toggle_chip(
+                                    t,
+                                    "nodes-mcp-feature-chip",
+                                    mcp_cap_label.to_string(),
+                                    snap.mcp_enabled,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.app
+                                            .lock()
+                                            .expect("app lock")
+                                            .toggle_mcp_server_feature();
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                        .when(snap.mcp_enabled, |bar| {
+                            bar.child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .flex_wrap()
-                                    .children(mode_chips)
-                                    .when(!is_self, |row| {
-                                        row.child(waldo_button(
-                                            ("hub-peer-revoke", h_idx * 100 + p_idx),
+                                    .id("nodes-cap-local-ws-wrap")
+                                    .tooltip(text_tooltip(tr.nodes_feat_local_ws_tip))
+                                    .child(render_access_toggle_chip(
+                                        t,
+                                        "nodes-expose-local-ws-chip",
+                                        tr.nodes_feat_local_ws_chip.to_string(),
+                                        snap.expose_local_workspaces,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.app
+                                                .lock()
+                                                .expect("app lock")
+                                                .toggle_expose_local_workspaces();
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("nodes-cap-mgmt-wrap")
+                                .tooltip(text_tooltip(tr.nodes_cap_mgmt_tip))
+                                .child(render_access_toggle_chip(
+                                    t,
+                                    "nodes-mgmt-feature-chip",
+                                    tr.nodes_cap_mgmt.to_string(),
+                                    snap.management_enabled,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.app
+                                            .lock()
+                                            .expect("app lock")
+                                            .toggle_management_feature();
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id("nodes-cap-lan-wrap")
+                                .tooltip(text_tooltip(tr.nodes_cap_lan_tip))
+                                .child(render_access_toggle_chip(
+                                    t,
+                                    "nodes-lan-feature-chip",
+                                    tr.nodes_cap_lan.to_string(),
+                                    snap.lan_discovery,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.app.lock().expect("app lock").toggle_lan_discovery();
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
+                ),
+        );
+
+        // =====================================================================
+        // 3. Gliding 3-Tab Topology Switcher (Workers | Upstreams | LAN)
+        // =====================================================================
+
+        let workers_badge = {
+            let count = snap.workers.len() + snap.managed_hubs.len();
+            (count > 0).then_some(count)
+        };
+        let upstreams_badge = (!snap.upstreams.is_empty()).then_some(snap.upstreams.len());
+        let lan_badge =
+            (snap.lan_discovery && !snap.lan_peers.is_empty()).then_some(snap.lan_peers.len());
+
+        let subtab_bar = render_sliding_pill_group(
+            t,
+            "nodes-topology-subtabs",
+            subtab.index(),
+            vec![
+                render_pill_item(
+                    t,
+                    "nodes-subtab-workers",
+                    tr.nodes_tab_workers,
+                    subtab == NodesSubTab::Workers,
+                    workers_badge,
+                    14.0,
+                    7.0,
+                    12.5,
+                    cx.listener(|this, _, _, cx| {
+                        this.app.lock().expect("app lock").nodes_subtab = NodesSubTab::Workers;
+                        cx.notify();
+                    }),
+                ),
+                render_pill_item(
+                    t,
+                    "nodes-subtab-upstreams",
+                    tr.nodes_tab_upstreams,
+                    subtab == NodesSubTab::Upstreams,
+                    upstreams_badge,
+                    14.0,
+                    7.0,
+                    12.5,
+                    cx.listener(|this, _, _, cx| {
+                        this.app.lock().expect("app lock").nodes_subtab = NodesSubTab::Upstreams;
+                        cx.notify();
+                    }),
+                ),
+                render_pill_item(
+                    t,
+                    "nodes-subtab-lan",
+                    tr.nodes_tab_lan,
+                    subtab == NodesSubTab::Lan,
+                    lan_badge,
+                    14.0,
+                    7.0,
+                    12.5,
+                    cx.listener(|this, _, _, cx| {
+                        let mut g = this.app.lock().expect("app lock");
+                        g.nodes_subtab = NodesSubTab::Lan;
+                        if g.config.cluster.lan_discovery {
+                            g.cluster.probe_lan_peers();
+                        }
+                        drop(g);
+                        cx.notify();
+                    }),
+                ),
+            ],
+        );
+
+        let active_section: AnyElement = match subtab {
+            NodesSubTab::Workers => self.render_nodes_workers_tab(
+                t,
+                lang,
+                radius,
+                &snap,
+                &local_workspaces,
+                &registered_clients,
+                &expanded_set,
+                cx,
+            ),
+            NodesSubTab::Upstreams => {
+                self.render_nodes_upstreams_tab(t, lang, radius, wide, &snap, cx)
+            }
+            NodesSubTab::Lan => self.render_nodes_lan_tab(t, lang, radius, &snap, cx),
+        };
+
+        div()
+            .w_full()
+            .gap(px(14.0))
+            .flex()
+            .flex_col()
+            .when_some(airlock_banner, |col, b| col.child(b))
+            .when_some(lan_knock_banner, |col, b| col.child(b))
+            .children(remote_approval_banners)
+            .child(hero_card)
+            .child(subtab_bar)
+            .child(active_section)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_nodes_workers_tab(
+        &self,
+        t: &Theme,
+        lang: crate::i18n::Language,
+        radius: f32,
+        snap: &crate::cluster::ClusterSnapshot,
+        local_workspaces: &[WorkspaceProfile],
+        registered_clients: &[String],
+        expanded_set: &std::collections::HashSet<String>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let tr = lang.tr();
+        let local_expanded = expanded_set.contains("local");
+        let local_ws_exposed = snap.mcp_enabled && snap.expose_local_workspaces;
+        let local_ws_rows: Vec<AnyElement> = local_workspaces
+            .iter()
+            .enumerate()
+            .map(|(idx, ws)| {
+                self.render_qualified_workspace_subrow(
+                    t,
+                    ("local-node-ws", idx),
+                    "local",
+                    &ws.id,
+                    &ws.alias,
+                    &shorten_home_path(&ws.path),
+                    ws.mode,
+                    registered_clients,
+                    cx,
+                )
+            })
+            .collect();
+
+        let local_card = surface_card(
+            t,
+            radius,
+            t.border,
+            div()
+                .w_full()
+                .px(px(18.0))
+                .py(px(14.0))
+                .gap(px(11.0))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .justify_between()
+                        .items_center()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(11.0))
+                                .child(
+                                    div()
+                                        .w(px(36.0))
+                                        .h(px(36.0))
+                                        .rounded(px(10.0))
+                                        .bg(t.selection)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .flex_none()
+                                        .child(svg_icon(IconName::Cpu, 17.0, t.accent)),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.5))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(7.0))
+                                                .flex_wrap()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(14.5))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(t.text.to_hsla())
+                                                        .child(snap.local_node_alias.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .px(px(7.0))
+                                                        .py(px(1.5))
+                                                        .rounded(px(6.0))
+                                                        .bg(t.selection)
+                                                        .text_size(px(10.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(t.accent.to_hsla())
+                                                        .child(tr.nodes_local_badge),
+                                                )
+                                                .child(render_status_dot(t.success, None, true)),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family("monospace")
+                                                .text_size(px(11.0))
+                                                .text_color(t.muted.to_hsla())
+                                                .child(lang.fmt_node_host_meta(
+                                                    std::env::consts::OS,
+                                                    std::env::consts::ARCH,
+                                                    local_workspaces.len(),
+                                                    local_ws_exposed,
+                                                )),
+                                        ),
+                                ),
+                        )
+                        .child(waldo_button(
+                            "toggle-expand-local-node",
+                            t,
+                            lang.fmt_node_ws_toggle(local_workspaces.len(), local_expanded),
+                            ButtonVariant::Outline,
+                            ButtonSize::Small,
+                            Some(if local_expanded {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            }),
+                            false,
+                            false,
+                            None,
+                            cx.listener(|this, _, _, cx| {
+                                let mut g = this.app.lock().expect("app lock");
+                                if !g.expanded_worker_nodes.remove("local") {
+                                    g.expanded_worker_nodes.insert("local".to_string());
+                                }
+                                drop(g);
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .when(local_expanded && !local_ws_rows.is_empty(), |col| {
+                    col.child(
+                        div()
+                            .w_full()
+                            .pt(px(10.0))
+                            .border_t_1()
+                            .border_color(t.border_subtle.to_hsla())
+                            .gap(px(8.0))
+                            .flex()
+                            .flex_col()
+                            .children(local_ws_rows),
+                    )
+                }),
+        )
+        .into_any_element();
+
+        let mut cards: Vec<AnyElement> = Vec::with_capacity(snap.workers.len() + 3);
+        cards.push(local_card);
+
+        for (w_idx, worker) in snap.workers.iter().enumerate() {
+            let is_expanded = expanded_set.contains(&worker.node_id);
+            let nid = worker.node_id.clone();
+            let nid_expand = worker.node_id.clone();
+            let nid_revoke = worker.node_id.clone();
+            let status_color = if worker.online { t.success } else { t.danger };
+            let status_text = match (worker.online, worker.rtt_ms) {
+                (true, Some(rtt)) => format!("{} · {}ms", tr.nodes_online_badge, rtt),
+                (true, None) => tr.nodes_online_badge.to_string(),
+                (false, _) => tr.nodes_offline_badge.to_string(),
+            };
+
+            let ceiling_chips: Vec<AnyElement> = [
+                SecurityMode::ReadOnly,
+                SecurityMode::WorkspaceWrite,
+                SecurityMode::Full,
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(m_idx, mode)| {
+                let active = worker.max_ceiling == mode;
+                let nid_c = nid.clone();
+                let bg = if active { t.selection } else { t.panel };
+                let bd = if active { t.accent } else { t.border };
+                let fg = if active { t.accent } else { t.muted };
+                div()
+                    .id(("worker-ceiling-chip", w_idx * 10 + m_idx))
+                    .px(px(7.5))
+                    .py(px(3.0))
+                    .rounded(px(6.0))
+                    .bg(bg)
+                    .border_1()
+                    .border_color(bd.to_hsla())
+                    .cursor_pointer()
+                    .tooltip(text_tooltip(format!(
+                        "{}: {}",
+                        tr.nodes_ceiling_tip,
+                        lang.mode_short(mode)
+                    )))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let mut g = this.app.lock().expect("app lock");
+                        g.set_worker_node_ceiling(&nid_c, mode);
+                        let msg = g.language.tr().nodes_toast_ceiling_updated;
+                        g.show_toast(msg);
+                        drop(g);
+                        cx.notify();
+                    }))
+                    .text_size(px(11.0))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(fg.to_hsla())
+                    .child(lang.mode_compact(mode))
+                    .into_any_element()
+            })
+            .collect();
+
+            let ws_rows: Vec<AnyElement> = worker
+                .workspaces
+                .iter()
+                .enumerate()
+                .map(|(r_idx, rws)| {
+                    let eff_mode = rws.mode.min(worker.max_ceiling);
+                    let display_path = shorten_home_path(Path::new(&rws.path));
+                    self.render_qualified_workspace_subrow(
+                        t,
+                        ("remote-node-ws", w_idx * 100 + r_idx),
+                        &worker.node_id,
+                        &rws.id,
+                        &rws.alias,
+                        &display_path,
+                        eff_mode,
+                        registered_clients,
+                        cx,
+                    )
+                })
+                .collect();
+
+            cards.push(
+                surface_card(
+                    t,
+                    radius,
+                    t.border,
+                    div()
+                        .w_full()
+                        .px(px(18.0))
+                        .py(px(14.0))
+                        .gap(px(11.0))
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_wrap()
+                                .justify_between()
+                                .items_center()
+                                .gap(px(12.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(210.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(11.0))
+                                        .child(
+                                            div()
+                                                .w(px(36.0))
+                                                .h(px(36.0))
+                                                .rounded(px(10.0))
+                                                .bg(t.secondary)
+                                                .border_1()
+                                                .border_color(t.border.to_hsla())
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .flex_none()
+                                                .child(svg_icon(
+                                                    IconName::Flow,
+                                                    16.5,
+                                                    status_color,
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.5))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(7.0))
+                                                        .flex_wrap()
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(14.5))
+                                                                .font_weight(FontWeight::BOLD)
+                                                                .text_color(t.text.to_hsla())
+                                                                .child(worker.alias.clone()),
+                                                        )
+                                                        .child(render_status_dot(
+                                                            status_color,
+                                                            None,
+                                                            worker.online,
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .font_family("monospace")
+                                                                .text_size(px(11.0))
+                                                                .text_color(status_color.to_hsla())
+                                                                .child(status_text),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family("monospace")
+                                                        .text_size(px(11.0))
+                                                        .text_color(t.muted.to_hsla())
+                                                        .child(format!(
+                                                            "{} · {}/{} · {}",
+                                                            worker.node_id,
+                                                            worker.os,
+                                                            worker.arch,
+                                                            worker.pubkey_fp
+                                                        )),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap(px(6.0))
+                                        .children(ceiling_chips)
+                                        .child(
+                                            div()
+                                                .id(("worker-mgr-tip-wrap", w_idx))
+                                                .tooltip(text_tooltip(tr.nodes_manager_role_tip))
+                                                .child(render_access_toggle_chip(
+                                                    t,
+                                                    ("worker-manager-chip", w_idx),
+                                                    tr.nodes_manager_role_chip.to_string(),
+                                                    worker.is_manager,
+                                                    cx.listener({
+                                                        let nid_m = nid.clone();
+                                                        move |this, _, _, cx| {
+                                                            this.app
+                                                                .lock()
+                                                                .expect("app lock")
+                                                                .toggle_worker_manager_role(&nid_m);
+                                                            cx.notify();
+                                                        }
+                                                    }),
+                                                )),
+                                        )
+                                        .child(waldo_button(
+                                            ("worker-expand-btn", w_idx),
                                             t,
-                                            tr.nodes_btn_revoke,
-                                            ButtonVariant::Danger,
+                                            lang.fmt_node_ws_toggle(
+                                                worker.workspaces.len(),
+                                                is_expanded,
+                                            ),
+                                            ButtonVariant::Outline,
                                             ButtonSize::Small,
-                                            None,
+                                            Some(if is_expanded {
+                                                IconName::ChevronDown
+                                            } else {
+                                                IconName::ChevronRight
+                                            }),
                                             false,
                                             false,
                                             None,
                                             cx.listener(move |this, _, _, cx| {
-                                                this.app
-                                                    .lock()
-                                                    .expect("app lock")
-                                                    .dispatch_remote_hub_action(
-                                                        up_rev.clone(),
-                                                        RemoteAdminAction::RevokeWorker {
-                                                            node_id: nid_rev.clone(),
-                                                        },
-                                                    );
+                                                let mut g = this.app.lock().expect("app lock");
+                                                if !g.expanded_worker_nodes.remove(&nid_expand) {
+                                                    g.expanded_worker_nodes
+                                                        .insert(nid_expand.clone());
+                                                }
+                                                drop(g);
                                                 cx.notify();
                                             }),
                                         ))
-                                    }),
-                            )
-                            .into_any_element()
-                    })
-                    .collect();
-
-                let oauth_rows: Vec<AnyElement> = hub
-                    .oauth_clients
-                    .iter()
-                    .enumerate()
-                    .map(|(c_idx, oc)| {
-                        let up_oc = hub.upstream_id.clone();
-                        let cid_oc = oc.client_id.clone();
-                        let disp = oc
-                            .client_name
-                            .as_deref()
-                            .map(|n| format!("{n} ({})", oc.client_id))
-                            .unwrap_or_else(|| oc.client_id.clone());
-                        let total_toks = oc.active_access_tokens + oc.active_refresh_tokens;
-
-                        div()
-                            .w_full()
-                            .px(px(10.0))
-                            .py(px(7.0))
-                            .rounded(px(8.0))
-                            .bg(t.background)
-                            .border_1()
-                            .border_color(t.border_subtle.to_hsla())
-                            .flex()
-                            .flex_wrap()
-                            .justify_between()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
+                                        .child(waldo_button(
+                                            ("worker-revoke-btn", w_idx),
+                                            t,
+                                            tr.nodes_tip_revoke_worker,
+                                            ButtonVariant::Ghost,
+                                            ButtonSize::Small,
+                                            Some(IconName::Trash),
+                                            true,
+                                            false,
+                                            Some(tr.nodes_tip_revoke_worker.into()),
+                                            cx.listener(move |this, _, _, cx| {
+                                                let mut g = this.app.lock().expect("app lock");
+                                                g.pending_revoke_node_id = Some(nid_revoke.clone());
+                                                g.open_dialog(ActiveDialog::NodeRevokeConfirm);
+                                                drop(g);
+                                                cx.notify();
+                                            }),
+                                        )),
+                                ),
+                        )
+                        .when(is_expanded && !ws_rows.is_empty(), |col| {
+                            col.child(
                                 div()
-                                    .font_family("monospace")
-                                    .text_size(px(11.5))
-                                    .text_color(t.text.to_hsla())
-                                    .child(format!(
-                                        "{disp} · access={} refresh={}",
-                                        oc.active_access_tokens, oc.active_refresh_tokens
-                                    )),
+                                    .w_full()
+                                    .pt(px(10.0))
+                                    .border_t_1()
+                                    .border_color(t.border_subtle.to_hsla())
+                                    .gap(px(8.0))
+                                    .flex()
+                                    .flex_col()
+                                    .children(ws_rows),
                             )
-                            .when(total_toks > 0, |row| {
-                                row.child(waldo_button(
-                                    ("hub-oauth-rev", h_idx * 100 + c_idx),
-                                    t,
-                                    tr.nodes_hub_btn_revoke_tokens,
-                                    ButtonVariant::Danger,
-                                    ButtonSize::Small,
-                                    None,
-                                    false,
-                                    false,
-                                    None,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.app
-                                            .lock()
-                                            .expect("app lock")
-                                            .dispatch_remote_hub_action(
-                                                up_oc.clone(),
-                                                RemoteAdminAction::RevokeOAuthClientTokens {
-                                                    client_id: cid_oc.clone(),
-                                                },
-                                            );
-                                        cx.notify();
-                                    }),
-                                ))
-                            })
+                        }),
+                )
+                .into_any_element(),
+            );
+        }
+
+        // Managed Remote Hubs (when acting as delegated manager for a remote Gateway)
+        for (h_idx, hub) in snap.managed_hubs.iter().enumerate() {
+            let up_mint = hub.upstream_id.clone();
+
+            let peer_rows: Vec<AnyElement> = hub
+                .peers
+                .iter()
+                .enumerate()
+                .map(|(p_idx, peer)| {
+                    let p_color = if peer.online { t.success } else { t.danger };
+                    let rtt_str = peer
+                        .rtt_ms
+                        .map(|ms| format!(" · {ms}ms"))
+                        .unwrap_or_default();
+                    let ws_summary = if peer.workspaces.is_empty() {
+                        "-".to_string()
+                    } else {
+                        peer.workspaces
+                            .iter()
+                            .map(|w| w.alias.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    };
+
+                    let mode_chips: Vec<AnyElement> = [
+                        SecurityMode::ReadOnly,
+                        SecurityMode::WorkspaceWrite,
+                        SecurityMode::Full,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(m_i, m)| {
+                        let active = peer.max_ceiling == m;
+                        let up_c = hub.upstream_id.clone();
+                        let nid_c = peer.node_id.clone();
+                        div()
+                            .id(("hub-peer-ceil", h_idx * 200 + p_idx * 10 + m_i))
+                            .px(px(7.0))
+                            .py(px(2.5))
+                            .rounded(px(6.0))
+                            .bg(if active { t.selection } else { t.panel })
+                            .border_1()
+                            .border_color((if active { t.accent } else { t.border }).to_hsla())
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.app
+                                    .lock()
+                                    .expect("app lock")
+                                    .dispatch_remote_hub_action(
+                                        up_c.clone(),
+                                        RemoteAdminAction::SetWorkerCeiling {
+                                            node_id: nid_c.clone(),
+                                            max_ceiling: m,
+                                        },
+                                    );
+                                cx.notify();
+                            }))
+                            .text_size(px(10.5))
+                            .text_color((if active { t.accent } else { t.muted }).to_hsla())
+                            .child(lang.mode_compact(m))
                             .into_any_element()
                     })
                     .collect();
 
+                    let is_self = peer.pubkey_fp == snap.local_pubkey_fp;
+                    let up_rev = hub.upstream_id.clone();
+                    let nid_rev = peer.node_id.clone();
+
+                    div()
+                        .w_full()
+                        .p(px(10.0))
+                        .rounded(px(9.0))
+                        .bg(t.background)
+                        .border_1()
+                        .border_color(t.border_subtle.to_hsla())
+                        .flex()
+                        .flex_wrap()
+                        .justify_between()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(200.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(7.0))
+                                        .flex_wrap()
+                                        .child(render_status_dot(p_color, None, peer.online))
+                                        .child(
+                                            div()
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(t.text.to_hsla())
+                                                .child(peer.alias.clone()),
+                                        )
+                                        .when(peer.is_manager, |row| {
+                                            row.child(
+                                                div()
+                                                    .px(px(6.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(t.selection)
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(t.accent.to_hsla())
+                                                    .child(tr.nodes_manager_role_chip),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .font_family("monospace")
+                                                .text_size(px(11.0))
+                                                .text_color(p_color.to_hsla())
+                                                .child(format!(
+                                                    "{}{rtt_str}",
+                                                    if peer.online {
+                                                        tr.nodes_online_badge
+                                                    } else {
+                                                        tr.nodes_offline_badge
+                                                    }
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .font_family("monospace")
+                                        .text_size(px(10.5))
+                                        .text_color(t.muted.to_hsla())
+                                        .child(format!(
+                                            "{} · {}/{} · {ws_summary}",
+                                            peer.node_id, peer.os, peer.arch
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(5.0))
+                                .children(mode_chips)
+                                .when(!is_self, |row| {
+                                    row.child(waldo_button(
+                                        ("hub-peer-revoke", h_idx * 100 + p_idx),
+                                        t,
+                                        tr.nodes_tip_revoke_worker,
+                                        ButtonVariant::Ghost,
+                                        ButtonSize::Small,
+                                        Some(IconName::Trash),
+                                        true,
+                                        false,
+                                        Some(tr.nodes_tip_revoke_worker.into()),
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.app
+                                                .lock()
+                                                .expect("app lock")
+                                                .dispatch_remote_hub_action(
+                                                    up_rev.clone(),
+                                                    RemoteAdminAction::RevokeWorker {
+                                                        node_id: nid_rev.clone(),
+                                                    },
+                                                );
+                                            cx.notify();
+                                        }),
+                                    ))
+                                }),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+
+            let oauth_rows: Vec<AnyElement> = hub
+                .oauth_clients
+                .iter()
+                .enumerate()
+                .map(|(c_idx, oc)| {
+                    let up_oc = hub.upstream_id.clone();
+                    let cid_oc = oc.client_id.clone();
+                    let disp = oc
+                        .client_name
+                        .as_deref()
+                        .unwrap_or(oc.client_id.as_str())
+                        .to_string();
+                    let total_toks = oc.active_access_tokens + oc.active_refresh_tokens;
+
+                    div()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(8.0))
+                        .bg(t.background)
+                        .border_1()
+                        .border_color(t.border_subtle.to_hsla())
+                        .flex()
+                        .flex_wrap()
+                        .justify_between()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .font_family("monospace")
+                                .text_size(px(11.5))
+                                .text_color(t.text.to_hsla())
+                                .child(format!(
+                                    "{disp} · {} / {}",
+                                    oc.active_access_tokens, oc.active_refresh_tokens
+                                )),
+                        )
+                        .when(total_toks > 0, |row| {
+                            row.child(waldo_button(
+                                ("hub-oauth-rev", h_idx * 100 + c_idx),
+                                t,
+                                tr.nodes_hub_btn_revoke_tokens,
+                                ButtonVariant::Danger,
+                                ButtonSize::Small,
+                                None,
+                                false,
+                                false,
+                                None,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.app
+                                        .lock()
+                                        .expect("app lock")
+                                        .dispatch_remote_hub_action(
+                                            up_oc.clone(),
+                                            RemoteAdminAction::RevokeOAuthClientTokens {
+                                                client_id: cid_oc.clone(),
+                                            },
+                                        );
+                                    cx.notify();
+                                }),
+                            ))
+                        })
+                        .into_any_element()
+                })
+                .collect();
+
+            cards.push(
                 surface_card(
                     t,
                     radius,
-                    t.accent,
+                    t.accent.alpha(0.65),
                     div()
                         .w_full()
                         .px(px(18.0))
@@ -1964,19 +1824,14 @@ impl WaldoGuiView {
                                                 .font_family("monospace")
                                                 .text_size(px(11.0))
                                                 .text_color(t.muted.to_hsla())
-                                                .child(format!(
-                                                    "MCP={} · OAuth={} · {}",
-                                                    hub.mcp_enabled,
-                                                    hub.oauth_enabled,
-                                                    hub.hub_pubkey_fp
-                                                )),
+                                                .child(hub.hub_pubkey_fp.clone()),
                                         ),
                                 )
                                 .child(waldo_button(
                                     ("hub-mint-inv-btn", h_idx),
                                     t,
                                     tr.nodes_hub_btn_mint_invite,
-                                    ButtonVariant::Primary,
+                                    ButtonVariant::Outline,
                                     ButtonSize::Small,
                                     Some(IconName::Copy),
                                     false,
@@ -2002,13 +1857,17 @@ impl WaldoGuiView {
                                 .text_size(px(11.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(t.muted.to_hsla())
-                                .child(format!("{} ({})", tr.nodes_hub_peers_label, peer_rows.len())),
+                                .child(format!(
+                                    "{} ({})",
+                                    tr.nodes_hub_peers_label,
+                                    peer_rows.len()
+                                )),
                         )
                         .children(peer_rows)
                         .when(!oauth_rows.is_empty(), |col| {
                             col.child(
                                 div()
-                                    .pt(px(6.0))
+                                    .pt(px(4.0))
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.muted.to_hsla())
@@ -2021,25 +1880,558 @@ impl WaldoGuiView {
                             .children(oauth_rows)
                         }),
                 )
+                .into_any_element(),
+            );
+        }
+
+        // Focused Visual Empty State when no remote workers or managed hubs exist yet
+        if snap.workers.is_empty() && snap.managed_hubs.is_empty() {
+            cards.push(
+                surface_card(
+                    t,
+                    radius,
+                    t.border,
+                    div()
+                        .w_full()
+                        .px(px(24.0))
+                        .py(px(28.0))
+                        .gap(px(12.0))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .child(
+                            div()
+                                .w(px(42.0))
+                                .h(px(42.0))
+                                .rounded(px(12.0))
+                                .bg(t.selection)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(svg_icon(IconName::Flow, 19.0, t.accent)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(px(14.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(t.text.to_hsla())
+                                        .child(tr.nodes_empty_workers_title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(t.muted.to_hsla())
+                                        .child(tr.nodes_empty_workers_sub),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .pt(px(2.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .flex_wrap()
+                                .child(waldo_button(
+                                    "nodes-empty-invite-btn",
+                                    t,
+                                    tr.nodes_btn_invite,
+                                    ButtonVariant::Primary,
+                                    ButtonSize::Small,
+                                    Some(IconName::Plus),
+                                    false,
+                                    false,
+                                    None,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.app
+                                            .lock()
+                                            .expect("app lock")
+                                            .mint_node_invite_with_role_and_open(false);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(waldo_button(
+                                    "nodes-empty-scan-lan-btn",
+                                    t,
+                                    tr.nodes_lan_btn_scan,
+                                    ButtonVariant::Outline,
+                                    ButtonSize::Small,
+                                    Some(IconName::Refresh),
+                                    false,
+                                    false,
+                                    None,
+                                    cx.listener(|this, _, _, cx| {
+                                        let mut g = this.app.lock().expect("app lock");
+                                        if !g.config.cluster.lan_discovery {
+                                            g.toggle_lan_discovery();
+                                        }
+                                        g.cluster.probe_lan_peers();
+                                        g.nodes_subtab = NodesSubTab::Lan;
+                                        drop(g);
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
+                )
+                .into_any_element(),
+            );
+        }
+
+        div()
+            .w_full()
+            .gap(px(12.0))
+            .flex()
+            .flex_col()
+            .children(cards)
+            .into_any_element()
+    }
+
+    fn render_nodes_upstreams_tab(
+        &self,
+        t: &Theme,
+        lang: crate::i18n::Language,
+        radius: f32,
+        wide: bool,
+        snap: &crate::cluster::ClusterSnapshot,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let tr = lang.tr();
+
+        if snap.upstreams.is_empty() {
+            return surface_card(
+                t,
+                radius,
+                t.border,
+                div()
+                    .w_full()
+                    .px(px(24.0))
+                    .py(px(30.0))
+                    .gap(px(12.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(
+                        div()
+                            .w(px(42.0))
+                            .h(px(42.0))
+                            .rounded(px(12.0))
+                            .bg(t.selection)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(svg_icon(IconName::Link, 19.0, t.accent)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(t.text.to_hsla())
+                                    .child(tr.nodes_upstreams_empty_title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(t.muted.to_hsla())
+                                    .child(tr.nodes_upstreams_empty_sub),
+                            ),
+                    )
+                    .child(waldo_button(
+                        "nodes-upstreams-empty-join-btn",
+                        t,
+                        tr.nodes_btn_join_upstream,
+                        ButtonVariant::Primary,
+                        ButtonSize::Small,
+                        Some(IconName::Link),
+                        false,
+                        false,
+                        None,
+                        cx.listener(move |this, _, window, cx| {
+                            {
+                                let mut g = this.app.lock().expect("app lock");
+                                g.join_upstream_form =
+                                    JoinUpstreamForm::with_all_local_workspaces(&g.config);
+                                g.open_dialog(ActiveDialog::NodeJoinUpstream);
+                            }
+                            this.sync_inputs_from_app(wide, cx);
+                            this.join_uri_input.read(cx).focus(window);
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .into_any_element();
+        }
+
+        let upstream_cards: Vec<AnyElement> = snap
+            .upstreams
+            .iter()
+            .enumerate()
+            .map(|(u_idx, up)| {
+                let up_id = up.id.clone();
+                let (phase_color, phase_text, is_mgr) = match &up.phase {
+                    UpstreamPhase::Connected {
+                        assigned_node_id,
+                        is_manager,
+                        ..
+                    } => (
+                        t.success,
+                        lang.fmt_upstream_connected(assigned_node_id, up.rtt_ms),
+                        *is_manager,
+                    ),
+                    UpstreamPhase::WaitingSasApproval { sas_code } => {
+                        (t.warning, lang.fmt_upstream_waiting_sas(sas_code), false)
+                    }
+                    UpstreamPhase::Connecting => {
+                        (t.muted, tr.nodes_upstream_connecting.to_string(), false)
+                    }
+                    UpstreamPhase::Disconnected { error } => (t.danger, error.clone(), false),
+                    UpstreamPhase::Disabled => {
+                        (t.muted, tr.nodes_upstream_disabled.to_string(), false)
+                    }
+                };
+
+                surface_card(
+                    t,
+                    radius,
+                    t.border,
+                    div()
+                        .w_full()
+                        .px(px(18.0))
+                        .py(px(14.0))
+                        .flex()
+                        .flex_wrap()
+                        .justify_between()
+                        .items_center()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(220.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(11.0))
+                                .child(
+                                    div()
+                                        .w(px(36.0))
+                                        .h(px(36.0))
+                                        .rounded(px(10.0))
+                                        .bg(t.secondary)
+                                        .border_1()
+                                        .border_color(t.border.to_hsla())
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .flex_none()
+                                        .child(svg_icon(IconName::Link, 16.0, phase_color)),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.5))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(7.0))
+                                                .flex_wrap()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(14.0))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(t.text.to_hsla())
+                                                        .child(up.alias.clone()),
+                                                )
+                                                .when(is_mgr, |row| {
+                                                    row.child(
+                                                        div()
+                                                            .px(px(6.5))
+                                                            .py(px(1.5))
+                                                            .rounded(px(5.0))
+                                                            .bg(t.selection)
+                                                            .text_size(px(10.5))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(t.accent.to_hsla())
+                                                            .child(tr.nodes_manager_role_chip),
+                                                    )
+                                                })
+                                                .child(render_status_dot(phase_color, None, true))
+                                                .child(
+                                                    div()
+                                                        .font_family("monospace")
+                                                        .text_size(px(11.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(phase_color.to_hsla())
+                                                        .child(phase_text),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family("monospace")
+                                                .text_size(px(11.0))
+                                                .text_color(t.muted.to_hsla())
+                                                .child(format!(
+                                                    "{} · {}",
+                                                    up.url, up.gateway_pubkey_fp
+                                                )),
+                                        ),
+                                ),
+                        )
+                        .child(waldo_button(
+                            ("upstream-disconnect-btn", u_idx),
+                            t,
+                            tr.nodes_btn_disconnect_upstream,
+                            ButtonVariant::Outline,
+                            ButtonSize::Small,
+                            None,
+                            false,
+                            false,
+                            None,
+                            cx.listener(move |this, _, _, cx| {
+                                let mut g = this.app.lock().expect("app lock");
+                                g.disconnect_upstream_and_persist(&up_id);
+                                let msg = g.language.tr().nodes_toast_upstream_removed;
+                                g.show_toast(msg);
+                                drop(g);
+                                cx.notify();
+                            }),
+                        )),
+                )
                 .into_any_element()
             })
             .collect();
 
         div()
             .w_full()
-            .gap(px(14.0))
+            .gap(px(12.0))
             .flex()
             .flex_col()
-            .when_some(airlock_banner, |col, b| col.child(b))
-            .when_some(lan_knock_banner, |col, b| col.child(b))
-            .children(remote_approval_banners)
-            .child(hero_card)
-            .child(mcp_feature_card)
-            .child(mgmt_feature_card)
-            .children(managed_hub_cards)
-            .children(worker_cards)
-            .child(lan_card)
-            .child(upstreams_card)
+            .children(upstream_cards)
+            .into_any_element()
+    }
+
+    fn render_nodes_lan_tab(
+        &self,
+        t: &Theme,
+        lang: crate::i18n::Language,
+        radius: f32,
+        snap: &crate::cluster::ClusterSnapshot,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let tr = lang.tr();
+
+        if !snap.lan_discovery {
+            return surface_card(
+                t,
+                radius,
+                t.border,
+                div()
+                    .w_full()
+                    .px(px(24.0))
+                    .py(px(30.0))
+                    .gap(px(12.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(
+                        div()
+                            .w(px(42.0))
+                            .h(px(42.0))
+                            .rounded(px(12.0))
+                            .bg(t.selection)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(svg_icon(IconName::Globe, 19.0, t.accent)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(t.text.to_hsla())
+                                    .child(tr.nodes_lan_disabled_title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(t.muted.to_hsla())
+                                    .child(tr.nodes_lan_desc),
+                            ),
+                    )
+                    .child(waldo_button(
+                        "nodes-lan-enable-cta-btn",
+                        t,
+                        tr.nodes_lan_btn_enable,
+                        ButtonVariant::Primary,
+                        ButtonSize::Small,
+                        Some(IconName::Refresh),
+                        false,
+                        false,
+                        None,
+                        cx.listener(|this, _, _, cx| {
+                            let mut g = this.app.lock().expect("app lock");
+                            g.toggle_lan_discovery();
+                            g.cluster.probe_lan_peers();
+                            drop(g);
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .into_any_element();
+        }
+
+        let peer_rows: Vec<AnyElement> = if snap.lan_peers.is_empty() {
+            vec![
+                div()
+                    .w_full()
+                    .py(px(18.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(t.muted.to_hsla())
+                            .child(tr.nodes_lan_empty),
+                    )
+                    .into_any_element(),
+            ]
+        } else {
+            snap.lan_peers
+                .iter()
+                .enumerate()
+                .map(|(p_idx, peer)| {
+                    let pubkey_for_knock = peer.pubkey_b64.clone();
+                    div()
+                        .w_full()
+                        .px(px(14.0))
+                        .py(px(11.0))
+                        .rounded(px(10.0))
+                        .bg(t.background)
+                        .border_1()
+                        .border_color(t.border_subtle.to_hsla())
+                        .flex()
+                        .flex_wrap()
+                        .justify_between()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(t.text.to_hsla())
+                                        .child(format!(
+                                            "{} ({})",
+                                            peer.alias,
+                                            peer.endpoint_host_port()
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .font_family("monospace")
+                                        .text_size(px(11.0))
+                                        .text_color(t.muted.to_hsla())
+                                        .child(format!(
+                                            "{}/{} · {}",
+                                            peer.os, peer.arch, peer.pubkey_fp
+                                        )),
+                                ),
+                        )
+                        .child(waldo_button(
+                            ("lan-peer-knock-btn", p_idx),
+                            t,
+                            tr.nodes_lan_btn_pair,
+                            ButtonVariant::Primary,
+                            ButtonSize::Small,
+                            Some(IconName::Link),
+                            false,
+                            false,
+                            None,
+                            cx.listener(move |this, _, _, cx| {
+                                this.app
+                                    .lock()
+                                    .expect("app lock")
+                                    .initiate_lan_peer_knock(pubkey_for_knock.clone());
+                                cx.notify();
+                            }),
+                        ))
+                        .into_any_element()
+                })
+                .collect()
+        };
+
+        surface_card(
+            t,
+            radius,
+            t.border,
+            div()
+                .w_full()
+                .px(px(18.0))
+                .py(px(15.0))
+                .gap(px(12.0))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .justify_between()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(render_status_dot(t.success, None, true))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(t.muted.to_hsla())
+                                        .child(tr.nodes_lan_active_hint),
+                                ),
+                        )
+                        .child(waldo_button(
+                            "nodes-lan-scan-btn",
+                            t,
+                            tr.nodes_lan_btn_scan,
+                            ButtonVariant::Outline,
+                            ButtonSize::Small,
+                            Some(IconName::Refresh),
+                            false,
+                            false,
+                            None,
+                            cx.listener(|this, _, _, cx| {
+                                this.app.lock().expect("app lock").cluster.probe_lan_peers();
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .children(peer_rows),
+        )
+        .into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2082,9 +2474,7 @@ impl WaldoGuiView {
                     cx.listener(move |this, _, _, cx| {
                         let mut g = this.app.lock().expect("app lock");
                         match g.toggle_client_qualified_workspace_access(
-                            &cid_click,
-                            &nid_click,
-                            &wid_click,
+                            &cid_click, &nid_click, &wid_click,
                         ) {
                             Ok(()) => {
                                 let msg = g.language.fmt_client_ws_updated_toast(&cid_click);
@@ -2131,18 +2521,6 @@ impl WaldoGuiView {
                             .flex_wrap()
                             .child(
                                 div()
-                                    .px(px(7.0))
-                                    .py(px(1.5))
-                                    .rounded(px(5.0))
-                                    .bg(t.secondary)
-                                    .font_family("monospace")
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(t.accent.to_hsla())
-                                    .child(format!("{node_id}/{ws_id}")),
-                            )
-                            .child(
-                                div()
                                     .text_size(px(13.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.text.to_hsla())
@@ -2150,10 +2528,14 @@ impl WaldoGuiView {
                             )
                             .child(
                                 div()
+                                    .px(px(6.5))
+                                    .py(px(1.0))
+                                    .rounded(px(5.0))
+                                    .bg(t.secondary)
                                     .font_family("monospace")
-                                    .text_size(px(11.0))
+                                    .text_size(px(10.5))
                                     .text_color(mode_fg.to_hsla())
-                                    .child(lang.mode_short(mode)),
+                                    .child(lang.mode_compact(mode)),
                             ),
                     )
                     .child(
@@ -2169,6 +2551,7 @@ impl WaldoGuiView {
                     div()
                         .flex()
                         .items_center()
+                        .justify_end()
                         .gap(px(5.0))
                         .flex_wrap()
                         .children(client_chips),
@@ -2203,19 +2586,13 @@ impl WaldoGuiView {
         let is_mgmt_invite = invite_opt.as_ref().is_some_and(|i| i.grant_management);
         let fp = invite_opt
             .as_ref()
-            .map(|i| {
-                if is_mgmt_invite {
-                    format!("{} · [{}]", i.pubkey_fp, tr.nodes_manager_role_chip)
-                } else {
-                    i.pubkey_fp.clone()
-                }
-            })
+            .map(|i| i.pubkey_fp.clone())
             .unwrap_or_default();
         let uri_for_copy = join_uri.clone();
 
         let body = div()
             .w_full()
-            .gap(px(14.0))
+            .gap(px(13.0))
             .flex()
             .flex_col()
             .child(
@@ -2268,6 +2645,25 @@ impl WaldoGuiView {
                             .text_color(t.accent.to_hsla())
                             .child(join_uri),
                     ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .child(render_access_toggle_chip(
+                        t,
+                        "node-invite-grant-mgmt-toggle",
+                        tr.nodes_invite_grant_mgmt_chip.to_string(),
+                        is_mgmt_invite,
+                        cx.listener(move |this, _, _, cx| {
+                            this.app
+                                .lock()
+                                .expect("app lock")
+                                .mint_node_invite_with_role_and_open(!is_mgmt_invite);
+                            cx.notify();
+                        }),
+                    )),
             )
             .child(
                 div()
@@ -2465,6 +2861,7 @@ impl WaldoGuiView {
                             let mut g = this.app.lock().expect("app lock");
                             match g.submit_join_upstream_form() {
                                 Ok(_) => {
+                                    g.nodes_subtab = NodesSubTab::Upstreams;
                                     let msg = g.language.tr().nodes_toast_upstream_added;
                                     g.show_toast(msg);
                                     g.close_dialog(ActiveDialog::NodeJoinUpstream);
@@ -2532,8 +2929,11 @@ impl WaldoGuiView {
 
         let (pairing_id, sas_code, alias, meta_line, ws_summary) = match pending_opt {
             Some(p) => {
-                let ws_names: Vec<String> =
-                    p.candidate_workspaces.iter().map(|w| w.alias.clone()).collect();
+                let ws_names: Vec<String> = p
+                    .candidate_workspaces
+                    .iter()
+                    .map(|w| w.alias.clone())
+                    .collect();
                 let alias_disp = if p.grant_management_requested {
                     format!("{} [{}]", p.alias, tr.nodes_manager_role_chip)
                 } else {
@@ -2605,35 +3005,29 @@ impl WaldoGuiView {
             .child(
                 div()
                     .w_full()
-                    .p(px(16.0))
+                    .py(px(18.0))
+                    .px(px(16.0))
                     .rounded(px(12.0))
                     .bg(t.background)
                     .border_1()
                     .border_color(t.border.to_hsla())
-                    .gap(px(6.0))
+                    .gap(px(7.0))
                     .flex()
                     .flex_col()
                     .items_center()
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(12.0))
                             .text_color(t.muted.to_hsla())
                             .child(tr.nodes_airlock_sas_hint),
                     )
                     .child(
                         div()
                             .font_family("monospace")
-                            .text_size(px(28.0))
+                            .text_size(px(30.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(t.accent.to_hsla())
                             .child(sas_code),
-                    )
-                    .child(
-                        div()
-                            .font_family("monospace")
-                            .text_size(px(10.5))
-                            .text_color(t.subtle_text.to_hsla())
-                            .child("HKDF-SHA256(Ed25519 || X25519 Transcript)"),
                     ),
             )
             .child(
@@ -2680,13 +3074,7 @@ impl WaldoGuiView {
                             .text_color(t.text.to_hsla())
                             .child(tr.nodes_airlock_ceiling_label),
                     )
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .gap(px(8.0))
-                            .children(ceiling_buttons),
-                    ),
+                    .child(div().w_full().flex().gap(px(8.0)).children(ceiling_buttons)),
             )
             .child(
                 div()
@@ -2730,6 +3118,7 @@ impl WaldoGuiView {
                             let mut g = this.app.lock().expect("app lock");
                             match g.approve_node_airlock(&pid_approve) {
                                 Ok(_) => {
+                                    g.nodes_subtab = NodesSubTab::Workers;
                                     let msg = g.language.tr().nodes_toast_paired;
                                     g.show_toast(msg);
                                 }

@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::{broadcast, mpsc};
 
-const MULTICAST_GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 87, 87);
-const DISCOVERY_PORT: u16 = 18787;
+pub(crate) const MULTICAST_GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 87, 87);
+pub(crate) const DISCOVERY_PORT: u16 = 18787;
 const BEACON_MAGIC: &str = "waldo-lan-v2";
 const BEACON_MAX_SKEW_SECS: i64 = 60;
 const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(8);

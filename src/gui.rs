@@ -13,9 +13,10 @@ use crate::cluster::{
     ClusterManager, ClusterSnapshot, crypto::NodeIdentity, protocol::RemoteAdminAction,
 };
 use crate::config::{
-    Config, InstanceLock, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, PersistedSecrets, PersistedUiState,
-    SecurityConfig, SecurityMode, WorkspaceProfile, clean_canonicalize, default_workspace_alias,
-    make_unique_workspace_id, secrets_path_for_config, ui_state_path_for_config, user_home_dir,
+    Config, GuiWakeListener, InstanceLock, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, PersistedSecrets,
+    PersistedUiState, SecurityConfig, SecurityMode, WorkspaceProfile, clean_canonicalize,
+    default_workspace_alias, make_unique_workspace_id, secrets_path_for_config,
+    try_wake_running_gui_instance, ui_state_path_for_config, user_home_dir,
 };
 use crate::file_queue::FileMutationQueue;
 use crate::gui::icons::{APP_ICON_PNG, waldo_assets};
@@ -69,6 +70,11 @@ pub(crate) const COMPACT_MAX_WIDTH: i32 = 540;
 pub(crate) const WIDE_LAYOUT_BREAKPOINT: f32 = 860.0;
 pub(crate) const SIDEBAR_WIDTH: i32 = 216;
 pub(crate) const WINDOW_CORNER_RADIUS: f32 = 14.0;
+/// macOS traffic-light origin `(x, y)` inside `44px` unified headers (`y = 15 + 14/2 = 22px` optical center).
+pub(crate) const MACOS_TRAFFIC_LIGHT_POS: (f32, f32) = (16.0, 15.0);
+/// Horizontal inset (`px`) reserving clear breathing room to the right of macOS traffic lights (`16..70px`).
+pub(crate) const MACOS_TRAFFIC_LIGHT_CLEARANCE_X: f32 = 82.0;
+pub(crate) const UNIFIED_HEADER_HEIGHT: f32 = 44.0;
 const APP_ID: &str = "io.waldo.mcp";
 #[cfg(target_os = "linux")]
 const APP_ICON_SVG: &[u8] = include_bytes!("../assets/logo.svg");
@@ -320,6 +326,25 @@ enum RuntimeEvent {
 const AUTO_UPDATE_INITIAL_DELAY: Duration = Duration::from_secs(2);
 const AUTO_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum NodesSubTab {
+    #[default]
+    Workers,
+    Upstreams,
+    Lan,
+}
+
+impl NodesSubTab {
+    #[inline]
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::Workers => 0,
+            Self::Upstreams => 1,
+            Self::Lan => 2,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum UpdateInFlight {
     Check,
@@ -444,7 +469,11 @@ impl JoinUpstreamForm {
         Self {
             uri_input: String::new(),
             alias_input: String::new(),
-            expose_workspaces: cfg.effective_workspaces().into_iter().map(|w| w.id).collect(),
+            expose_workspaces: cfg
+                .effective_workspaces()
+                .into_iter()
+                .map(|w| w.id)
+                .collect(),
             error: None,
         }
     }
@@ -502,6 +531,7 @@ pub struct WaldoGuiApp {
 
     // UI navigation, appearance, localization & OAuth approval focus state
     pub(crate) active_tab: NavTab,
+    pub(crate) nodes_subtab: NodesSubTab,
     pub(crate) active_dialog: Option<ActiveDialog>,
     pub(crate) is_dark: bool,
     pub(crate) language: Language,
@@ -511,6 +541,7 @@ pub struct WaldoGuiApp {
     pub(crate) dismissed_consent_nonce: Option<String>,
     pub(crate) inspecting_consent_nonce: Option<String>,
     pub(crate) pending_window_wakeup: bool,
+    pub(crate) ipc_window_wakeup: Arc<AtomicBool>,
     pub(crate) pending_clipboard_text: Option<String>,
     pub(crate) last_alerted_remote_pending_key: Option<String>,
     pub(crate) logs: VecDeque<Arc<CachedLogItem>>,
@@ -543,7 +574,13 @@ pub struct WaldoGuiApp {
 
 impl WaldoGuiApp {
     pub fn new(mut config: Config, config_path: Option<PathBuf>, auto_start: bool) -> Result<Self> {
-        config.ensure_workspaces_populated();
+        let skipped_missing_roots = config.recover_missing_workspaces_for_gui();
+        if auto_start
+            && !skipped_missing_roots.is_empty()
+            && let Some(ref path) = config_path
+        {
+            let _ = config.save_to_file(path);
+        }
         let mut secrets = match &config_path {
             Some(path) => PersistedSecrets::load_or_init_for_config(&config, path)?,
             None => PersistedSecrets::default(),
@@ -574,9 +611,8 @@ impl WaldoGuiApp {
         }
         config.sync_legacy_security_from_workspaces();
         let audit = Arc::new(AuditLogger::from_config(&config.audit));
-        let (node_identity, canonical_pkcs8) = NodeIdentity::from_pkcs8_b64_or_generate(
-            secrets.node_identity_pkcs8_b64.as_deref(),
-        )?;
+        let (node_identity, canonical_pkcs8) =
+            NodeIdentity::from_pkcs8_b64_or_generate(secrets.node_identity_pkcs8_b64.as_deref())?;
         if secrets.node_identity_pkcs8_b64.as_deref() != Some(canonical_pkcs8.as_str()) {
             secrets.node_identity_pkcs8_b64 = Some(canonical_pkcs8);
             if let Some(ref p) = config_path {
@@ -592,12 +628,7 @@ impl WaldoGuiApp {
         );
         registry.attach_cluster(Arc::downgrade(&cluster));
         let cluster_snapshot = Arc::new(cluster.snapshot());
-        let mut expanded_worker_nodes: HashSet<String> = cluster_snapshot
-            .workers
-            .iter()
-            .map(|w| w.node_id.clone())
-            .collect();
-        expanded_worker_nodes.insert("local".to_string());
+        let expanded_worker_nodes: HashSet<String> = HashSet::new();
         let join_upstream_form = JoinUpstreamForm::with_all_local_workspaces(&config);
         let dispatcher = Arc::new(McpDispatcher::new(registry.clone(), audit.clone()));
         dispatcher.set_mcp_enabled(config.server.mcp_enabled);
@@ -709,6 +740,7 @@ impl WaldoGuiApp {
             secrets_dirty_at: None,
             secrets_io_lock: Arc::new(Mutex::new(())),
             active_tab: NavTab::Status,
+            nodes_subtab: NodesSubTab::Workers,
             active_dialog: None,
             is_dark: initial_is_dark,
             language: initial_language,
@@ -718,6 +750,7 @@ impl WaldoGuiApp {
             dismissed_consent_nonce: None,
             inspecting_consent_nonce: None,
             pending_window_wakeup: false,
+            ipc_window_wakeup: Arc::new(AtomicBool::new(false)),
             pending_clipboard_text: None,
             last_alerted_remote_pending_key: None,
             logs: initial_logs,
@@ -746,8 +779,18 @@ impl WaldoGuiApp {
             banner_entrance: KeyedEntrance::default(),
             update_banner_entrance: KeyedEntrance::default(),
             endpoint_copied_at: None,
-            active_toast: None,
+            active_toast: (!skipped_missing_roots.is_empty()).then(|| ActiveToast {
+                message: initial_language
+                    .fmt_toast_skipped_missing_workspaces(skipped_missing_roots.len()),
+                shown_at: Instant::now(),
+            }),
         })
+    }
+
+    #[inline]
+    pub(crate) fn take_pending_window_wakeup(&mut self) -> bool {
+        std::mem::take(&mut self.pending_window_wakeup)
+            || self.ipc_window_wakeup.swap(false, Ordering::SeqCst)
     }
 
     pub(crate) fn open_dialog(&mut self, dlg: ActiveDialog) {
@@ -929,10 +972,11 @@ impl WaldoGuiApp {
         }
         self.language = lang;
         self.ui_state.language = lang;
-        if let Some(ref tray) = self.tray
-            && let Some(menu) = build_tray_menu(lang)
-        {
-            tray.set_menu(Some(Box::new(menu)));
+        if let Some(ref tray) = self.tray {
+            if let Some(menu) = build_tray_menu(lang) {
+                tray.set_menu(Some(Box::new(menu)));
+            }
+            let _ = tray.set_tooltip(Some(lang.tr().tray_tooltip));
         }
         if let Some(prev) = self.inspected_log.take() {
             self.inspected_log = Some(InspectedLogCache::from_entry(prev.entry, lang));
@@ -1009,12 +1053,11 @@ impl WaldoGuiApp {
         self.ui_state.auto_check_updates = auto_check;
         self.flush_ui_state();
         if auto_check {
-            let should_check_now = !self.update_ui.auto_checked_once
-                || self
-                    .update_ui
-                    .snapshot
-                    .as_ref()
-                    .is_some_and(|s| s.phase == UpdatePhase::Idle && s.target_version.is_none());
+            let should_check_now =
+                !self.update_ui.auto_checked_once
+                    || self.update_ui.snapshot.as_ref().is_some_and(|s| {
+                        s.phase == UpdatePhase::Idle && s.target_version.is_none()
+                    });
             if should_check_now {
                 self.start_update_check(true);
             }
@@ -1076,7 +1119,10 @@ impl WaldoGuiApp {
         self.secrets_dirty_at = None;
         self.sync_secrets_from_oauth();
         if let Some(ref path) = self.config_path {
-            let _io_guard = self.secrets_io_lock.lock().expect("secrets io lock poisoned");
+            let _io_guard = self
+                .secrets_io_lock
+                .lock()
+                .expect("secrets io lock poisoned");
             self.secrets.save_to_file(&secrets_path_for_config(path))?;
         }
         Ok(())
@@ -1401,8 +1447,7 @@ impl WaldoGuiApp {
         if prompt.ready_to_restart {
             if self.update_ui.notified_ready_version.as_deref() != Some(version.as_str()) {
                 self.update_ui.notified_ready_version = Some(version.clone());
-                self.update_ui.pending_toast =
-                    Some(self.language.fmt_toast_update_ready(&version));
+                self.update_ui.pending_toast = Some(self.language.fmt_toast_update_ready(&version));
             }
         } else if self.update_ui.notified_version.as_deref() != Some(version.as_str()) {
             self.update_ui.notified_version = Some(version.clone());
@@ -1768,11 +1813,7 @@ impl WaldoGuiApp {
         let canonical = clean_canonicalize(&expanded)
             .map_err(|e| format!("{}: {} ({e})", tr.err_ws_path_empty, expanded.display()))?;
         if !canonical.is_dir() {
-            return Err(format!(
-                "{}: {}",
-                tr.err_ws_path_empty,
-                canonical.display()
-            ));
+            return Err(format!("{}: {}", tr.err_ws_path_empty, canonical.display()));
         }
 
         self.config.ensure_workspaces_populated();
@@ -1795,11 +1836,7 @@ impl WaldoGuiApp {
         };
 
         let is_edit = if let Some(ref edit_id) = editing_id
-            && let Some(existing) = self
-                .config
-                .workspaces
-                .iter_mut()
-                .find(|w| &w.id == edit_id)
+            && let Some(existing) = self.config.workspaces.iter_mut().find(|w| &w.id == edit_id)
         {
             existing.path = canonical;
             existing.alias = resolved_alias.clone();
@@ -1876,11 +1913,7 @@ impl WaldoGuiApp {
         if self.config.workspaces.len() <= 1 {
             return None;
         }
-        let idx = self
-            .config
-            .workspaces
-            .iter()
-            .position(|w| w.id == ws_id)?;
+        let idx = self.config.workspaces.iter().position(|w| w.id == ws_id)?;
         let removed = self.config.workspaces.remove(idx);
         let _ = self.reload_workspaces_and_persist();
         Some(removed.alias)
@@ -2082,16 +2115,6 @@ impl WaldoGuiApp {
 
         let next_trusted = self.cluster.export_trusted_workers();
         if self.secrets.trusted_workers != next_trusted {
-            for w in &next_trusted {
-                if !self
-                    .secrets
-                    .trusted_workers
-                    .iter()
-                    .any(|prev| prev.node_id == w.node_id)
-                {
-                    self.expanded_worker_nodes.insert(w.node_id.clone());
-                }
-            }
             self.secrets.trusted_workers = next_trusted;
             self.schedule_secrets_persist();
         }
@@ -2106,19 +2129,16 @@ impl WaldoGuiApp {
             let _ = self.persist_config();
         }
 
-        let remote_pending_key = snap
-            .managed_hubs
-            .iter()
-            .find_map(|h| {
-                h.pending_oauth_consents
-                    .first()
-                    .map(|p| format!("oauth:{}:{}", h.upstream_id, p.nonce))
-                    .or_else(|| {
-                        h.pending_airlocks
-                            .first()
-                            .map(|a| format!("airlock:{}:{}", h.upstream_id, a.pairing_id))
-                    })
-            });
+        let remote_pending_key = snap.managed_hubs.iter().find_map(|h| {
+            h.pending_oauth_consents
+                .first()
+                .map(|p| format!("oauth:{}:{}", h.upstream_id, p.nonce))
+                .or_else(|| {
+                    h.pending_airlocks
+                        .first()
+                        .map(|a| format!("airlock:{}:{}", h.upstream_id, a.pairing_id))
+                })
+        });
         if let Some(ref key) = remote_pending_key {
             if self.last_alerted_remote_pending_key.as_ref() != Some(key) {
                 self.last_alerted_remote_pending_key = Some(key.clone());
@@ -2145,7 +2165,8 @@ impl WaldoGuiApp {
 
     pub(crate) fn toggle_mcp_server_feature(&mut self) {
         self.config.server.mcp_enabled = !self.config.server.mcp_enabled;
-        self.dispatcher.set_mcp_enabled(self.config.server.mcp_enabled);
+        self.dispatcher
+            .set_mcp_enabled(self.config.server.mcp_enabled);
         {
             let _enter = self.runtime.as_ref().map(|rt| rt.enter());
             self.cluster.reload_config(&self.config);
@@ -2171,10 +2192,7 @@ impl WaldoGuiApp {
             self.cluster.reload_config(&self.config);
         }
         if let Some(ref oauth) = self.oauth {
-            oauth.set_security_posture(
-                self.registry.security_mode(),
-                self.dispatcher.tool_names(),
-            );
+            oauth.set_security_posture(self.registry.security_mode(), self.dispatcher.tool_names());
         }
         self.refresh_cluster_snapshot();
     }
@@ -2201,7 +2219,10 @@ impl WaldoGuiApp {
             .iter()
             .find(|w| w.node_id == node_id)
             .is_some_and(|w| w.is_manager);
-        if self.cluster.set_worker_manager_role(node_id, !currently_mgr) {
+        if self
+            .cluster
+            .set_worker_manager_role(node_id, !currently_mgr)
+        {
             let _ = self.persist_secrets();
             self.refresh_cluster_snapshot();
         }
@@ -2780,9 +2801,10 @@ impl WaldoGuiApp {
         let mut used_ids = HashSet::new();
         let mut next_workspaces = Vec::with_capacity(canonical_roots.len());
         for root in &canonical_roots {
-            if let Some(existing) = prev_workspaces.iter().find(|w| {
-                clean_canonicalize(&w.path).unwrap_or_else(|_| w.path.clone()) == *root
-            }) {
+            if let Some(existing) = prev_workspaces
+                .iter()
+                .find(|w| clean_canonicalize(&w.path).unwrap_or_else(|_| w.path.clone()) == *root)
+            {
                 let id = make_unique_workspace_id(&existing.id, &mut used_ids);
                 next_workspaces.push(WorkspaceProfile {
                     id,
@@ -2843,12 +2865,308 @@ fn bind_waldo_global_keys(cx: &mut App, initial_theme: ThemeId) {
     ]);
 }
 
+/// Cached native OS window frame state so DWM / AppKit FFI runs only when effective colors change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NativeChromeSyncState {
+    pub is_dark: bool,
+    pub caption_colorref: u32,
+    pub text_colorref: u32,
+    pub border_colorref: u32,
+}
+
+/// Custom client-side Minimize / Maximize / Close buttons are shown exclusively on Linux
+/// when client-side decorations (`Decorations::Client`) are active; Windows and macOS always
+/// use genuine OS-rendered native window controls.
+#[inline]
+pub(crate) fn should_show_custom_window_controls(
+    is_linux: bool,
+    decorations: gpui::Decorations,
+) -> bool {
+    is_linux && matches!(decorations, gpui::Decorations::Client { .. })
+}
+
+#[inline]
+pub(crate) fn uses_custom_window_controls(window: &gpui::Window) -> bool {
+    should_show_custom_window_controls(cfg!(target_os = "linux"), window.window_decorations())
+}
+
+/// macOS traffic lights float inside the top-left of our full-size content view when windowed/zoomed,
+/// and automatically relocate to the reveal-on-hover menu bar in native fullscreen.
+#[inline]
+pub(crate) fn macos_traffic_light_inset_active(is_macos: bool, is_fullscreen: bool) -> bool {
+    is_macos && !is_fullscreen
+}
+
+/// Converts a `perch_ui::Color` (`0xRRGGBB`) into a Win32 `COLORREF` (`0x00BBGGRR`).
+#[inline]
+pub(crate) fn color_to_win32_colorref(c: perch_ui::Color) -> u32 {
+    let hex = c.to_hex();
+    let r = (hex >> 16) & 0xff;
+    let g = (hex >> 8) & 0xff;
+    let b = hex & 0xff;
+    (b << 16) | (g << 8) | r
+}
+
+/// Platform-tailored `TitlebarOptions`:
+/// - **Windows**: native OS DWM titlebar & caption buttons (`appears_transparent: false`, Snap Layouts preserved)
+/// - **macOS**: unified full-size content view (`appears_transparent: true`) with native traffic lights centered in `44px` headers
+/// - **Linux**: frameless client-decorated window (`appears_transparent: true`) paired with `WindowDecorations::Client`
+pub(crate) fn platform_titlebar_options(is_windows: bool, is_macos: bool) -> TitlebarOptions {
+    TitlebarOptions {
+        title: Some("Waldo".into()),
+        appears_transparent: !is_windows,
+        traffic_light_position: is_macos
+            .then(|| point(px(MACOS_TRAFFIC_LIGHT_POS.0), px(MACOS_TRAFFIC_LIGHT_POS.1))),
+    }
+}
+
+#[inline]
+pub(crate) fn platform_window_background(is_linux: bool) -> WindowBackgroundAppearance {
+    if is_linux {
+        WindowBackgroundAppearance::Transparent
+    } else {
+        WindowBackgroundAppearance::Opaque
+    }
+}
+
+/// Handles drag-to-move and double-click zoom on unified custom header strips (Linux CSD & macOS full-size content view).
+/// On Windows, the native DWM titlebar owns window dragging, Aero Snap, and double-click maximize natively.
+pub(crate) fn handle_custom_titlebar_mouse_down(
+    ev: &gpui::MouseDownEvent,
+    window: &mut gpui::Window,
+) {
+    #[cfg(target_os = "linux")]
+    if matches!(
+        window.window_decorations(),
+        gpui::Decorations::Client { .. }
+    ) {
+        if ev.click_count >= 2 {
+            window.zoom_window();
+        } else {
+            window.start_window_move();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if ev.click_count >= 2 {
+            window.titlebar_double_click();
+        } else {
+            start_macos_window_drag(window);
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = (ev, window);
+}
+
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
+fn raw_platform_window_handle(window: &gpui::Window) -> Option<raw_window_handle::RawWindowHandle> {
+    raw_window_handle::HasWindowHandle::window_handle(window)
+        .ok()
+        .map(|h| h.as_raw())
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unexpected_cfgs)]
+fn start_macos_window_drag(window: &gpui::Window) {
+    use objc::{class, msg_send, runtime::Object, sel, sel_impl};
+    use raw_window_handle::RawWindowHandle;
+
+    const NS_EVENT_TYPE_LEFT_MOUSE_DOWN: usize = 1;
+
+    let Some(RawWindowHandle::AppKit(appkit)) = raw_platform_window_handle(window) else {
+        return;
+    };
+    // SAFETY: GPUI invokes `on_mouse_down` synchronously on the main AppKit thread while `GPUIView`
+    // and its owning `NSWindow` are live; verifying `NSEventTypeLeftMouseDown` ensures `currentEvent`
+    // is the active mouse-down event expected by `-[NSWindow performWindowDragWithEvent:]`.
+    unsafe {
+        let ns_view = appkit.ns_view.as_ptr().cast::<Object>();
+        if ns_view.is_null() {
+            return;
+        }
+        let ns_window: *mut Object = msg_send![ns_view, window];
+        if ns_window.is_null() {
+            return;
+        }
+        let ns_app: *mut Object = msg_send![class!(NSApplication), sharedApplication];
+        if ns_app.is_null() {
+            return;
+        }
+        let current_event: *mut Object = msg_send![ns_app, currentEvent];
+        if current_event.is_null() {
+            return;
+        }
+        let event_type: usize = msg_send![current_event, type];
+        if event_type == NS_EVENT_TYPE_LEFT_MOUSE_DOWN {
+            let _: () = msg_send![ns_window, performWindowDragWithEvent: current_event];
+        }
+    }
+}
+
+/// Synchronizes native OS window chrome (Windows 10/11 DWM dark mode + Win11 caption/text/border colors;
+/// macOS `NSWindow` Aqua/DarkAqua appearance) with Waldo's active theme so native titlebars and window
+/// borders blend seamlessly into the console and Pairing Airlock palettes.
+pub(crate) fn sync_native_window_chrome(
+    window: &gpui::Window,
+    cache: &mut Option<NativeChromeSyncState>,
+    is_dark: bool,
+    caption_bg: perch_ui::Color,
+    caption_fg: perch_ui::Color,
+    border_c: perch_ui::Color,
+) {
+    let next = NativeChromeSyncState {
+        is_dark,
+        caption_colorref: color_to_win32_colorref(caption_bg),
+        text_colorref: color_to_win32_colorref(caption_fg),
+        border_colorref: color_to_win32_colorref(border_c),
+    };
+    if *cache == Some(next) {
+        return;
+    }
+    let prev_dark = cache.map(|s| s.is_dark);
+    *cache = Some(next);
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = prev_dark;
+        apply_windows_dwm_chrome(window, next);
+    }
+
+    #[cfg(target_os = "macos")]
+    if prev_dark != Some(is_dark) {
+        apply_macos_window_appearance(window, is_dark);
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let _ = (window, prev_dark);
+}
+
+#[cfg(target_os = "windows")]
+fn apply_windows_dwm_chrome(window: &gpui::Window, state: NativeChromeSyncState) {
+    use raw_window_handle::RawWindowHandle;
+
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWA_CAPTION_COLOR: u32 = 35;
+    const DWMWA_TEXT_COLOR: u32 = 36;
+
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: *mut core::ffi::c_void,
+            dw_attribute: u32,
+            pv_attribute: *const core::ffi::c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    let Some(RawWindowHandle::Win32(win32)) = raw_platform_window_handle(window) else {
+        return;
+    };
+    let hwnd = win32.hwnd.get() as *mut core::ffi::c_void;
+    let dark_bool: i32 = i32::from(state.is_dark);
+    // SAFETY: `hwnd` is a valid live Win32 window handle owned by GPUI on the UI thread, and each
+    // attribute pointer references a properly aligned stack `u32`/`i32` matching its `sizeof` byte count.
+    // On Windows 10 (< build 22000), attributes 34..=36 return `E_INVALIDARG` harmlessly.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&raw const dark_bool).cast(),
+            core::mem::size_of::<i32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&raw const state.border_colorref).cast(),
+            core::mem::size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            (&raw const state.caption_colorref).cast(),
+            core::mem::size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TEXT_COLOR,
+            (&raw const state.text_colorref).cast(),
+            core::mem::size_of::<u32>() as u32,
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unexpected_cfgs)]
+fn apply_macos_window_appearance(window: &gpui::Window, is_dark: bool) {
+    use objc::{class, msg_send, runtime::Object, sel, sel_impl};
+    use raw_window_handle::RawWindowHandle;
+
+    let Some(RawWindowHandle::AppKit(appkit)) = raw_platform_window_handle(window) else {
+        return;
+    };
+    let name_cstr = if is_dark {
+        c"NSAppearanceNameDarkAqua"
+    } else {
+        c"NSAppearanceNameAqua"
+    };
+    // SAFETY: Executed on the main AppKit thread against GPUI's live `NSView` handle;
+    // `stringWithUTF8String:` and `appearanceNamed:` return autoreleased/singleton AppKit objects.
+    unsafe {
+        let ns_view = appkit.ns_view.as_ptr().cast::<Object>();
+        if ns_view.is_null() {
+            return;
+        }
+        let ns_window: *mut Object = msg_send![ns_view, window];
+        if ns_window.is_null() {
+            return;
+        }
+        let ns_name: *mut Object =
+            msg_send![class!(NSString), stringWithUTF8String: name_cstr.as_ptr()];
+        if ns_name.is_null() {
+            return;
+        }
+        let appearance: *mut Object = msg_send![class!(NSAppearance), appearanceNamed: ns_name];
+        if !appearance.is_null() {
+            let _: () = msg_send![ns_window, setAppearance: appearance];
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn ensure_windows_window_visible(window: &gpui::Window) {
+    use raw_window_handle::RawWindowHandle;
+
+    const SW_SHOWNORMAL: i32 = 1;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn IsWindowVisible(hwnd: *mut core::ffi::c_void) -> i32;
+        fn ShowWindow(hwnd: *mut core::ffi::c_void, n_cmd_show: i32) -> i32;
+    }
+
+    let Some(RawWindowHandle::Win32(win32)) = raw_platform_window_handle(window) else {
+        return;
+    };
+    let hwnd = win32.hwnd.get() as *mut core::ffi::c_void;
+    // SAFETY: `hwnd` is GPUI's live Win32 window on the main UI thread; explicitly calling
+    // `ShowWindow(..., SW_SHOWNORMAL)` ensures launchers passing `SW_HIDE` in `STARTUPINFO`
+    // never leave the desktop window invisible.
+    unsafe {
+        if IsWindowVisible(hwnd) == 0 {
+            let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+        }
+    }
+}
+
 fn open_waldo_main_window(
     cx: &mut App,
     app: std::rc::Rc<Mutex<WaldoGuiApp>>,
     explicit_quit: Arc<AtomicBool>,
     tray_available: bool,
-) {
+) -> Result<()> {
     let (win_w, win_h) = {
         let g = app.lock().expect("app lock");
         (
@@ -2864,46 +3182,183 @@ fn open_waldo_main_window(
             px(MIN_WINDOW_WIDTH as f32),
             px(MIN_WINDOW_HEIGHT as f32),
         )),
-        titlebar: Some(TitlebarOptions {
-            title: Some("Waldo".into()),
-            appears_transparent: true,
-            traffic_light_position: Some(point(px(-100.0), px(-100.0))),
-        }),
+        titlebar: Some(platform_titlebar_options(
+            cfg!(target_os = "windows"),
+            cfg!(target_os = "macos"),
+        )),
         #[cfg(target_os = "linux")]
         window_decorations: Some(gpui::WindowDecorations::Client),
-        window_background: WindowBackgroundAppearance::Transparent,
+        window_background: platform_window_background(cfg!(target_os = "linux")),
         app_id: Some(APP_ID.into()),
         ..Default::default()
     };
 
-    if let Ok(handle) = cx.open_window(window_options, move |window, cx| {
-        // Lock base rem_size to 16px so perch-ui `ui_length` (Rems) aligns 1:1 with Waldo `px(...)` chrome.
-        window.set_rem_size(px(perch_ui::theme::BASE_REM_SIZE));
-        cx.new(|cx| WaldoGuiView::new(app, explicit_quit, tray_available, window, cx))
-    }) {
-        let _ = handle.update(cx, |_, window, _| window.activate_window());
-    }
+    let handle = cx
+        .open_window(window_options, move |window, cx| {
+            // Lock base rem_size to 16px so perch-ui `ui_length` (Rems) aligns 1:1 with Waldo `px(...)` chrome.
+            window.set_rem_size(px(perch_ui::theme::BASE_REM_SIZE));
+            cx.new(|cx| WaldoGuiView::new(app, explicit_quit, tray_available, window, cx))
+        })
+        .context("Failed to open Waldo desktop window")?;
+    let _ = handle.update(cx, |_, window, _| {
+        #[cfg(target_os = "windows")]
+        ensure_windows_window_visible(window);
+        window.activate_window();
+    });
     cx.activate(true);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn prompt_replace_running_windows_instance(lang: Language) -> bool {
+    const MB_YESNO: u32 = 0x0000_0004;
+    const MB_ICONQUESTION: u32 = 0x0000_0020;
+    const MB_SETFOREGROUND: u32 = 0x0001_0000;
+    const MB_TOPMOST: u32 = 0x0004_0000;
+    const IDYES: i32 = 6;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MessageBoxW(
+            hwnd: *mut core::ffi::c_void,
+            lp_text: *const u16,
+            lp_caption: *const u16,
+            u_type: u32,
+        ) -> i32;
+    }
+
+    let tr = lang.tr();
+    let title_w: Vec<u16> = tr
+        .win_instance_running_title
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let body_w: Vec<u16> = tr
+        .win_instance_running_body
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: Null-terminated UTF-16 buffers outlive the modal Win32 `MessageBoxW` call.
+    let resp = unsafe {
+        MessageBoxW(
+            core::ptr::null_mut(),
+            body_w.as_ptr(),
+            title_w.as_ptr(),
+            MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST,
+        )
+    };
+    resp == IDYES
+}
+
+#[cfg(windows)]
+fn terminate_other_waldo_windows_processes(config_path: &std::path::Path) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let self_pid = std::process::id();
+    if let Some(holder_pid) = crate::config::read_instance_lock_pid(config_path)
+        && holder_pid != self_pid
+    {
+        let pid_str = holder_pid.to_string();
+        let _ = std::process::Command::new("taskkill.exe")
+            .args(["/F", "/PID", &pid_str])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        return;
+    }
+
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(name) = exe.file_name().and_then(|n| n.to_str())
+    {
+        let pid_filter = format!("PID ne {self_pid}");
+        let _ = std::process::Command::new("taskkill.exe")
+            .args(["/F", "/FI", &pid_filter, "/IM", name])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
+fn acquire_gui_instance_lock(config_path: &std::path::Path) -> Result<Option<InstanceLock>> {
+    match InstanceLock::acquire_for_config(config_path) {
+        Ok(lock) => Ok(Some(lock)),
+        Err(first_err) => {
+            // Cross-platform single-instance wakeup (`Linux` / `Windows` / `macOS`):
+            // if a Waldo GUI instance is already resident (in window or system tray), wake and
+            // bring its window to the front instead of spawning a duplicate or failing.
+            for attempt in 0..8 {
+                if try_wake_running_gui_instance(config_path) {
+                    return Ok(None);
+                }
+                if attempt < 7 {
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+            }
+
+            #[cfg(windows)]
+            {
+                let lang =
+                    PersistedUiState::load_or_default(&ui_state_path_for_config(config_path))
+                        .language;
+                if !prompt_replace_running_windows_instance(lang) {
+                    return Ok(None);
+                }
+                terminate_other_waldo_windows_processes(config_path);
+                let deadline = Instant::now() + Duration::from_secs(4);
+                loop {
+                    match InstanceLock::acquire_for_config(config_path) {
+                        Ok(lock) => return Ok(Some(lock)),
+                        Err(last_err) => {
+                            if Instant::now() >= deadline {
+                                return Err(last_err.context(first_err.to_string()));
+                            }
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                    }
+                }
+            }
+
+            #[cfg(not(windows))]
+            {
+                Err(first_err)
+            }
+        }
+    }
 }
 
 /// Launches Waldo's native GPUI desktop console, keeping the HTTP MCP server and system tray
 /// resident when the window is closed to the tray and automatically waking the window on new OAuth 2.1 pairing requests.
 pub fn run_gui(config: Config, config_path: Option<PathBuf>) -> Result<()> {
-    let _instance_lock = config_path
-        .as_deref()
-        .map(InstanceLock::acquire_for_config)
-        .transpose()?;
+    let _instance_lock = match config_path.as_deref() {
+        Some(path) => match acquire_gui_instance_lock(path)? {
+            Some(lock) => Some(lock),
+            None => return Ok(()),
+        },
+        None => None,
+    };
 
     #[cfg(target_os = "linux")]
     ensure_linux_desktop_integration();
 
-    let mut initial_app = WaldoGuiApp::new(config, config_path, true)?;
-    initial_app.start_background_services();
-    #[cfg(not(target_os = "macos"))]
-    let tray_available = initial_app.ensure_tray_initialized();
+    let wake_cfg_path = config_path.clone();
+    let initial_app = WaldoGuiApp::new(config, config_path, true)?;
     let wake_signal = initial_app.wake_signal.clone();
+    let ipc_wakeup_flag = initial_app.ipc_window_wakeup.clone();
+    let _gui_wake_listener = wake_cfg_path.as_deref().and_then(|path| {
+        let wake_sig = wake_signal.clone();
+        GuiWakeListener::bind_for_config(path, move || {
+            ipc_wakeup_flag.store(true, Ordering::SeqCst);
+            wake_sig.wake();
+        })
+    });
     let app = std::rc::Rc::new(Mutex::new(initial_app));
     let explicit_quit = Arc::new(AtomicBool::new(false));
+    let open_err: Arc<Mutex<Option<anyhow::Error>>> = Arc::new(Mutex::new(None));
 
     #[cfg(target_os = "macos")]
     {
@@ -2916,10 +3371,11 @@ pub fn run_gui(config: Config, config_path: Option<PathBuf>) -> Result<()> {
         let quit_for_run = explicit_quit.clone();
         let app_for_reopen = app.clone();
         let quit_for_reopen = explicit_quit.clone();
+        let open_err_for_run = open_err.clone();
         let gpui_app = Application::new().with_assets(waldo_assets());
         gpui_app.on_reopen(move |cx| {
             if cx.windows().is_empty() && !quit_for_reopen.load(Ordering::SeqCst) {
-                open_waldo_main_window(
+                let _ = open_waldo_main_window(
                     cx,
                     app_for_reopen.clone(),
                     quit_for_reopen.clone(),
@@ -2930,6 +3386,7 @@ pub fn run_gui(config: Config, config_path: Option<PathBuf>) -> Result<()> {
         gpui_app.run(move |cx: &mut App| {
             let (tray_available, initial_theme) = {
                 let mut g = app_for_run.lock().expect("app lock");
+                g.start_background_services();
                 let tray_ok = g.ensure_tray_initialized();
                 let theme_id = if g.is_dark {
                     ThemeId::WaldoDark
@@ -2941,12 +3398,17 @@ pub fn run_gui(config: Config, config_path: Option<PathBuf>) -> Result<()> {
             tray_available_state.store(tray_available, Ordering::SeqCst);
 
             bind_waldo_global_keys(cx, initial_theme);
-            open_waldo_main_window(
+            if let Err(err) = open_waldo_main_window(
                 cx,
                 app_for_run.clone(),
                 quit_for_run.clone(),
                 tray_available,
-            );
+            ) {
+                *open_err_for_run.lock().expect("err lock") = Some(err);
+                app_for_run.lock().expect("app lock").shutdown_all();
+                cx.quit();
+                return;
+            }
 
             // macOS `NSApp.run()` remains alive when all windows close; keep polling tray & OAuth wakeups!
             let app_bg = app_for_run.clone();
@@ -2966,7 +3428,7 @@ pub fn run_gui(config: Config, config_path: Option<PathBuf>) -> Result<()> {
                             let mut g = app_bg.lock().expect("app lock");
                             g.drain_events();
                             let (t_show, t_quit) = g.poll_tray_commands();
-                            if t_show || std::mem::take(&mut g.pending_window_wakeup) {
+                            if t_show || g.take_pending_window_wakeup() {
                                 reopen = true;
                             }
                             if t_quit || std::mem::take(&mut g.update_ui.quit_for_restart) {
@@ -2980,7 +3442,7 @@ pub fn run_gui(config: Config, config_path: Option<PathBuf>) -> Result<()> {
                             return true;
                         }
                         if reopen {
-                            open_waldo_main_window(
+                            let _ = open_waldo_main_window(
                                 cx,
                                 app_bg.clone(),
                                 quit_bg.clone(),
@@ -2997,26 +3459,51 @@ pub fn run_gui(config: Config, config_path: Option<PathBuf>) -> Result<()> {
             .detach();
         });
         let _ = wake_signal;
+        if let Some(err) = open_err.lock().expect("err lock").take() {
+            return Err(err);
+        }
         return Ok(());
     }
 
     #[cfg(not(target_os = "macos"))]
     {
+        // Defer tray & background service launch until inside GPUI's `run` callback so `WindowsPlatform::new()`
+        // initializes main-thread STA OLE (`OleInitialize`) first without COM apartment conflicts.
+        let tray_available_state = Arc::new(AtomicBool::new(false));
         loop {
             let app_for_run = app.clone();
             let quit_for_run = explicit_quit.clone();
+            let tray_state_for_run = tray_available_state.clone();
+            let open_err_for_run = open_err.clone();
             Application::new()
                 .with_assets(waldo_assets())
                 .run(move |cx: &mut App| {
-                    let initial_theme = if app_for_run.lock().expect("app lock").is_dark {
-                        ThemeId::WaldoDark
-                    } else {
-                        ThemeId::WaldoLight
+                    let (tray_ok, initial_theme) = {
+                        let mut g = app_for_run.lock().expect("app lock");
+                        g.start_background_services();
+                        let tray_ok = g.ensure_tray_initialized();
+                        let theme_id = if g.is_dark {
+                            ThemeId::WaldoDark
+                        } else {
+                            ThemeId::WaldoLight
+                        };
+                        (tray_ok, theme_id)
                     };
+                    tray_state_for_run.store(tray_ok, Ordering::SeqCst);
                     bind_waldo_global_keys(cx, initial_theme);
-                    open_waldo_main_window(cx, app_for_run, quit_for_run, tray_available);
+                    if let Err(err) = open_waldo_main_window(cx, app_for_run, quit_for_run, tray_ok)
+                    {
+                        *open_err_for_run.lock().expect("err lock") = Some(err);
+                        cx.quit();
+                    }
                 });
 
+            if let Some(err) = open_err.lock().expect("err lock").take() {
+                app.lock().expect("app lock").shutdown_all();
+                return Err(err);
+            }
+
+            let tray_available = tray_available_state.load(Ordering::SeqCst);
             if !tray_available || explicit_quit.load(Ordering::SeqCst) {
                 app.lock().expect("app lock").shutdown_all();
                 break;
@@ -3032,7 +3519,7 @@ pub fn run_gui(config: Config, config_path: Option<PathBuf>) -> Result<()> {
                     let mut g = app.lock().expect("app lock");
                     g.drain_events();
                     let (t_show, t_quit) = g.poll_tray_commands();
-                    if t_show || std::mem::take(&mut g.pending_window_wakeup) {
+                    if t_show || g.take_pending_window_wakeup() {
                         reopen = true;
                     }
                     if t_quit || std::mem::take(&mut g.update_ui.quit_for_restart) {
@@ -3146,8 +3633,8 @@ fn spawn_tray(
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(cfg!(target_os = "macos"))
-        .with_autosave_name("io.waldo.mcp")
-        .with_tooltip("Waldo MCP Server")
+        .with_autosave_name(APP_ID)
+        .with_tooltip(lang.tr().tray_tooltip)
         .with_icon(waldo_tray_icon())
         .build()
         .ok()?;
@@ -3321,12 +3808,8 @@ fn ensure_linux_desktop_integration() {
 const TRAY_ICON_SIZE: u32 = 48;
 
 fn waldo_tray_icon() -> tray_icon::Icon {
-    tray_icon::Icon::from_rgba(
-        waldo_tray_rgba().to_vec(),
-        TRAY_ICON_SIZE,
-        TRAY_ICON_SIZE,
-    )
-    .expect("tray icon rgba buffer is well-formed")
+    tray_icon::Icon::from_rgba(waldo_tray_rgba().to_vec(), TRAY_ICON_SIZE, TRAY_ICON_SIZE)
+        .expect("tray icon rgba buffer is well-formed")
 }
 
 fn waldo_tray_rgba() -> &'static [u8] {
@@ -3373,8 +3856,8 @@ fn compute_waldo_tray_rgba() -> Vec<u8> {
             .map(|d| {
                 let center = (d as f32 + 0.5) * ratio - 0.5;
                 let left = (center - support).ceil().max(0.0) as usize;
-                let right = ((center + support).floor() as isize).clamp(0, src_len as isize - 1)
-                    as usize;
+                let right =
+                    ((center + support).floor() as isize).clamp(0, src_len as isize - 1) as usize;
                 let mut taps = Vec::with_capacity(right.saturating_sub(left) + 1);
                 let mut sum = 0.0f32;
                 for s in left..=right {
@@ -3799,10 +4282,7 @@ mod tests {
         assert_eq!(app.filtered_log_indices().len(), 1);
 
         app.inspect_log_entry(&edit_entry);
-        assert_eq!(
-            app.inspected_log.as_ref().unwrap().diff_lines.len(),
-            2
-        );
+        assert_eq!(app.inspected_log.as_ref().unwrap().diff_lines.len(), 2);
 
         app.apply_security_mode(SecurityMode::WorkspaceWrite);
         assert_eq!(app.security.mode(), SecurityMode::WorkspaceWrite);
@@ -3921,8 +4401,7 @@ mod tests {
 
         let reloaded_cfg = Config::load_from_file(&cfg_path).expect("reload waldo.toml");
         assert!(reloaded_cfg.oauth.client_id.is_none());
-        let restarted =
-            WaldoGuiApp::new(reloaded_cfg, Some(cfg_path), false).expect("restart gui");
+        let restarted = WaldoGuiApp::new(reloaded_cfg, Some(cfg_path), false).expect("restart gui");
         let client_ids: Vec<String> = restarted
             .oauth
             .as_ref()
@@ -3975,7 +4454,10 @@ mod tests {
 
         let reopened = WaldoGuiApp::new(cfg, Some(cfg_path), false).expect("reopen");
         assert_eq!(
-            (reopened.ui_state.window_width, reopened.ui_state.window_height),
+            (
+                reopened.ui_state.window_width,
+                reopened.ui_state.window_height
+            ),
             (1240, 720)
         );
     }
@@ -4029,7 +4511,11 @@ mod tests {
         );
         let en_log = app.inspected_log.as_ref().unwrap();
         assert!(en_log.description.contains("Duration 5 ms"));
-        assert!(en_log.error_reason.contains("blocked by security guardrails"));
+        assert!(
+            en_log
+                .error_reason
+                .contains("blocked by security guardrails")
+        );
 
         drop(app);
         let reopened = WaldoGuiApp::new(cfg, Some(cfg_path), false).expect("reopen app");
@@ -4205,5 +4691,100 @@ mod tests {
             Some("appimage"),
             true
         ));
+    }
+
+    #[test]
+    fn cross_platform_native_vs_custom_window_chrome_policy() {
+        let client_dec = gpui::Decorations::Client {
+            tiling: gpui::Tiling::default(),
+        };
+        let server_dec = gpui::Decorations::Server;
+
+        // Custom Minimize/Maximize/Close buttons appear ONLY on Linux CSD.
+        assert!(should_show_custom_window_controls(true, client_dec));
+        assert!(!should_show_custom_window_controls(true, server_dec));
+        assert!(!should_show_custom_window_controls(false, client_dec));
+        assert!(!should_show_custom_window_controls(false, server_dec));
+
+        // Windows uses native DWM titlebar (`appears_transparent: false`);
+        // macOS uses unified full-size content view (`appears_transparent: true`) with centered traffic lights;
+        // Linux uses frameless CSD (`appears_transparent: true`, no macOS traffic light offset).
+        let win_tb = platform_titlebar_options(true, false);
+        assert_eq!(win_tb.title.as_ref().map(AsRef::as_ref), Some("Waldo"));
+        assert!(!win_tb.appears_transparent);
+        assert!(win_tb.traffic_light_position.is_none());
+
+        let mac_tb = platform_titlebar_options(false, true);
+        assert!(mac_tb.appears_transparent);
+        assert_eq!(
+            mac_tb.traffic_light_position,
+            Some(point(
+                px(MACOS_TRAFFIC_LIGHT_POS.0),
+                px(MACOS_TRAFFIC_LIGHT_POS.1),
+            ))
+        );
+
+        let linux_tb = platform_titlebar_options(false, false);
+        assert!(linux_tb.appears_transparent);
+        assert!(linux_tb.traffic_light_position.is_none());
+
+        // Only Linux CSD requires transparent window background for client-clipped 14px corners.
+        assert!(matches!(
+            platform_window_background(true),
+            WindowBackgroundAppearance::Transparent
+        ));
+        assert!(matches!(
+            platform_window_background(false),
+            WindowBackgroundAppearance::Opaque
+        ));
+
+        // macOS traffic-light clearance collapses automatically in native fullscreen.
+        assert!(macos_traffic_light_inset_active(true, false));
+        assert!(!macos_traffic_light_inset_active(true, true));
+        assert!(!macos_traffic_light_inset_active(false, false));
+
+        // Win32 COLORREF encodes 0x00BBGGRR from 0xRRGGBB sRGB tokens.
+        assert_eq!(
+            color_to_win32_colorref(perch_ui::Color::hex(0x14191f)),
+            0x001f_1914
+        );
+        assert_eq!(
+            color_to_win32_colorref(perch_ui::Color::hex(0xecefe7)),
+            0x00e7_efec
+        );
+    }
+
+    #[test]
+    fn nodes_view_defaults_to_focused_workers_subtab_and_collapsed_node_rows() {
+        let mut cfg = Config::default();
+        cfg.audit.log_file = None;
+        cfg.server.allow_unauthenticated = true;
+
+        let mut app = WaldoGuiApp::new(cfg, None, false).expect("init app");
+        assert_eq!(app.nodes_subtab, NodesSubTab::Workers);
+        assert_eq!(app.nodes_subtab.index(), 0);
+        assert!(app.expanded_worker_nodes.is_empty());
+
+        app.nodes_subtab = NodesSubTab::Upstreams;
+        assert_eq!(app.nodes_subtab.index(), 1);
+        app.nodes_subtab = NodesSubTab::Lan;
+        assert_eq!(app.nodes_subtab.index(), 2);
+    }
+
+    #[test]
+    fn gui_app_recovers_from_deleted_workspace_roots_instead_of_aborting_startup() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let deleted_root = tmp.path().join("vanished-downloads-folder");
+
+        let mut cfg = Config::default();
+        cfg.audit.log_file = None;
+        cfg.server.allow_unauthenticated = true;
+        cfg.security.allowed_roots = vec![deleted_root];
+        cfg.workspaces.clear();
+
+        let mut app = WaldoGuiApp::new(cfg, None, false).expect("gui must still initialize");
+        assert!(!app.allowed_roots.is_empty());
+        assert!(app.allowed_roots[0].is_dir());
+        assert!(app.current_toast_state().is_some());
     }
 }

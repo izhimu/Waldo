@@ -1,0 +1,50 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Waldo" Manufacturer="Waldo" Version="$(var.Version)"
+           UpgradeCode="E5C02CAB-ADF7-4F76-981A-1A4A8588B277" Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Waldo is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="WaldoIcon.ico" SourceFile="assets/icon.ico" />
+    <Property Id="ARPPRODUCTICON" Value="WaldoIcon.ico" />
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <StandardDirectory Id="DesktopFolder" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Waldo">
+        <Component Id="Application" Guid="CAFF5A5D-38F1-4B52-87B4-030B8D47F3DA">
+          <File Id="WaldoExe" Source="$(var.Binary)" KeyPath="yes">
+            <Shortcut Id="LaunchWaldo" Directory="ProgramMenuFolder" Name="Waldo"
+                      Icon="WaldoIcon.ico" Advertise="yes" WorkingDirectory="INSTALLFOLDER" />
+            <Shortcut Id="DesktopWaldo" Directory="DesktopFolder" Name="Waldo"
+                      Icon="WaldoIcon.ico" Advertise="yes" WorkingDirectory="INSTALLFOLDER" />
+          </File>
+          <Environment Id="WaldoPath" Name="PATH" Value="[INSTALLFOLDER]"
+                       Permanent="no" Part="last" Action="set" System="yes" />
+        </Component>
+        <Component Id="IconAsset">
+          <File Id="WaldoIcoFile" Source="assets/icon.ico" Name="waldo.ico" />
+        </Component>
+        <Component Id="ExampleConfig">
+          <File Id="WaldoExampleToml" Source="waldo.example.toml" />
+        </Component>
+        <Component Id="ReadmeDoc">
+          <File Id="WaldoReadmeMd" Source="README.md" />
+        </Component>
+        <Component Id="RootLicense">
+          <File Id="WaldoLicenseTxt" Source="LICENSE" />
+        </Component>
+        <Directory Id="Licenses" Name="licenses">
+          <Component Id="GpuiInputLicense">
+            <File Id="GpuiInputApacheTxt" Source="licenses/gpui-input-APACHE-2.0.txt" />
+          </Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+    <Feature Id="Main" Title="Waldo">
+      <ComponentRef Id="Application" />
+      <ComponentRef Id="IconAsset" />
+      <ComponentRef Id="ExampleConfig" />
+      <ComponentRef Id="ReadmeDoc" />
+      <ComponentRef Id="RootLicense" />
+      <ComponentRef Id="GpuiInputLicense" />
+    </Feature>
+  </Package>
+</Wix>

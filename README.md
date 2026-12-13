@@ -14,10 +14,10 @@
 
 Waldo 基于 **Rust** 与 **GPUI** 构建，通过 **单一可执行文件（原生桌面控制台 + 托盘常驻 + 无头服务端 + Stdio CLI）**，配合 **OAuth 2.1 + PKCE 本机实时批准**、**多工作区隔离**与 **脱敏 JSONL 审计日志**，实现零长效静态密钥的本地远程 MCP（Model Context Protocol）接入。
 
-[0.2.0 更新日志](CHANGELOG.md) · [主要功能](#主要功能) · [系统架构](#系统架构) · [工具集设计](#工具集设计) · [安装与快速开始](#安装与快速开始) · [发行与软件升级](docs/release-updates.md) · [安全与合规边界](#安全与合规边界) · [从源码开发](#从源码开发) · [路线图](#路线图) · [赞助支持](#赞助支持)
+[0.2.1 更新日志](CHANGELOG.md) · [主要功能](#主要功能) · [系统架构](#系统架构) · [工具集设计](#工具集设计) · [安装与快速开始](#安装与快速开始) · [发行与软件升级](docs/release-updates.md) · [安全与合规边界](#安全与合规边界) · [从源码开发](#从源码开发) · [路线图](#路线图) · [赞助支持](#赞助支持)
 
 > [!NOTE]
-> Waldo 源自科幻经典中用于远程精密操控的机械手 *Waldo*。当前 `v0.2.0` 已完整实现 Streamable HTTP / Stdio 双传输、内置 OAuth 2.1 + PKCE 授权网关、请求速率限制、多工作区按客户端隔离、参考 `pi-agent` 的核心工具集、审计凭据脱敏与自动轮转、统一对等节点与端到端加密（E2EE）分布式网格、基于 `perch-ui` + GPUI 的跨平台原生桌面控制台、无 GUI 纯服务端发行版，以及经 SHA-256 校验的桌面端与 CLI 在线软件升级（支持 Linux `DEB` / `RPM` / `AppImage` / `tar.gz` 与跨平台 `-headless` 发行包）；高危操作交互式二次确认见[路线图](#路线图)。
+> Waldo 源自科幻经典中用于远程精密操控的机械手 *Waldo*。当前 `v0.2.1` 已完整实现 Streamable HTTP / Stdio 双传输、内置 OAuth 2.1 + PKCE 授权网关、请求速率限制、多工作区按客户端隔离、参考 `pi-agent` 的核心工具集、审计凭据脱敏与自动轮转、统一对等节点与端到端加密（E2EE）分布式网格、基于 `perch-ui` + GPUI 的跨平台原生桌面控制台（Windows `Setup.exe` / `MSI` 安装版与便携版、macOS `DMG`、Linux 四种发行包）、无 GUI 纯服务端发行版，以及经 SHA-256 校验的桌面端与 CLI 在线软件升级；高危操作交互式二次确认见[路线图](#路线图)。
 
 ![Waldo 桌面控制台总览](docs/screenshots/overview.png)
 
@@ -130,7 +130,7 @@ Waldo 原生支持两种传输模式：
 
 | 平台与架构 | 发行包与启动方式 |
 | --- | --- |
-| **Windows x64**（桌面完整版） | 解压 `waldo-*-windows-x86_64.zip` 后双击 `waldo.exe` 启动桌面端（Release 模式无黑框控制台，在终端带参数运行时自动挂载父控制台输出）。 |
+| **Windows x64**（桌面完整版） | 提供 **`waldo-*-windows-x86_64-Setup.exe`**（推荐向导安装版）、**`waldo-*-windows-x86_64.msi`**（企业级 MSI 安装包，自动创建开始菜单与桌面快捷方式并写入系统 `PATH`）以及免安装便携包 **`waldo-*-windows-x86_64.zip`**（静态链接 MSVC 运行时，开箱即用）。 |
 | **macOS**（Apple Silicon / Intel 桌面完整版） | 分别下载 `waldo-*-macos-aarch64.dmg` 或 `waldo-*-macos-x86_64.dmg`，将 `Waldo.app` 拖入「应用程序」；CLI 路径为 `/Applications/Waldo.app/Contents/MacOS/waldo`。 |
 | **Linux**（`x86_64` / `ARM64` 桌面完整版） | 提供 **DEB**（`waldo_*_amd64.deb` / `arm64.deb`）、**RPM**（`waldo-*-linux-*.rpm`）、**AppImage**（`waldo-*-linux-*.AppImage`，可执行 `--install-desktop` 注册菜单快捷方式）与便携 **`tar.gz`** 四种包，均支持应用内及 `waldo update` 在线升级。 |
 | **无 GUI 纯服务端版（Headless）** | 提供 `waldo-*-linux-{x86_64,aarch64}-headless.tar.gz`、`waldo-*-macos-{aarch64,x86_64}-headless.tar.gz` 与 `waldo-*-windows-x86_64-headless.zip`，**零 X11 / Wayland / Fontconfig / 图形库动态链接依赖**，专为远程云服务器、容器与分布式工作节点设计（支持 `waldo update` 无头原地升级）。 |
@@ -339,8 +339,8 @@ cargo check --no-default-features
 仓库内置与 GitHub Actions 发布流水线一致的本地打包脚本（详见 [release.yml](.github/workflows/release.yml) 与 [ci.yml](.github/workflows/ci.yml)）：
 
 - **macOS**：运行 `./packaging/macos/bundle-macos.sh`（可选传入目标三元组如 `aarch64-apple-darwin`），生成带 Retina `AppIcon.icns` 与本地 ad-hoc 签名的 `target/macos/Waldo.app`；运行 `./packaging/macos/package-macos-headless.sh` 生成无 GUI 的 `waldo-*-macos-*-headless.tar.gz`。
-- **Windows**：在 PowerShell 中运行 `.\packaging\windows\package-windows.ps1`（传入 `-Headless` 可构建零图形依赖的原生命令行版 `Waldo-<target>-headless.zip`），生成便携包 `target/windows-dist/Waldo-<target>.zip`。
-- **Linux**：运行 `./packaging/linux/package-linux.sh`（支持默认 `tar.gz` 以及 `--deb`、`--rpm`、`--appimage`、`--headless` 参数），在 `target/dist/` 生成对应发行包；推送 `vMAJOR.MINOR.PATCH` 标签会触发 GitHub Actions 自动构建、验证并发布全部 16 个跨平台（桌面端 + 无 GUI 版）发行附件（详见[发行与软件升级](docs/release-updates.md)）。
+- **Windows**：在 PowerShell 中运行 `.\packaging\windows\package-windows.ps1`（需安装 WiX Toolset v4，或传入 `-SkipInstaller` 仅构建 ZIP；传入 `-Headless` 可构建零图形依赖的原生命令行版 `waldo-*-windows-x86_64-headless.zip`），在 `target/dist/` 生成 `MSI`、`Setup.exe` 与便携 `ZIP`。
+- **Linux**：运行 `./packaging/linux/package-linux.sh`（支持默认 `tar.gz` 以及 `--deb`、`--rpm`、`--appimage`、`--headless` 参数），在 `target/dist/` 生成对应发行包；推送 `vMAJOR.MINOR.PATCH` 标签会触发 GitHub Actions 自动构建、验证并发布全部 18 个跨平台（桌面端 + Windows 安装包 + 无 GUI 版）发行附件（详见[发行与软件升级](docs/release-updates.md)）。
 
 <details>
 <summary>核心技术栈</summary>

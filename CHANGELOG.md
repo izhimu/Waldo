@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.1 - 2026-12-13
+
+### Native Window Chrome, Decluttered Nodes Workbench & Single-Instance Lifecycle
+- Adopted platform-native window controls and chrome on **Windows** (native DWM titlebar with dark/light caption, text, and border color synchronization plus embedded Win32 application icon `assets/icon.ico` via `build.rs` / `packaging/windows/waldo.rc`) and **macOS** (full-size content view with native Traffic Lights), while preserving custom frameless CSD window controls on **Linux**.
+- Redesigned the **Nodes** (`工作节点`) workbench (`src/gui/nodes.rs`) into a focused 3-layer hierarchy: conditional pending-approval banners at the top, a visual-focal Radar-Glow Hero Card aligned 1:1 with the Overview dashboard (2 primary CTAs, clickable 3-column KPI strip, and compact inline capability chips with tooltips), a gliding `Workers | Upstreams | LAN` subtab switcher, and collapsed-by-default node cards.
+- Added cross-platform single-instance GUI wakeup (`GuiWakeListener` authenticated loopback IPC on `127.0.0.1:0` with `0600` `.waldo-gui.wake` token + `FILE_SHARE_READ` `.waldo.lock` PID targeting) across Linux, Windows, and macOS so launching Waldo while already running focuses and restores the existing window instead of exiting or spawning duplicate instances.
+- Ensured the system tray icon remains resident throughout the desktop session regardless of window open/close state, with live localized menu and tooltip updates when switching `zh-CN` / `en-US`, and deduplicated shared runtime constants and localized UI strings.
+
+### Windows GPUI Startup Hardening & Official Windows Installers (`Setup.exe` / `MSI`)
+- Hardened Windows desktop startup (`src/main.rs`, `src/gui.rs`, `src/config.rs`): defaulted `GPUI_DISABLE_DIRECT_COMPOSITION=1` for standard DXGI `CreateSwapChainForHwnd` compatibility across GPU drivers and RDP/VM sessions, added pipe-preserving `AttachConsole(ATTACH_PARENT_PROCESS)` for CLI flags, deferred background Tokio/cluster services and `tray-icon` initialization until after GPUI STA `OleInitialize`, enforced `ShowWindow(SW_SHOWNORMAL)`, added localized Win32 error/panic dialogs (`%LOCALAPPDATA%\waldo\startup-error.log`), and auto-recovered deleted workspace directories on GUI startup.
+- Added official **Windows Installer** packages (`waldo-*-windows-x86_64-Setup.exe` Burn bootstrapper and `waldo-*-windows-x86_64.msi` WiX v4 MSI installer, `packaging/windows/waldo.wxs` & `setup.wxs`) with static MSVC runtime linking (`+crt-static`), Start Menu & Desktop shortcuts, Add/Remove Programs icon integration, and automatic system `PATH` registration, expanding the automated GitHub Actions release matrix to **18 cross-platform artifacts** with live MSI & `Setup.exe` silent install/uninstall verification on `windows-2025`.
+
 ## 0.2.0 - 2026-12-12
 
 ### Unified Peer Node Model & E2EE Distributed Mesh

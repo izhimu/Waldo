@@ -210,12 +210,15 @@ pub struct ServerConfig {
     pub expose_local_workspaces: bool,
 }
 
+pub const DEFAULT_HTTP_PORT: u16 = 8787;
+pub const DEFAULT_HTTP_BIND: &str = "127.0.0.1:8787";
+
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             mcp_enabled: true,
             transport: TransportMode::Http,
-            bind: "127.0.0.1:8787".to_string(),
+            bind: DEFAULT_HTTP_BIND.to_string(),
             auth_token_env: "WALDO_AUTH_TOKEN".to_string(),
             allow_unauthenticated: false,
             expose_local_workspaces: true,
@@ -609,18 +612,14 @@ impl Default for PersistedUiState {
 
 impl PersistedUiState {
     pub fn clamped(mut self) -> Self {
-        self.window_width = self
-            .window_width
-            .clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH);
+        self.window_width = self.window_width.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH);
         self.window_height = self
             .window_height
             .clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT);
-        self.skipped_update_version = self
-            .skipped_update_version
-            .and_then(|v| {
-                let trimmed = v.trim();
-                (!trimmed.is_empty()).then(|| trimmed.to_owned())
-            });
+        self.skipped_update_version = self.skipped_update_version.and_then(|v| {
+            let trimmed = v.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
         self
     }
 
@@ -634,8 +633,7 @@ impl PersistedUiState {
 
     pub fn save_to_file(&self, path: &Path) -> Result<()> {
         let clamped = self.clone().clamped();
-        let json =
-            serde_json::to_string_pretty(&clamped).context("Failed to serialize ui.json")?;
+        let json = serde_json::to_string_pretty(&clamped).context("Failed to serialize ui.json")?;
         write_private_file(path, &format!("{json}\n"))
     }
 }
@@ -868,6 +866,133 @@ pub fn instance_lock_path_for_config(config_path: &Path) -> PathBuf {
     }
 }
 
+pub fn gui_wake_path_for_config(config_path: &Path) -> PathBuf {
+    match config_path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join(".waldo-gui.wake"),
+        _ => PathBuf::from(".waldo-gui.wake"),
+    }
+}
+
+/// Reads the PID recorded in `<config_dir>/.waldo.lock` when held by a running Waldo instance.
+pub fn read_instance_lock_pid(config_path: &Path) -> Option<u32> {
+    std::fs::read_to_string(instance_lock_path_for_config(config_path))
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&pid| pid > 0)
+}
+
+/// Cross-platform loopback single-instance wakeup listener (`Linux` / `Windows` / `macOS`).
+/// Allows a second `waldo` desktop launch to pop open and focus the already-running GUI window
+/// (even when minimized or hidden in the system tray) instead of failing or spawning a duplicate.
+pub struct GuiWakeListener {
+    wake_path: PathBuf,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    local_addr: std::net::SocketAddr,
+}
+
+impl GuiWakeListener {
+    pub fn bind_for_config(
+        config_path: &Path,
+        on_wake: impl Fn() + Send + Sync + 'static,
+    ) -> Option<Self> {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
+        let local_addr = listener.local_addr().ok()?;
+        let token = generate_random_secret(16);
+        let wake_path = gui_wake_path_for_config(config_path);
+        write_private_file(&wake_path, &format!("{local_addr} {token}\n")).ok()?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let expected_line = format!("WAKE {token}");
+        let on_wake = Arc::new(on_wake);
+
+        std::thread::Builder::new()
+            .name("waldo-gui-wake".to_string())
+            .spawn(move || {
+                for incoming in listener.incoming() {
+                    if stop_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Ok(mut stream) = incoming else {
+                        break;
+                    };
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+                    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(500)));
+                    let mut line = String::new();
+                    if let Ok(mut reader) = stream.try_clone().map(BufReader::new)
+                        && reader.read_line(&mut line).is_ok()
+                        && line.trim() == expected_line
+                    {
+                        on_wake();
+                        let _ = stream.write_all(b"OK\n");
+                        let _ = stream.flush();
+                    }
+                }
+            })
+            .ok()?;
+
+        Some(Self {
+            wake_path,
+            stop,
+            local_addr,
+        })
+    }
+}
+
+impl Drop for GuiWakeListener {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = std::fs::remove_file(&self.wake_path);
+        let _ = std::net::TcpStream::connect_timeout(
+            &self.local_addr,
+            std::time::Duration::from_millis(50),
+        );
+    }
+}
+
+/// Sends an authenticated loopback wakeup request to an already-running Waldo GUI instance
+/// for `config_path`. Returns `true` if the running GUI acknowledged and scheduled window activation.
+pub fn try_wake_running_gui_instance(config_path: &Path) -> bool {
+    use std::io::{Read, Write};
+
+    let raw = match std::fs::read_to_string(gui_wake_path_for_config(config_path)) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let mut parts = raw.split_whitespace();
+    let Some(addr_str) = parts.next() else {
+        return false;
+    };
+    let Some(token) = parts.next() else {
+        return false;
+    };
+    let Ok(addr) = addr_str.parse::<std::net::SocketAddr>() else {
+        return false;
+    };
+    if !addr.ip().is_loopback() {
+        return false;
+    }
+    let Ok(mut stream) =
+        std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(250))
+    else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(500)));
+    if stream
+        .write_all(format!("WAKE {token}\n").as_bytes())
+        .is_err()
+    {
+        return false;
+    }
+    let mut resp = [0u8; 3];
+    stream.read_exact(&mut resp).is_ok() && &resp == b"OK\n"
+}
+
 /// Advisory OS kernel file lock preventing concurrent `waldo gui` and `waldo serve` (HTTP)
 /// instances from clobbering `secrets.json` on the same configuration directory.
 /// Automatically released by the OS kernel when dropped or if the process terminates abruptly.
@@ -907,10 +1032,7 @@ impl InstanceLock {
             // SAFETY: `f.as_raw_fd()` is a valid open file descriptor owned by `f`.
             let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
             if rc != 0 {
-                let pid_hint = std::fs::read_to_string(&lock_path)
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
+                let pid_hint = read_instance_lock_pid(config_path)
                     .map(|pid| format!(" (PID {pid})"))
                     .unwrap_or_default();
                 bail!(
@@ -925,17 +1047,24 @@ impl InstanceLock {
         #[cfg(windows)]
         let mut file = {
             use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 0x0000_0001;
 
+            // `FILE_SHARE_READ` (without `FILE_SHARE_WRITE`) keeps concurrent `write(true)` lock
+            // acquisition strictly mutually exclusive (`ERROR_SHARING_VIOLATION`) while allowing
+            // secondary processes to read the holder PID from `.waldo.lock`.
             std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create(true)
                 .truncate(false)
-                .share_mode(0)
+                .share_mode(FILE_SHARE_READ)
                 .open(&lock_path)
                 .map_err(|_| {
+                    let pid_hint = read_instance_lock_pid(config_path)
+                        .map(|pid| format!(" (PID {pid})"))
+                        .unwrap_or_default();
                     anyhow::anyhow!(
-                        "Another Waldo HTTP/GUI instance is already running for {} (lock: {})",
+                        "Another Waldo HTTP/GUI instance{pid_hint} is already running for {} (lock: {})",
                         config_path.display(),
                         lock_path.display()
                     )
@@ -1003,14 +1132,19 @@ pub fn enumerate_lan_ipv4_interfaces() -> Vec<std::net::Ipv4Addr> {
 
     // Cross-platform route probe fallback (Windows / non-Unix or environments without `getifaddrs`).
     if addrs.is_empty() {
-        for probe_target in [
-            "239.255.87.87:18787",
-            "192.168.1.1:80",
-            "10.0.0.1:80",
-            "172.16.0.1:80",
-        ] {
+        let multicast_target = std::net::SocketAddrV4::new(
+            crate::cluster::discovery::MULTICAST_GROUP,
+            crate::cluster::discovery::DISCOVERY_PORT,
+        );
+        let probe_targets = [
+            multicast_target.to_string(),
+            "192.168.1.1:80".to_string(),
+            "10.0.0.1:80".to_string(),
+            "172.16.0.1:80".to_string(),
+        ];
+        for probe_target in &probe_targets {
             if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0")
-                && sock.connect(probe_target).is_ok()
+                && sock.connect(probe_target.as_str()).is_ok()
                 && let Ok(std::net::SocketAddr::V4(local_v4)) = sock.local_addr()
             {
                 let ip = *local_v4.ip();
@@ -1261,8 +1395,9 @@ impl Config {
             bail!("cluster.cluster_bind cannot be empty when specified");
         }
         for cidr_raw in &self.cluster.cluster_allow_cidrs {
-            IpCidr::parse(cidr_raw)
-                .with_context(|| format!("Invalid cluster.cluster_allow_cidrs entry '{cidr_raw}'"))?;
+            IpCidr::parse(cidr_raw).with_context(|| {
+                format!("Invalid cluster.cluster_allow_cidrs entry '{cidr_raw}'")
+            })?;
         }
         if self.tools.default_command_timeout_secs == 0 {
             bail!("tools.default_command_timeout_secs must be > 0");
@@ -1350,6 +1485,56 @@ impl Config {
         self.sync_legacy_security_from_workspaces();
     }
 
+    /// Prune non-existent or inaccessible workspace directories before launching the desktop GUI
+    /// so a deleted temporary folder in `waldo.toml` never prevents the console window from opening.
+    /// Falls back to a valid existing directory (`user_home_dir()`, `current_dir()`, or `temp_dir()`)
+    /// if no configured workspace directories remain on disk, returning any skipped paths.
+    pub fn recover_missing_workspaces_for_gui(&mut self) -> Vec<PathBuf> {
+        self.ensure_workspaces_populated();
+        let cwd_base = std::env::current_dir().ok().filter(|p| p.is_dir());
+        let mut skipped = Vec::new();
+        let mut kept = Vec::with_capacity(self.workspaces.len());
+
+        for mut ws in self.workspaces.drain(..) {
+            let candidate = if ws.path.is_relative() {
+                cwd_base
+                    .as_ref()
+                    .map(|base| base.join(&ws.path))
+                    .unwrap_or_else(|| ws.path.clone())
+            } else {
+                ws.path.clone()
+            };
+            match clean_canonicalize(&candidate) {
+                Ok(canon) if canon.is_dir() => {
+                    ws.path = canon;
+                    kept.push(ws);
+                }
+                _ => skipped.push(ws.path),
+            }
+        }
+
+        if kept.is_empty() {
+            let fallback = [Some(user_home_dir()), cwd_base, Some(std::env::temp_dir())]
+                .into_iter()
+                .flatten()
+                .find_map(|cand| clean_canonicalize(&cand).ok().filter(|p| p.is_dir()))
+                .unwrap_or_else(std::env::temp_dir);
+
+            let mut used_ids = HashSet::new();
+            kept.push(WorkspaceProfile::new(
+                fallback,
+                None,
+                self.security.mode,
+                self.security.require_git_repo_for_write,
+                &mut used_ids,
+            ));
+        }
+
+        self.workspaces = kept;
+        self.sync_legacy_security_from_workspaces();
+        skipped
+    }
+
     /// Synchronize legacy `security.allowed_roots`, `security.mode`, and `security.require_git_repo_for_write`
     /// from `self.workspaces` + prune stale workspace IDs from `self.client_workspaces`.
     pub fn sync_legacy_security_from_workspaces(&mut self) {
@@ -1375,10 +1560,8 @@ impl Config {
         if let Some(max_mode) = self.workspaces.iter().map(|w| w.mode).max() {
             self.security.mode = max_mode;
         }
-        self.security.require_git_repo_for_write = self
-            .workspaces
-            .iter()
-            .all(|w| w.require_git_repo_for_write);
+        self.security.require_git_repo_for_write =
+            self.workspaces.iter().all(|w| w.require_git_repo_for_write);
 
         let valid_ids: HashSet<&str> = self.workspaces.iter().map(|w| w.id.as_str()).collect();
         let local_node_id = self.cluster.node_id.as_str();
@@ -1762,8 +1945,11 @@ mod tests {
         let ui_path = tmp.path().join("ui.json");
 
         // Legacy ui.json without update fields defaults to auto_check_updates = true
-        std::fs::write(&ui_path, r#"{"window_width":1200,"window_height":800,"is_dark":true,"language":"zh-CN"}"#)
-            .unwrap();
+        std::fs::write(
+            &ui_path,
+            r#"{"window_width":1200,"window_height":800,"is_dark":true,"language":"zh-CN"}"#,
+        )
+        .unwrap();
         let legacy = PersistedUiState::load_or_default(&ui_path);
         assert!(legacy.auto_check_updates);
         assert_eq!(legacy.skipped_update_version, None);
@@ -1821,11 +2007,20 @@ mod tests {
             "fc00::/7".to_string(),
         ];
         assert!(ip_allowed_by_cidrs("100.101.20.5".parse().unwrap(), &cidrs));
-        assert!(ip_allowed_by_cidrs("100.127.255.254".parse().unwrap(), &cidrs));
+        assert!(ip_allowed_by_cidrs(
+            "100.127.255.254".parse().unwrap(),
+            &cidrs
+        ));
         assert!(!ip_allowed_by_cidrs("100.128.0.1".parse().unwrap(), &cidrs));
-        assert!(ip_allowed_by_cidrs("::ffff:10.8.0.2".parse().unwrap(), &cidrs));
+        assert!(ip_allowed_by_cidrs(
+            "::ffff:10.8.0.2".parse().unwrap(),
+            &cidrs
+        ));
         assert!(ip_allowed_by_cidrs("fd12:3456::1".parse().unwrap(), &cidrs));
-        assert!(!ip_allowed_by_cidrs("203.0.113.42".parse().unwrap(), &cidrs));
+        assert!(!ip_allowed_by_cidrs(
+            "203.0.113.42".parse().unwrap(),
+            &cidrs
+        ));
 
         // Pure MCP relay node (`expose_local_workspaces = false`) needs zero local workspace directories
         let mut relay_cfg = Config::default();
@@ -1837,5 +2032,64 @@ mod tests {
 
         relay_cfg.cluster.cluster_allow_cidrs = vec!["999.0.0.1/24".to_string()];
         assert!(relay_cfg.validate().is_err());
+    }
+
+    #[test]
+    fn recover_missing_workspaces_for_gui_prunes_deleted_paths_and_falls_back_cleanly() {
+        let valid_dir = TempDir::new().expect("valid tempdir");
+        let missing_a = valid_dir.path().join("deleted-temp-extract-a");
+        let missing_b = valid_dir.path().join("deleted-temp-extract-b");
+
+        let mut cfg = Config::default();
+        cfg.security.allowed_roots = vec![
+            missing_a.clone(),
+            valid_dir.path().to_path_buf(),
+            missing_b.clone(),
+        ];
+        cfg.workspaces.clear();
+
+        let skipped = cfg.recover_missing_workspaces_for_gui();
+        assert_eq!(skipped, vec![missing_a.clone(), missing_b]);
+        assert_eq!(cfg.workspaces.len(), 1);
+        assert_eq!(
+            cfg.workspaces[0].path,
+            clean_canonicalize(valid_dir.path()).unwrap()
+        );
+
+        // When every persisted workspace directory has been deleted, GUI recovery falls back
+        // to an existing local directory so window startup never aborts with os error 2/3.
+        let mut all_gone = Config::default();
+        all_gone.security.allowed_roots = vec![missing_a.clone()];
+        all_gone.workspaces.clear();
+        let skipped_all = all_gone.recover_missing_workspaces_for_gui();
+        assert_eq!(skipped_all, vec![missing_a]);
+        assert_eq!(all_gone.workspaces.len(), 1);
+        assert!(all_gone.workspaces[0].path.is_dir());
+    }
+
+    #[test]
+    fn gui_wake_listener_wakes_primary_instance_across_platforms() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg_path = tmp.path().join("waldo.toml");
+
+        let _lock = InstanceLock::acquire_for_config(&cfg_path).expect("primary lock");
+        assert_eq!(read_instance_lock_pid(&cfg_path), Some(std::process::id()));
+
+        let woken = Arc::new(AtomicUsize::new(0));
+        let woken_cb = woken.clone();
+        let listener = GuiWakeListener::bind_for_config(&cfg_path, move || {
+            woken_cb.fetch_add(1, Ordering::SeqCst);
+        })
+        .expect("bind wake listener");
+
+        assert!(try_wake_running_gui_instance(&cfg_path));
+        assert_eq!(woken.load(Ordering::SeqCst), 1);
+
+        drop(listener);
+        assert!(!gui_wake_path_for_config(&cfg_path).exists());
+        assert!(!try_wake_running_gui_instance(&cfg_path));
     }
 }

@@ -160,54 +160,111 @@ jobs:
     needs: version
     runs-on: windows-2025
     env:
+      DOTNET_ROLL_FORWARD: Major
       RUSTUP_TOOLCHAIN: stable
       RELEASE_TAG: ${{ needs.version.outputs.tag }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Configure Windows HLSL compiler and update Rust toolchain
+      - name: Configure Windows HLSL compiler, WiX Toolset v4, and Rust toolchain
         run: |
           rustup update stable --no-self-update
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $fxc = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/fxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
           if (!$fxc) { throw "Windows SDK fxc.exe not found" }
           "GPUI_FXC_PATH=$($fxc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          dotnet tool install --tool-path "$env:RUNNER_TEMP/wix" wix --version 4.0.6
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "$env:RUNNER_TEMP/wix" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & "$env:RUNNER_TEMP/wix/wix.exe" extension add --global WixToolset.Bal.wixext/4.0.6
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Run unit, integration, and headless checks
         run: |
           cargo test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --no-default-features
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Build and verify Windows portable and headless archives
+      - name: Build Windows MSI, Setup.exe, portable ZIP, and headless ZIP
+        run: |
+          ./packaging/windows/package-windows.ps1 -Target x86_64-pc-windows-msvc -Tag $env:RELEASE_TAG
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./packaging/windows/package-windows.ps1 -Target x86_64-pc-windows-msvc -Tag $env:RELEASE_TAG -Headless
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install MSI
+        id: install-msi
+        timeout-minutes: 5
         run: |
           $version = $env:RELEASE_TAG.Substring(1)
-          ./packaging/windows/package-windows.ps1 -Target x86_64-pc-windows-msvc
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ./packaging/windows/package-windows.ps1 -Target x86_64-pc-windows-msvc -Headless
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          New-Item -ItemType Directory -Force -Path "target/dist" | Out-Null
-          $zip = "target/dist/waldo-$version-windows-x86_64.zip"
-          $hzip = "target/dist/waldo-$version-windows-x86_64-headless.zip"
-          Copy-Item "target/windows-dist/Waldo-x86_64-pc-windows-msvc.zip" $zip -Force
-          Copy-Item "target/windows-dist/Waldo-x86_64-pc-windows-msvc-headless.zip" $hzip -Force
+          $msi = (Get-Item "target/dist/waldo-$version-windows-x86_64.msi").FullName
+          $result = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /norestart" -PassThru
+          if (!$result.WaitForExit(180000)) { throw "MSI install timed out" }
+          if ($result.ExitCode -ne 0) { throw "MSI install failed ($($result.ExitCode))" }
+      - name: Verify installed MSI payload and CLI
+        timeout-minutes: 5
+        run: |
+          $version = $env:RELEASE_TAG.Substring(1)
+          $installDir = "$env:ProgramFiles/Waldo"
+          $binary = "$installDir/waldo.exe"
+          foreach ($f in @("waldo.exe", "waldo.ico", "waldo.example.toml", "README.md", "LICENSE", "licenses/gpui-input-APACHE-2.0.txt")) {
+            if (!(Test-Path "$installDir/$f")) { throw "Missing installed MSI file: $f" }
+          }
+          $ver = (& $binary --version).Trim()
+          if ($LASTEXITCODE -ne 0 -or $ver -ne "waldo $version") { throw "Installed MSI version mismatch: $ver" }
+          & $binary --has-gui
+          if ($LASTEXITCODE -ne 0) { throw "Installed MSI binary missing GUI feature ($LASTEXITCODE)" }
+      - name: Uninstall MSI
+        if: always() && steps.install-msi.outcome == 'success'
+        timeout-minutes: 5
+        run: |
+          $version = $env:RELEASE_TAG.Substring(1)
+          $msi = (Get-Item "target/dist/waldo-$version-windows-x86_64.msi").FullName
+          $result = Start-Process msiexec.exe -ArgumentList "/x `"$msi`" /qn /norestart" -PassThru
+          if (!$result.WaitForExit(180000)) { throw "MSI uninstall timed out" }
+          if ($result.ExitCode -ne 0) { throw "MSI uninstall failed ($($result.ExitCode))" }
+      - name: Verify Setup.exe installer, portable ZIP, and headless ZIP
+        timeout-minutes: 8
+        run: |
+          $version = $env:RELEASE_TAG.Substring(1)
+          $prefix = "target/dist/waldo-$version-windows-x86_64"
+          $binary = "$env:ProgramFiles/Waldo/waldo.exe"
+          if (Test-Path $binary) { throw "MSI uninstall left waldo.exe behind" }
+
+          $setup = (Get-Item "$prefix-Setup.exe").FullName
+          $result = Start-Process $setup -ArgumentList "/install /quiet /norestart" -Wait -PassThru
+          if ($result.ExitCode -ne 0) { throw "Setup.exe install failed ($($result.ExitCode))" }
+          try {
+            $sver = (& $binary --version).Trim()
+            if ($LASTEXITCODE -ne 0 -or $sver -ne "waldo $version") { throw "Setup.exe installed version mismatch: $sver" }
+          } finally {
+            $result = Start-Process $setup -ArgumentList "/uninstall /quiet /norestart" -Wait -PassThru
+            if ($result.ExitCode -ne 0 -or (Test-Path $binary)) { throw "Setup.exe uninstall failed ($($result.ExitCode))" }
+          }
+
           $extract = "$env:RUNNER_TEMP/Waldo-Portable"
           if (Test-Path $extract) { Remove-Item -Recurse -Force $extract }
-          Expand-Archive -LiteralPath $zip -DestinationPath $extract
+          Expand-Archive -LiteralPath "$prefix.zip" -DestinationPath $extract
           foreach ($f in @("waldo.exe", "waldo.ico", "waldo.example.toml", "README.md", "LICENSE", "licenses/gpui-input-APACHE-2.0.txt")) {
-            if (!(Test-Path "$extract/$f")) { throw "Missing packaged file: $f" }
+            if (!(Test-Path "$extract/$f")) { throw "Missing portable ZIP file: $f" }
           }
+          $pver = (& "$extract/waldo.exe" --version).Trim()
+          if ($pver -ne "waldo $version") { throw "Unexpected portable version: $pver" }
+
           $hextract = "$env:RUNNER_TEMP/Waldo-Headless"
           if (Test-Path $hextract) { Remove-Item -Recurse -Force $hextract }
-          Expand-Archive -LiteralPath $hzip -DestinationPath $hextract
+          Expand-Archive -LiteralPath "$prefix-headless.zip" -DestinationPath $hextract
           foreach ($f in @("waldo.exe", "waldo.example.toml", "README.md", "LICENSE")) {
-            if (!(Test-Path "$hextract/$f")) { throw "Missing headless packaged file: $f" }
+            if (!(Test-Path "$hextract/$f")) { throw "Missing headless ZIP file: $f" }
           }
           $hver = (& "$hextract/waldo.exe" --version).Trim()
           if ($hver -ne "waldo $version") { throw "Unexpected headless version: $hver" }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: waldo-windows-x86_64
-          path: target/dist/waldo-*.zip
+          path: |
+            target/dist/waldo-*.msi
+            target/dist/waldo-*-Setup.exe
+            target/dist/waldo-*.zip
           compression-level: 0
           if-no-files-found: error
 
@@ -235,6 +292,8 @@ jobs:
           version=${RELEASE_TAG#v}
           base="dist/waldo-$version"
           packages=(
+            "$base-windows-x86_64.msi"
+            "$base-windows-x86_64-Setup.exe"
             "$base-windows-x86_64.zip"
             "$base-windows-x86_64-headless.zip"
           )

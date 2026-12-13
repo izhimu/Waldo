@@ -119,6 +119,17 @@ impl Language {
         }
     }
 
+    pub const fn mode_compact(self, mode: SecurityMode) -> &'static str {
+        match (self, mode) {
+            (Self::ZhCn, SecurityMode::ReadOnly) => "只读",
+            (Self::ZhCn, SecurityMode::WorkspaceWrite) => "读写",
+            (Self::ZhCn, SecurityMode::Full) => "完全",
+            (Self::EnUs, SecurityMode::ReadOnly) => "Read",
+            (Self::EnUs, SecurityMode::WorkspaceWrite) => "Write",
+            (Self::EnUs, SecurityMode::Full) => "Full",
+        }
+    }
+
     pub const fn mode_wide_subtitle(self, mode: SecurityMode) -> &'static str {
         match (self, mode) {
             (Self::ZhCn, SecurityMode::ReadOnly) => {
@@ -358,10 +369,14 @@ impl Language {
     pub fn fmt_logs_page_subtitle(self, total: usize, blocked: usize) -> String {
         match self {
             Self::ZhCn => {
-                format!("共 {total} 条调用记录 · 安全护栏拦截 {blocked} 次 · 点击行查看 Unified Diff")
+                format!(
+                    "共 {total} 条调用记录 · 安全护栏拦截 {blocked} 次 · 点击行查看 Unified Diff"
+                )
             }
             Self::EnUs => {
-                format!("{total} tool calls · {blocked} blocked by guardrails · click a row for Unified Diff")
+                format!(
+                    "{total} tool calls · {blocked} blocked by guardrails · click a row for Unified Diff"
+                )
             }
         }
     }
@@ -618,7 +633,9 @@ impl Language {
     pub fn fmt_update_available_in_app(self, version: &str) -> String {
         match self {
             Self::ZhCn => {
-                format!("发现新版本 v{version}，确认后将在应用内直接下载、校验 SHA-256 并完成安装。")
+                format!(
+                    "发现新版本 v{version}，确认后将在应用内直接下载、校验 SHA-256 并完成安装。"
+                )
             }
             Self::EnUs => format!(
                 "Waldo v{version} is available and can be downloaded, SHA-256 verified, and installed directly in-app."
@@ -686,12 +703,12 @@ impl Language {
         can_install_in_app: bool,
     ) -> String {
         match (self, ready_to_restart, can_install_in_app) {
-            (Self::ZhCn, true, _) => format!(
-                "新版本已通过 SHA-256 与运行校验，立即重启即可切换至 v{target_version}。"
-            ),
-            (Self::ZhCn, false, true) => format!(
-                "当前运行 v{current_version}，支持在应用内一键下载、校验并完成升级。"
-            ),
+            (Self::ZhCn, true, _) => {
+                format!("新版本已通过 SHA-256 与运行校验，立即重启即可切换至 v{target_version}。")
+            }
+            (Self::ZhCn, false, true) => {
+                format!("当前运行 v{current_version}，支持在应用内一键下载、校验并完成升级。")
+            }
             (Self::ZhCn, false, false) => format!(
                 "当前运行 v{current_version}，请前往 GitHub Releases 下载对应平台的安装包。"
             ),
@@ -731,19 +748,107 @@ impl Language {
         }
     }
 
+    pub fn fmt_toast_skipped_missing_workspaces(self, count: usize) -> String {
+        match self {
+            Self::ZhCn => {
+                format!("已自动跳过 {count} 个不存在的历史工作区目录，可在「工作区」页重新添加")
+            }
+            Self::EnUs => format!(
+                "Skipped {count} missing workspace director{}; re-add in Workspaces if needed",
+                if count == 1 { "y" } else { "ies" }
+            ),
+        }
+    }
+
+    pub fn fmt_win_startup_panic_body(
+        self,
+        app_version: &str,
+        msg: &str,
+        log_path: &std::path::Path,
+    ) -> String {
+        match self {
+            Self::ZhCn => format!(
+                "Waldo v{app_version} 桌面端遇到未预期错误而退出：\n\n{msg}\n\n诊断日志已写入：\n{}",
+                log_path.display()
+            ),
+            Self::EnUs => format!(
+                "Waldo v{app_version} Desktop exited due to an unexpected panic:\n\n{msg}\n\nDiagnostic log saved to:\n{}",
+                log_path.display()
+            ),
+        }
+    }
+
+    pub fn fmt_win_startup_error_body(
+        self,
+        app_version: &str,
+        details: &str,
+        log_path: &std::path::Path,
+    ) -> String {
+        match self {
+            Self::ZhCn => format!(
+                "Waldo v{app_version} 启动失败：\n\n{details}\n\n详细日志已写入：\n{}",
+                log_path.display()
+            ),
+            Self::EnUs => format!(
+                "Waldo v{app_version} failed to start:\n\n{details}\n\nDiagnostic log saved to:\n{}",
+                log_path.display()
+            ),
+        }
+    }
+
     pub fn fmt_upstream_connected(self, assigned_node_id: &str, rtt_ms: Option<u64>) -> String {
         match (self, rtt_ms) {
-            (Self::ZhCn, Some(rtt)) => format!("已接入为 '{assigned_node_id}' · {rtt}ms"),
-            (Self::ZhCn, None) => format!("已接入为 '{assigned_node_id}'"),
-            (Self::EnUs, Some(rtt)) => format!("Connected as '{assigned_node_id}' · {rtt}ms"),
-            (Self::EnUs, None) => format!("Connected as '{assigned_node_id}'"),
+            (Self::ZhCn, Some(rtt)) => format!("已连接 ({assigned_node_id}) · {rtt}ms"),
+            (Self::ZhCn, None) => format!("已连接 ({assigned_node_id})"),
+            (Self::EnUs, Some(rtt)) => format!("Connected ({assigned_node_id}) · {rtt}ms"),
+            (Self::EnUs, None) => format!("Connected ({assigned_node_id})"),
         }
     }
 
     pub fn fmt_upstream_waiting_sas(self, sas_code: &str) -> String {
         match self {
-            Self::ZhCn => format!("SAS 核验码: {sas_code}"),
-            Self::EnUs => format!("SAS Verification Code: {sas_code}"),
+            Self::ZhCn => format!("待核对配对码 {sas_code}"),
+            Self::EnUs => format!("Verify code {sas_code}"),
+        }
+    }
+
+    pub fn fmt_node_host_meta(
+        self,
+        os: &str,
+        arch: &str,
+        ws_count: usize,
+        exposed: bool,
+    ) -> String {
+        match (self, exposed) {
+            (Self::ZhCn, true) => format!("{os}/{arch} · {ws_count} 个工作区"),
+            (Self::ZhCn, false) => format!("{os}/{arch} · 本机目录未共享"),
+            (Self::EnUs, true) => {
+                if ws_count == 1 {
+                    format!("{os}/{arch} · 1 workspace")
+                } else {
+                    format!("{os}/{arch} · {ws_count} workspaces")
+                }
+            }
+            (Self::EnUs, false) => format!("{os}/{arch} · local folders hidden"),
+        }
+    }
+
+    pub fn fmt_node_ws_toggle(self, ws_count: usize, expanded: bool) -> String {
+        if expanded {
+            return match self {
+                Self::ZhCn => "收起".to_string(),
+                Self::EnUs => "Hide".to_string(),
+            };
+        }
+        match self {
+            Self::ZhCn => format!("{ws_count} 个工作区"),
+            Self::EnUs => {
+                if ws_count == 1 {
+                    "1 Workspace".to_string()
+                } else {
+                    format!("{ws_count} Workspaces")
+                }
+            }
         }
     }
 }
@@ -757,6 +862,11 @@ pub struct I18n {
     pub win_close: &'static str,
     pub tray_show: &'static str,
     pub tray_quit: &'static str,
+    pub tray_tooltip: &'static str,
+    pub win_instance_running_title: &'static str,
+    pub win_instance_running_body: &'static str,
+    pub win_startup_panic_title: &'static str,
+    pub win_startup_error_title: &'static str,
 
     // Navigation & Page Headers
     pub nav_overview: &'static str,
@@ -1060,11 +1170,27 @@ pub struct I18n {
     pub nav_nodes_short: &'static str,
     pub header_nodes_sub: &'static str,
     pub cmd_goto_nodes: &'static str,
-    pub nodes_role_badge: &'static str,
-    pub nodes_hero_title: &'static str,
+    pub nodes_fp_copy_tip: &'static str,
     pub nodes_fp_copied_toast: &'static str,
     pub nodes_btn_invite: &'static str,
     pub nodes_btn_join_upstream: &'static str,
+    pub nodes_kpi_workers: &'static str,
+    pub nodes_kpi_upstreams: &'static str,
+    pub nodes_kpi_local_ws: &'static str,
+    pub nodes_kpi_hidden: &'static str,
+    pub nodes_cap_label: &'static str,
+    pub nodes_cap_mcp_http: &'static str,
+    pub nodes_cap_mcp_stdio: &'static str,
+    pub nodes_cap_mcp_tip: &'static str,
+    pub nodes_feat_local_ws_chip: &'static str,
+    pub nodes_feat_local_ws_tip: &'static str,
+    pub nodes_cap_mgmt: &'static str,
+    pub nodes_cap_mgmt_tip: &'static str,
+    pub nodes_cap_lan: &'static str,
+    pub nodes_cap_lan_tip: &'static str,
+    pub nodes_tab_workers: &'static str,
+    pub nodes_tab_upstreams: &'static str,
+    pub nodes_tab_lan: &'static str,
     pub nodes_airlock_banner_title: &'static str,
     pub nodes_airlock_modal_title: &'static str,
     pub nodes_airlock_sas_hint: &'static str,
@@ -1075,6 +1201,7 @@ pub struct I18n {
     pub nodes_toast_rejected: &'static str,
     pub nodes_invite_modal_title: &'static str,
     pub nodes_invite_modal_sub: &'static str,
+    pub nodes_invite_grant_mgmt_chip: &'static str,
     pub nodes_invite_copy_btn: &'static str,
     pub nodes_invite_copied_toast: &'static str,
     pub nodes_join_modal_title: &'static str,
@@ -1089,20 +1216,22 @@ pub struct I18n {
     pub nodes_err_expose_empty: &'static str,
     pub nodes_toast_upstream_added: &'static str,
     pub nodes_toast_upstream_removed: &'static str,
-    pub nodes_section_workers: &'static str,
-    pub nodes_empty_workers: &'static str,
+    pub nodes_empty_workers_title: &'static str,
+    pub nodes_empty_workers_sub: &'static str,
     pub nodes_local_badge: &'static str,
     pub nodes_online_badge: &'static str,
     pub nodes_offline_badge: &'static str,
-    pub nodes_ceiling_label: &'static str,
+    pub nodes_ceiling_tip: &'static str,
     pub nodes_btn_revoke: &'static str,
+    pub nodes_tip_revoke_worker: &'static str,
     pub nodes_revoke_alert_title: &'static str,
     pub nodes_revoke_alert_desc: &'static str,
     pub nodes_toast_revoked: &'static str,
     pub nodes_toast_ceiling_updated: &'static str,
-    pub nodes_lan_title: &'static str,
-    pub nodes_lan_badge: &'static str,
+    pub nodes_lan_disabled_title: &'static str,
     pub nodes_lan_desc: &'static str,
+    pub nodes_lan_btn_enable: &'static str,
+    pub nodes_lan_active_hint: &'static str,
     pub nodes_lan_empty: &'static str,
     pub nodes_lan_btn_scan: &'static str,
     pub nodes_lan_btn_pair: &'static str,
@@ -1112,21 +1241,13 @@ pub struct I18n {
     pub nodes_lan_knock_dismiss_btn: &'static str,
     pub nodes_toast_knock_accepted: &'static str,
     pub nodes_toast_knock_dismissed: &'static str,
-    pub nodes_upstreams_title: &'static str,
-    pub nodes_upstreams_desc: &'static str,
-    pub nodes_upstreams_empty: &'static str,
+    pub nodes_upstreams_empty_title: &'static str,
+    pub nodes_upstreams_empty_sub: &'static str,
     pub nodes_btn_disconnect_upstream: &'static str,
     pub nodes_upstream_connecting: &'static str,
     pub nodes_upstream_disabled: &'static str,
-    pub nodes_feat_mcp_title: &'static str,
-    pub nodes_feat_mcp_badge: &'static str,
-    pub nodes_feat_mcp_desc: &'static str,
-    pub nodes_feat_local_ws_chip: &'static str,
-    pub nodes_feat_mgmt_title: &'static str,
-    pub nodes_feat_mgmt_badge: &'static str,
-    pub nodes_feat_mgmt_desc: &'static str,
     pub nodes_manager_role_chip: &'static str,
-    pub nodes_invite_grant_mgmt_btn: &'static str,
+    pub nodes_manager_role_tip: &'static str,
     pub nodes_remote_oauth_banner_title: &'static str,
     pub nodes_remote_airlock_banner_title: &'static str,
     pub nodes_btn_approve_oauth: &'static str,
@@ -1148,6 +1269,11 @@ pub const ZH_CN: I18n = I18n {
     win_close: "关闭",
     tray_show: "显示主窗口",
     tray_quit: "退出 Waldo",
+    tray_tooltip: "Waldo MCP 服务",
+    win_instance_running_title: "Waldo 已在后台运行",
+    win_instance_running_body: "检测到另一个 Waldo 实例正在后台占用配置锁，且未能直接唤醒窗口。\n\n是否结束旧后台进程并打开当前 Waldo 窗口？",
+    win_startup_panic_title: "Waldo 启动异常",
+    win_startup_error_title: "Waldo 无法打开",
 
     nav_overview: "概览",
     nav_workspaces: "工作区",
@@ -1427,7 +1553,7 @@ pub const ZH_CN: I18n = I18n {
     update_note_manual_required: "当前安装需前往 GitHub Releases 手动下载升级。",
     update_note_download_cancelled: "下载已取消，可随时重新下载并安装。",
     update_note_cancelling: "正在取消下载…",
-    update_note_windows_hint: "发现新版本后，可在 GitHub Releases 下载便携 ZIP，退出 Waldo 后解压覆盖。",
+    update_note_windows_hint: "发现新版本后，可在 GitHub Releases 下载与当前安装方式对应的 Setup.exe、MSI 或便携 ZIP。",
     update_note_macos_hint: "发现新版本后，可下载对应架构的 DMG，退出 Waldo 后替换应用。",
     update_note_source_build_hint: "当前为源码构建；正式发行版支持 Linux 四种包（tar.gz / DEB / RPM / AppImage）应用内升级。",
     update_restart_failed_fallback: "启动新版 Waldo 失败，请点击重试或手动重启应用。",
@@ -1435,87 +1561,98 @@ pub const ZH_CN: I18n = I18n {
 
     nav_nodes: "工作节点",
     nav_nodes_short: "节点",
-    header_nodes_sub: "分布式工作节点互联、E2EE 加密隧道、6 位 SAS 气闸仓配对与跨节点 MCP 路由",
+    header_nodes_sub: "跨设备节点互联与统一工作区调度",
     cmd_goto_nodes: "前往「工作节点」",
-    nodes_role_badge: "对称分布式节点",
-    nodes_hero_title: "分布式工作节点与聚合 MCP 网关",
-    nodes_fp_copied_toast: "已复制本机 Ed25519 公钥指纹",
-    nodes_btn_invite: "生成接入邀请码",
-    nodes_btn_join_upstream: "接入外部 Gateway",
-    nodes_airlock_banner_title: "发现待核验的工作节点配对请求",
-    nodes_airlock_modal_title: "节点配对气闸仓核验 (SAS Airlock)",
-    nodes_airlock_sas_hint: "请核对对方 Waldo 屏幕或终端显示的 6 位 SAS 校验码是否完全一致",
-    nodes_airlock_ceiling_label: "授予该节点的 Gateway 侧最高权限上限",
-    nodes_btn_verify_approve: "核验一致，准入节点",
-    nodes_btn_reject_pair: "拒绝并拦截",
-    nodes_toast_paired: "工作节点已通过 SAS 核验并准入集群",
-    nodes_toast_rejected: "已拒绝并拦截该工作节点配对请求",
-    nodes_invite_modal_title: "一次性工作节点接入邀请码",
-    nodes_invite_modal_sub: "在另一台 Waldo 点击「接入外部 Gateway」粘贴下方链接，或运行 `waldo node join <URI>`（单次有效，内置本机公钥指纹防中间人劫持）。",
+    nodes_fp_copy_tip: "点击复制本机设备指纹",
+    nodes_fp_copied_toast: "已复制本机设备指纹",
+    nodes_btn_invite: "邀请节点",
+    nodes_btn_join_upstream: "接入网关",
+    nodes_kpi_workers: "在线节点",
+    nodes_kpi_upstreams: "上级网关",
+    nodes_kpi_local_ws: "本机工作区",
+    nodes_kpi_hidden: "未共享",
+    nodes_cap_label: "本机能力",
+    nodes_cap_mcp_http: "MCP 服务 (HTTP)",
+    nodes_cap_mcp_stdio: "MCP 服务 (Stdio)",
+    nodes_cap_mcp_tip: "向 AI 客户端提供跨节点工作区工具入口",
+    nodes_feat_local_ws_chip: "共享本机目录",
+    nodes_feat_local_ws_tip: "关闭后隐藏本机目录，仅转发已连接的远程工作节点",
+    nodes_cap_mgmt: "审批管理",
+    nodes_cap_mgmt_tip: "在此集中审批节点配对与 OAuth 授权请求",
+    nodes_cap_lan: "局域网发现",
+    nodes_cap_lan_tip: "仅广播节点名与短指纹，不暴露任何本地目录路径",
+    nodes_tab_workers: "工作节点",
+    nodes_tab_upstreams: "上级网关",
+    nodes_tab_lan: "局域网",
+    nodes_airlock_banner_title: "新节点请求配对",
+    nodes_airlock_modal_title: "核对 6 位配对码",
+    nodes_airlock_sas_hint: "请确认两端显示的 6 位数字完全一致",
+    nodes_airlock_ceiling_label: "允许该节点的最大访问权限",
+    nodes_btn_verify_approve: "核对准入",
+    nodes_btn_reject_pair: "拒绝",
+    nodes_toast_paired: "节点已配对并加入",
+    nodes_toast_rejected: "已拒绝该配对请求",
+    nodes_invite_modal_title: "邀请工作节点",
+    nodes_invite_modal_sub: "在另一台 Waldo 点击「接入网关」粘贴下方单次链接（5 分钟内有效）。",
+    nodes_invite_grant_mgmt_chip: "同时授予管理权限（可代为审批节点与 OAuth）",
     nodes_invite_copy_btn: "复制邀请链接",
-    nodes_invite_copied_toast: "一次性 waldo://join 邀请链接已复制",
-    nodes_join_modal_title: "作为工作节点接入远程 Waldo Gateway",
-    nodes_join_modal_sub: "通过出站加密反向隧道（Ed25519 + X25519 + ChaCha20-Poly1305）穿透 NAT 接入目标 Gateway，本机工作区沙箱护栏依然强制生效。",
-    nodes_join_uri_label: "一次性接入链接 (waldo://join/...)",
-    nodes_join_uri_placeholder: "粘贴对方 Gateway 生成的 waldo://join/... 链接",
-    nodes_join_alias_label: "上游 Gateway 备注名（可选）",
-    nodes_join_alias_placeholder: "留空则使用对方广播的节点名称",
-    nodes_join_expose_label: "允许向该上游暴露的本机工作区",
-    nodes_join_submit_btn: "发起加密隧道配对",
-    nodes_err_join_uri_empty: "请粘贴有效的 waldo://join/... 接入邀请链接",
-    nodes_err_expose_empty: "请至少勾选 1 个允许共享的本机工作区",
-    nodes_toast_upstream_added: "已发起上游 Gateway 连接，请核对双端 6 位 SAS 校验码",
-    nodes_toast_upstream_removed: "已断开并移除该上游 Gateway",
-    nodes_section_workers: "已管理的工作节点",
-    nodes_empty_workers: "尚未接入外部工作节点。点击上方「生成接入邀请码」或通过下方局域网自动发现即可将其他设备的 Waldo 纳入统一 MCP 调度。",
-    nodes_local_badge: "本机 Host",
+    nodes_invite_copied_toast: "邀请链接已复制",
+    nodes_join_modal_title: "接入上级网关",
+    nodes_join_modal_sub: "建立加密反向连接，仅向对方网关共享下方勾选的本机工作区。",
+    nodes_join_uri_label: "邀请链接",
+    nodes_join_uri_placeholder: "粘贴对方生成的 waldo://join/... 链接",
+    nodes_join_alias_label: "网关备注（可选）",
+    nodes_join_alias_placeholder: "留空则使用对方节点名称",
+    nodes_join_expose_label: "共享的本机工作区",
+    nodes_join_submit_btn: "连接并配对",
+    nodes_err_join_uri_empty: "请粘贴有效的 waldo://join/... 邀请链接",
+    nodes_err_expose_empty: "请至少勾选 1 个共享的本机工作区",
+    nodes_toast_upstream_added: "已发起连接，请核对两端 6 位配对码",
+    nodes_toast_upstream_removed: "已断开上级网关",
+    nodes_empty_workers_title: "暂无远程工作节点",
+    nodes_empty_workers_sub: "邀请其他设备的 Waldo 接入，或扫描局域网设备进行配对。",
+    nodes_local_badge: "本机",
     nodes_online_badge: "在线",
     nodes_offline_badge: "离线",
-    nodes_ceiling_label: "准入上限",
-    nodes_btn_revoke: "吊销",
-    nodes_revoke_alert_title: "确认吊销该工作节点？",
-    nodes_revoke_alert_desc: "将立即切断加密隧道、从 secrets.json 移除其 Ed25519 公钥信任，并解绑指向该节点的所有 MCP 会话。",
-    nodes_toast_revoked: "已吊销该工作节点并切断隧道",
-    nodes_toast_ceiling_updated: "已更新该工作节点的 Gateway 侧权限上限",
-    nodes_lan_title: "局域网零配置发现",
-    nodes_lan_badge: "零路径暴露",
-    nodes_lan_desc: "仅在局域网组播节点别名与 Ed25519 公钥短指纹，绝不广播任何本地目录路径；公共 Wi-Fi 下可随时关闭。",
-    nodes_lan_empty: "暂未扫描到未配对的局域网 Waldo 实例。",
-    nodes_lan_btn_scan: "立即扫描",
-    nodes_lan_btn_pair: "发起 SAS 配对",
-    nodes_lan_toast_knocked: "已向局域网节点发送配对邀请，待对方本机确认后核对 6 位 SAS 码",
-    nodes_lan_knock_banner_title: "收到局域网 Gateway 接入邀请（需本机确认）",
-    nodes_lan_knock_accept_btn: "允许接入并核对 SAS",
+    nodes_ceiling_tip: "该节点允许被调用的最高权限上限",
+    nodes_btn_revoke: "移除节点",
+    nodes_tip_revoke_worker: "断开并移除该节点",
+    nodes_revoke_alert_title: "移除该工作节点？",
+    nodes_revoke_alert_desc: "移除后将立即断开加密连接并取消信任，需要重新配对才能再次接入。",
+    nodes_toast_revoked: "已移除该工作节点",
+    nodes_toast_ceiling_updated: "已更新节点权限上限",
+    nodes_lan_disabled_title: "局域网发现未开启",
+    nodes_lan_desc: "开启后自动发现同一网络下的 Waldo 设备，仅广播节点名称与短指纹，不暴露任何本地路径。",
+    nodes_lan_btn_enable: "开启局域网发现",
+    nodes_lan_active_hint: "正在监听同一局域网内的 Waldo 设备（不广播本地路径）",
+    nodes_lan_empty: "暂未发现附近可配对的 Waldo 设备",
+    nodes_lan_btn_scan: "扫描局域网",
+    nodes_lan_btn_pair: "配对",
+    nodes_lan_toast_knocked: "已发送配对邀请，待对方确认后核对 6 位配对码",
+    nodes_lan_knock_banner_title: "收到局域网配对邀请",
+    nodes_lan_knock_accept_btn: "接受并核对",
     nodes_lan_knock_dismiss_btn: "忽略",
-    nodes_toast_knock_accepted: "已发起加密连接，请与对方 Gateway 核对 6 位 SAS 校验码",
-    nodes_toast_knock_dismissed: "已忽略该局域网配对邀请",
-    nodes_upstreams_title: "本机作为工作节点已接入的上游 Gateway",
-    nodes_upstreams_desc: "任何 Waldo 可在提供本地 MCP 服务的同时，作为工作节点反向接入团队或云端入口 Waldo。",
-    nodes_upstreams_empty: "本机当前未作为子节点连接任何外部 Gateway。",
-    nodes_btn_disconnect_upstream: "断开上游",
-    nodes_upstream_connecting: "正在建立加密隧道…",
+    nodes_toast_knock_accepted: "正在连接，请核对两端 6 位配对码",
+    nodes_toast_knock_dismissed: "已忽略配对邀请",
+    nodes_upstreams_empty_title: "未接入上级网关",
+    nodes_upstreams_empty_sub: "粘贴团队或另一台 Waldo 的邀请链接，将所选本机工作区安全接入对方网关。",
+    nodes_btn_disconnect_upstream: "断开",
+    nodes_upstream_connecting: "正在连接…",
     nodes_upstream_disabled: "已停用",
-    nodes_feat_mcp_title: "MCP 服务器特性 (HTTP / 本地 Stdio)",
-    nodes_feat_mcp_badge: "协议入口",
-    nodes_feat_mcp_desc: "启用后向 AI Agent 提供聚合的 (node, workspace) 工具服务；纯工作节点或纯管理端可随时停用。",
-    nodes_feat_local_ws_chip: "向 MCP 暴露本机工作区",
-    nodes_feat_mgmt_title: "管理节点特性 (节点接入与 OAuth 统一审批)",
-    nodes_feat_mgmt_badge: "准入管控",
-    nodes_feat_mgmt_desc: "启用后可在此界面集中审核其他对等工作节点的接入申请与 MCP OAuth 2.1 认证申请（支持跨节点远程签名审批）。",
-    nodes_manager_role_chip: "管理授权",
-    nodes_invite_grant_mgmt_btn: "生成管理节点认领码",
-    nodes_remote_oauth_banner_title: "待审核 MCP OAuth 2.1 认证接入申请",
-    nodes_remote_airlock_banner_title: "远端节点收到新工作节点 SAS 接入申请",
-    nodes_btn_approve_oauth: "批准 OAuth 接入",
-    nodes_btn_approve_rw: "批准接入 (读写)",
-    nodes_btn_approve_ro: "只读批准",
-    nodes_hub_section_title: "已接管远端汇聚 / MCP 节点（节点目录与会话同步）",
-    nodes_hub_btn_mint_invite: "生成该节点接入码",
-    nodes_hub_peers_label: "已同步网络节点目录",
-    nodes_hub_oauth_clients_label: "已授权 OAuth 客户端会话",
+    nodes_manager_role_chip: "管理",
+    nodes_manager_role_tip: "允许该节点远程审批配对与 OAuth 请求",
+    nodes_remote_oauth_banner_title: "远端 OAuth 授权请求",
+    nodes_remote_airlock_banner_title: "远端节点配对请求",
+    nodes_btn_approve_oauth: "批准",
+    nodes_btn_approve_rw: "读写准入",
+    nodes_btn_approve_ro: "只读准入",
+    nodes_hub_section_title: "远端网关",
+    nodes_hub_btn_mint_invite: "复制邀请码",
+    nodes_hub_peers_label: "节点目录",
+    nodes_hub_oauth_clients_label: "OAuth 会话",
     nodes_hub_btn_revoke_tokens: "吊销令牌",
-    nodes_toast_remote_action_sent: "管理指令已签名并下发成功",
-    nodes_toast_remote_invite_copied: "已生成远端节点接入码并复制到剪贴板",
+    nodes_toast_remote_action_sent: "已下发远程管理操作",
+    nodes_toast_remote_invite_copied: "已复制远端网关邀请链接",
 };
 
 pub const EN_US: I18n = I18n {
@@ -1525,6 +1662,11 @@ pub const EN_US: I18n = I18n {
     win_close: "Close",
     tray_show: "Show Waldo",
     tray_quit: "Quit Waldo",
+    tray_tooltip: "Waldo MCP Server",
+    win_instance_running_title: "Waldo Is Already Running",
+    win_instance_running_body: "Another Waldo background process is holding the configuration lock and could not be woken directly.\n\nStop the existing process and open this Waldo window now?",
+    win_startup_panic_title: "Waldo Startup Error",
+    win_startup_error_title: "Waldo Could Not Open",
 
     nav_overview: "Overview",
     nav_workspaces: "Workspaces",
@@ -1804,7 +1946,7 @@ pub const EN_US: I18n = I18n {
     update_note_manual_required: "This installation requires a manual upgrade via GitHub Releases.",
     update_note_download_cancelled: "Download cancelled. You can install again anytime.",
     update_note_cancelling: "Cancelling download…",
-    update_note_windows_hint: "When an update is available, download the portable ZIP from GitHub Releases and replace waldo.exe after quitting.",
+    update_note_windows_hint: "When an update is available, download the matching Setup.exe, MSI, or portable ZIP from GitHub Releases.",
     update_note_macos_hint: "When an update is available, download the matching DMG from GitHub Releases and replace Waldo.app after quitting.",
     update_note_source_build_hint: "Running a local source build; official Linux packages (tar.gz / DEB / RPM / AppImage) support in-app upgrades.",
     update_restart_failed_fallback: "Failed to launch the updated Waldo process; click retry or restart manually.",
@@ -1812,87 +1954,98 @@ pub const EN_US: I18n = I18n {
 
     nav_nodes: "Worker Nodes",
     nav_nodes_short: "Nodes",
-    header_nodes_sub: "Distributed worker node mesh, E2EE tunnels, 6-digit SAS Pairing Airlock & multi-node MCP routing",
+    header_nodes_sub: "Cross-device mesh & unified workspace routing",
     cmd_goto_nodes: "Go to Worker Nodes",
-    nodes_role_badge: "Symmetric Mesh Node",
-    nodes_hero_title: "Distributed Worker Nodes & Aggregated MCP Gateway",
-    nodes_fp_copied_toast: "Copied local Ed25519 public key fingerprint",
-    nodes_btn_invite: "Generate Join Invite",
-    nodes_btn_join_upstream: "Join Remote Gateway",
-    nodes_airlock_banner_title: "Worker Node Pairing Request Awaiting Verification",
-    nodes_airlock_modal_title: "Node Pairing Airlock (SAS Verification)",
-    nodes_airlock_sas_hint: "Confirm that the 6-digit SAS verification code below matches the remote Waldo screen or terminal",
-    nodes_airlock_ceiling_label: "Gateway Capability Ceiling for This Worker",
-    nodes_btn_verify_approve: "SAS Matches — Approve Node",
-    nodes_btn_reject_pair: "Reject & Block",
-    nodes_toast_paired: "Worker node verified via SAS Airlock and enrolled",
-    nodes_toast_rejected: "Rejected worker node pairing request",
-    nodes_invite_modal_title: "Single-Use Worker Enrollment Invite",
-    nodes_invite_modal_sub: "Paste this URI into 'Join Remote Gateway' on another Waldo, or run `waldo node join <URI>` (single-use, pins this Gateway's Ed25519 key against MITM).",
-    nodes_invite_copy_btn: "Copy Invite URI",
-    nodes_invite_copied_toast: "Copied single-use waldo://join invite URI",
-    nodes_join_modal_title: "Connect to Remote Waldo Gateway as Worker Node",
-    nodes_join_modal_sub: "Establishes an outbound E2EE reverse tunnel (Ed25519 + X25519 + ChaCha20-Poly1305) across NAT while enforcing all local workspace sandboxes.",
-    nodes_join_uri_label: "Enrollment Invite URI (waldo://join/...)",
-    nodes_join_uri_placeholder: "Paste waldo://join/... URI issued by the remote Gateway",
-    nodes_join_alias_label: "Gateway Display Alias (Optional)",
-    nodes_join_alias_placeholder: "Leave blank to use Gateway's advertised alias",
-    nodes_join_expose_label: "Local Workspaces Exposed to This Gateway",
-    nodes_join_submit_btn: "Connect & Pair via SAS",
-    nodes_err_join_uri_empty: "Please enter a valid waldo://join/... invite URI",
-    nodes_err_expose_empty: "Select at least 1 local workspace to expose",
-    nodes_toast_upstream_added: "Connecting to upstream Gateway — verify the 6-digit SAS code",
-    nodes_toast_upstream_removed: "Disconnected and removed upstream Gateway",
-    nodes_section_workers: "Managed Worker Nodes",
-    nodes_empty_workers: "No remote worker nodes paired yet. Click 'Generate Join Invite' above or pair a LAN peer below to aggregate remote machines into this MCP server.",
-    nodes_local_badge: "Local Host",
+    nodes_fp_copy_tip: "Click to copy local device fingerprint",
+    nodes_fp_copied_toast: "Copied local device fingerprint",
+    nodes_btn_invite: "Invite Node",
+    nodes_btn_join_upstream: "Join Gateway",
+    nodes_kpi_workers: "Online Nodes",
+    nodes_kpi_upstreams: "Upstreams",
+    nodes_kpi_local_ws: "Local Workspaces",
+    nodes_kpi_hidden: "Hidden",
+    nodes_cap_label: "Capabilities",
+    nodes_cap_mcp_http: "MCP Server (HTTP)",
+    nodes_cap_mcp_stdio: "MCP Server (Stdio)",
+    nodes_cap_mcp_tip: "Serve aggregated multi-node workspace tools to AI clients",
+    nodes_feat_local_ws_chip: "Share Local Folders",
+    nodes_feat_local_ws_tip: "Turn off to hide local folders and route only to remote worker nodes",
+    nodes_cap_mgmt: "Approvals",
+    nodes_cap_mgmt_tip: "Review and approve node pairing & OAuth requests here",
+    nodes_cap_lan: "LAN Discovery",
+    nodes_cap_lan_tip: "Broadcasts alias & short fingerprint only — never local folder paths",
+    nodes_tab_workers: "Worker Nodes",
+    nodes_tab_upstreams: "Upstreams",
+    nodes_tab_lan: "LAN",
+    nodes_airlock_banner_title: "Node Pairing Request",
+    nodes_airlock_modal_title: "Verify 6-Digit Pairing Code",
+    nodes_airlock_sas_hint: "Confirm this 6-digit code matches the other device",
+    nodes_airlock_ceiling_label: "Maximum Access Level",
+    nodes_btn_verify_approve: "Verify & Approve",
+    nodes_btn_reject_pair: "Reject",
+    nodes_toast_paired: "Worker node verified and paired",
+    nodes_toast_rejected: "Rejected node pairing request",
+    nodes_invite_modal_title: "Invite Worker Node",
+    nodes_invite_modal_sub: "Paste this single-use link under 'Join Gateway' on another Waldo (valid for 5 minutes).",
+    nodes_invite_grant_mgmt_chip: "Grant Manager Role (delegate node & OAuth approvals)",
+    nodes_invite_copy_btn: "Copy Invite Link",
+    nodes_invite_copied_toast: "Copied invite link",
+    nodes_join_modal_title: "Join Upstream Gateway",
+    nodes_join_modal_sub: "Connects via encrypted reverse tunnel and shares only the local workspaces selected below.",
+    nodes_join_uri_label: "Invite Link",
+    nodes_join_uri_placeholder: "Paste waldo://join/... link from the remote Gateway",
+    nodes_join_alias_label: "Gateway Alias (Optional)",
+    nodes_join_alias_placeholder: "Leave blank to use Gateway's node name",
+    nodes_join_expose_label: "Shared Local Workspaces",
+    nodes_join_submit_btn: "Connect & Pair",
+    nodes_err_join_uri_empty: "Please enter a valid waldo://join/... invite link",
+    nodes_err_expose_empty: "Select at least 1 local workspace to share",
+    nodes_toast_upstream_added: "Connecting — verify the 6-digit pairing code on both devices",
+    nodes_toast_upstream_removed: "Disconnected upstream Gateway",
+    nodes_empty_workers_title: "No Remote Worker Nodes",
+    nodes_empty_workers_sub: "Invite another Waldo device or scan your local network to pair.",
+    nodes_local_badge: "Local",
     nodes_online_badge: "Online",
     nodes_offline_badge: "Offline",
-    nodes_ceiling_label: "Ceiling",
-    nodes_btn_revoke: "Revoke",
-    nodes_revoke_alert_title: "Revoke This Worker Node?",
-    nodes_revoke_alert_desc: "Immediately closes the E2EE tunnel, deletes its Ed25519 public key from secrets.json, and unbinds active MCP sessions targeting this node.",
-    nodes_toast_revoked: "Revoked worker node trust and closed tunnel",
-    nodes_toast_ceiling_updated: "Updated Gateway capability ceiling for worker node",
-    nodes_lan_title: "Zero-Config LAN Discovery",
-    nodes_lan_badge: "Zero Path Disclosure",
-    nodes_lan_desc: "Multicasts only node alias and Ed25519 short fingerprint on the local network (never workspace paths). Can be disabled anytime on public Wi-Fi.",
-    nodes_lan_empty: "No unpaired Waldo instances detected on the local network yet.",
-    nodes_lan_btn_scan: "Scan Now",
-    nodes_lan_btn_pair: "Pair via SAS",
-    nodes_lan_toast_knocked: "Sent pairing invite to LAN peer — awaiting peer confirmation & 6-digit SAS check",
-    nodes_lan_knock_banner_title: "Incoming LAN Gateway Invitation (Local Approval Required)",
-    nodes_lan_knock_accept_btn: "Accept & Verify SAS",
+    nodes_ceiling_tip: "Maximum permission ceiling granted to this worker node",
+    nodes_btn_revoke: "Remove Node",
+    nodes_tip_revoke_worker: "Disconnect and remove worker node",
+    nodes_revoke_alert_title: "Remove Worker Node?",
+    nodes_revoke_alert_desc: "Disconnects the encrypted tunnel and revokes trust immediately. Re-pairing will be required to reconnect.",
+    nodes_toast_revoked: "Removed worker node",
+    nodes_toast_ceiling_updated: "Updated worker permission ceiling",
+    nodes_lan_disabled_title: "LAN Discovery Off",
+    nodes_lan_desc: "Discover Waldo devices on the same network. Broadcasts node name and short fingerprint only — never folder paths.",
+    nodes_lan_btn_enable: "Enable LAN Discovery",
+    nodes_lan_active_hint: "Listening for Waldo devices on your local network (zero path disclosure)",
+    nodes_lan_empty: "No unpaired Waldo devices found nearby yet",
+    nodes_lan_btn_scan: "Scan LAN",
+    nodes_lan_btn_pair: "Pair",
+    nodes_lan_toast_knocked: "Sent pairing invite — verify the 6-digit code once accepted",
+    nodes_lan_knock_banner_title: "LAN Pairing Invitation",
+    nodes_lan_knock_accept_btn: "Accept & Verify",
     nodes_lan_knock_dismiss_btn: "Ignore",
-    nodes_toast_knock_accepted: "Connecting to LAN Gateway — verify the 6-digit SAS code",
-    nodes_toast_knock_dismissed: "Dismissed LAN pairing invitation",
-    nodes_upstreams_title: "Upstream Gateways (This Instance Acting as Worker)",
-    nodes_upstreams_desc: "Any Waldo can serve local MCP clients while simultaneously joining team or cloud Gateways as a worker node.",
-    nodes_upstreams_empty: "Not currently connected to any external Gateway as a worker.",
+    nodes_toast_knock_accepted: "Connecting — verify the 6-digit pairing code",
+    nodes_toast_knock_dismissed: "Ignored LAN pairing invitation",
+    nodes_upstreams_empty_title: "No Upstream Gateways",
+    nodes_upstreams_empty_sub: "Paste an invite link from another Waldo to connect selected local workspaces.",
     nodes_btn_disconnect_upstream: "Disconnect",
-    nodes_upstream_connecting: "Connecting E2EE tunnel…",
+    nodes_upstream_connecting: "Connecting…",
     nodes_upstream_disabled: "Disabled",
-    nodes_feat_mcp_title: "MCP Server Capability (HTTP / Local Stdio)",
-    nodes_feat_mcp_badge: "MCP Endpoint",
-    nodes_feat_mcp_desc: "Expose aggregated (node, workspace) MCP tools to AI Agents; disable on pure peer workers or dedicated management consoles.",
-    nodes_feat_local_ws_chip: "Expose Local Workspaces to MCP",
-    nodes_feat_mgmt_title: "Management Node Capability (Unified Node & OAuth Approvals)",
-    nodes_feat_mgmt_badge: "Control Plane",
-    nodes_feat_mgmt_desc: "Review and approve peer node join requests and MCP OAuth 2.1 authorization requests locally and across remote managed Hubs.",
     nodes_manager_role_chip: "Manager",
-    nodes_invite_grant_mgmt_btn: "Mint Manager Claim Invite",
-    nodes_remote_oauth_banner_title: "Pending MCP OAuth 2.1 Authorization Request",
-    nodes_remote_airlock_banner_title: "Remote Hub Pending Worker SAS Pairing Request",
-    nodes_btn_approve_oauth: "Approve OAuth",
-    nodes_btn_approve_rw: "Approve (Read/Write)",
-    nodes_btn_approve_ro: "Approve (Read-Only)",
-    nodes_hub_section_title: "Managed Remote MCP / Rendezvous Hubs (Peer Directory & OAuth)",
-    nodes_hub_btn_mint_invite: "Copy Hub Invite URI",
-    nodes_hub_peers_label: "Synchronized Peer Directory",
-    nodes_hub_oauth_clients_label: "Authorized OAuth Client Sessions",
+    nodes_manager_role_tip: "Allow this node to approve pairing & OAuth requests remotely",
+    nodes_remote_oauth_banner_title: "Remote OAuth Request",
+    nodes_remote_airlock_banner_title: "Remote Pairing Request",
+    nodes_btn_approve_oauth: "Approve",
+    nodes_btn_approve_rw: "Approve Write",
+    nodes_btn_approve_ro: "Approve Read",
+    nodes_hub_section_title: "Remote Hub",
+    nodes_hub_btn_mint_invite: "Copy Invite",
+    nodes_hub_peers_label: "Peers",
+    nodes_hub_oauth_clients_label: "OAuth Sessions",
     nodes_hub_btn_revoke_tokens: "Revoke Tokens",
-    nodes_toast_remote_action_sent: "Signed management action applied",
-    nodes_toast_remote_invite_copied: "Minted remote Hub invite URI and copied to clipboard",
+    nodes_toast_remote_action_sent: "Applied remote management action",
+    nodes_toast_remote_invite_copied: "Copied remote Hub invite link",
 };
 
 #[cfg(test)]
@@ -1927,6 +2080,11 @@ mod tests {
             t.win_close,
             t.tray_show,
             t.tray_quit,
+            t.tray_tooltip,
+            t.win_instance_running_title,
+            t.win_instance_running_body,
+            t.win_startup_panic_title,
+            t.win_startup_error_title,
             t.nav_overview,
             t.nav_workspaces,
             t.nav_logs,
@@ -2201,11 +2359,27 @@ mod tests {
             t.nav_nodes_short,
             t.header_nodes_sub,
             t.cmd_goto_nodes,
-            t.nodes_role_badge,
-            t.nodes_hero_title,
+            t.nodes_fp_copy_tip,
             t.nodes_fp_copied_toast,
             t.nodes_btn_invite,
             t.nodes_btn_join_upstream,
+            t.nodes_kpi_workers,
+            t.nodes_kpi_upstreams,
+            t.nodes_kpi_local_ws,
+            t.nodes_kpi_hidden,
+            t.nodes_cap_label,
+            t.nodes_cap_mcp_http,
+            t.nodes_cap_mcp_stdio,
+            t.nodes_cap_mcp_tip,
+            t.nodes_feat_local_ws_chip,
+            t.nodes_feat_local_ws_tip,
+            t.nodes_cap_mgmt,
+            t.nodes_cap_mgmt_tip,
+            t.nodes_cap_lan,
+            t.nodes_cap_lan_tip,
+            t.nodes_tab_workers,
+            t.nodes_tab_upstreams,
+            t.nodes_tab_lan,
             t.nodes_airlock_banner_title,
             t.nodes_airlock_modal_title,
             t.nodes_airlock_sas_hint,
@@ -2216,6 +2390,7 @@ mod tests {
             t.nodes_toast_rejected,
             t.nodes_invite_modal_title,
             t.nodes_invite_modal_sub,
+            t.nodes_invite_grant_mgmt_chip,
             t.nodes_invite_copy_btn,
             t.nodes_invite_copied_toast,
             t.nodes_join_modal_title,
@@ -2230,20 +2405,22 @@ mod tests {
             t.nodes_err_expose_empty,
             t.nodes_toast_upstream_added,
             t.nodes_toast_upstream_removed,
-            t.nodes_section_workers,
-            t.nodes_empty_workers,
+            t.nodes_empty_workers_title,
+            t.nodes_empty_workers_sub,
             t.nodes_local_badge,
             t.nodes_online_badge,
             t.nodes_offline_badge,
-            t.nodes_ceiling_label,
+            t.nodes_ceiling_tip,
             t.nodes_btn_revoke,
+            t.nodes_tip_revoke_worker,
             t.nodes_revoke_alert_title,
             t.nodes_revoke_alert_desc,
             t.nodes_toast_revoked,
             t.nodes_toast_ceiling_updated,
-            t.nodes_lan_title,
-            t.nodes_lan_badge,
+            t.nodes_lan_disabled_title,
             t.nodes_lan_desc,
+            t.nodes_lan_btn_enable,
+            t.nodes_lan_active_hint,
             t.nodes_lan_empty,
             t.nodes_lan_btn_scan,
             t.nodes_lan_btn_pair,
@@ -2253,21 +2430,13 @@ mod tests {
             t.nodes_lan_knock_dismiss_btn,
             t.nodes_toast_knock_accepted,
             t.nodes_toast_knock_dismissed,
-            t.nodes_upstreams_title,
-            t.nodes_upstreams_desc,
-            t.nodes_upstreams_empty,
+            t.nodes_upstreams_empty_title,
+            t.nodes_upstreams_empty_sub,
             t.nodes_btn_disconnect_upstream,
             t.nodes_upstream_connecting,
             t.nodes_upstream_disabled,
-            t.nodes_feat_mcp_title,
-            t.nodes_feat_mcp_badge,
-            t.nodes_feat_mcp_desc,
-            t.nodes_feat_local_ws_chip,
-            t.nodes_feat_mgmt_title,
-            t.nodes_feat_mgmt_badge,
-            t.nodes_feat_mgmt_desc,
             t.nodes_manager_role_chip,
-            t.nodes_invite_grant_mgmt_btn,
+            t.nodes_manager_role_tip,
             t.nodes_remote_oauth_banner_title,
             t.nodes_remote_airlock_banner_title,
             t.nodes_btn_approve_oauth,
@@ -2290,7 +2459,9 @@ mod tests {
         }
 
         assert!(!contains_cjk(&en.fmt_duration(3725)));
-        assert!(!contains_cjk(&en.fmt_hero_uptime_scope(90, "127.0.0.1:8787")));
+        assert!(!contains_cjk(
+            &en.fmt_hero_uptime_scope(90, "127.0.0.1:8787")
+        ));
         assert!(!contains_cjk(&en.fmt_audit_ok_ms(4)));
         assert!(!contains_cjk(&en.fmt_workspace_scope_guardrail(
             "~/Code/Waldo",
@@ -2298,12 +2469,36 @@ mod tests {
             true
         )));
         assert!(!contains_cjk(en.mode_guardrail_line(SecurityMode::Full)));
+        assert!(!contains_cjk(en.mode_compact(SecurityMode::WorkspaceWrite)));
         assert!(!contains_cjk(&en.fmt_update_asset_unavailable("0.2.0")));
         assert!(!contains_cjk(&en.fmt_update_available_in_app("0.2.0")));
         assert!(!contains_cjk(&en.fmt_update_ready_to_restart("0.2.0")));
         assert!(!contains_cjk(&en.fmt_update_banner_title("0.2.0", false)));
-        assert!(!contains_cjk(&en.fmt_update_banner_detail("0.1.1", "0.2.0", false, true)));
-        assert!(!contains_cjk(&en.fmt_upstream_connected("macbook", Some(4))));
+        assert!(!contains_cjk(
+            &en.fmt_update_banner_detail("0.1.1", "0.2.0", false, true)
+        ));
+        assert!(!contains_cjk(
+            &en.fmt_upstream_connected("macbook", Some(4))
+        ));
         assert!(!contains_cjk(&en.fmt_upstream_waiting_sas("482 · 910")));
+        assert!(!contains_cjk(
+            &en.fmt_node_host_meta("linux", "x86_64", 2, true)
+        ));
+        assert!(!contains_cjk(
+            &en.fmt_node_host_meta("linux", "x86_64", 2, false)
+        ));
+        assert!(!contains_cjk(&en.fmt_node_ws_toggle(2, false)));
+        assert!(!contains_cjk(&en.fmt_node_ws_toggle(2, true)));
+        assert!(!contains_cjk(&en.fmt_toast_skipped_missing_workspaces(2)));
+        assert!(!contains_cjk(&en.fmt_win_startup_panic_body(
+            "0.2.0",
+            "boom",
+            std::path::Path::new("startup-error.log")
+        )));
+        assert!(!contains_cjk(&en.fmt_win_startup_error_body(
+            "0.2.0",
+            "failed",
+            std::path::Path::new("startup-error.log")
+        )));
     }
 }
