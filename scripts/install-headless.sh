@@ -20,10 +20,10 @@ FROM_SOURCE=0
 INSTALL_GUI=0
 INSTALL_SYSTEMD=0
 SYSTEMD_SERVICE="waldo"
-SYSTEMD_USER="waldo"
-SYSTEMD_HOME="/var/lib/waldo"
-SYSTEMD_CONFIG="${SYSTEMD_HOME}/.config/waldo/waldo.toml"
-SYSTEMD_WORKSPACE="${SYSTEMD_HOME}/workspace"
+SYSTEMD_USER="$(id -un)"
+SYSTEMD_HOME="${HOME:-}"
+SYSTEMD_CONFIG=""
+SYSTEMD_WORKSPACE=""
 
 usage() {
     cat <<'EOF'
@@ -32,7 +32,7 @@ Install Waldo on Linux or macOS (defaults to zero-GUI Headless edition; pass --g
 Options:
       --gui               Install or upgrade to the full GPUI Desktop GUI edition (includes all headless CLI commands)
       --headless          Install the zero-GUI-dependency Headless edition (default)
-      --systemd           Linux root install: create/enable/restart the waldo systemd service
+      --systemd           Linux root install: run waldo.service as the current user with its existing config
   -d, --dir <DIR>         Target CLI directory (default: /usr/local/bin as root, ~/.local/bin otherwise)
   -v, --version <TAG>     Release tag to install (e.g. v0.1.6; default: latest stable release)
       --from-source       Build and install via `cargo install`
@@ -55,28 +55,10 @@ log_err() {
 }
 
 setup_systemd() {
-    if ! id "$SYSTEMD_USER" >/dev/null 2>&1; then
-        command -v useradd >/dev/null 2>&1 || {
-            log_err "'useradd' is required to create the $SYSTEMD_USER service account."
-            exit 1
-        }
-        if command -v nologin >/dev/null 2>&1; then
-            NOLOGIN_SHELL="$(command -v nologin)"
-        else
-            NOLOGIN_SHELL="/bin/false"
-        fi
-        log_info "Creating $SYSTEMD_USER system account..."
-        useradd --system --user-group \
-            --home-dir "$SYSTEMD_HOME" \
-            --shell "$NOLOGIN_SHELL" \
-            "$SYSTEMD_USER"
-    fi
-
-    install -d -o "$SYSTEMD_USER" -m 700 \
-        "$SYSTEMD_HOME" \
-        "$SYSTEMD_HOME/.config" \
-        "${SYSTEMD_HOME}/.config/waldo" \
-        "$SYSTEMD_WORKSPACE"
+    log_info "Configuring ${SYSTEMD_SERVICE}.service to run as $SYSTEMD_USER..."
+    mkdir -p "${SYSTEMD_HOME}/.config/waldo" "$SYSTEMD_WORKSPACE"
+    chown "$SYSTEMD_USER" "${SYSTEMD_HOME}/.config/waldo" "$SYSTEMD_WORKSPACE"
+    chmod 700 "${SYSTEMD_HOME}/.config/waldo" "$SYSTEMD_WORKSPACE"
 
     if [ ! -f "$SYSTEMD_CONFIG" ]; then
         log_info "Creating service configuration at $SYSTEMD_CONFIG..."
@@ -124,8 +106,6 @@ RestartSec=5
 KillSignal=SIGINT
 TimeoutStopSec=30
 UMask=0077
-StateDirectory=${SYSTEMD_SERVICE}
-StateDirectoryMode=0700
 NoNewPrivileges=true
 PrivateTmp=true
 StandardOutput=journal
@@ -246,10 +226,23 @@ if [ "$INSTALL_SYSTEMD" -eq 1 ]; then
         log_err "--systemd requires systemctl."
         exit 1
     }
-    command -v install >/dev/null 2>&1 || {
-        log_err "--systemd requires the 'install' command."
+    if command -v getent >/dev/null 2>&1; then
+        SYSTEMD_HOME="$(getent passwd "$SYSTEMD_USER" | cut -d: -f6)"
+    fi
+    [ -n "$SYSTEMD_HOME" ] || SYSTEMD_HOME="${HOME:-}"
+    [ -n "$SYSTEMD_HOME" ] || {
+        log_err "--systemd requires HOME to be set for the current user ($SYSTEMD_USER)."
         exit 1
     }
+    case "$SYSTEMD_HOME" in
+        /*) ;;
+        *)
+            log_err "--systemd requires an absolute home directory; got '$SYSTEMD_HOME'."
+            exit 1
+            ;;
+    esac
+    SYSTEMD_CONFIG="${SYSTEMD_HOME}/.config/waldo/waldo.toml"
+    SYSTEMD_WORKSPACE="${SYSTEMD_HOME}/.local/share/waldo/workspace"
 fi
 
 RAW_ARCH="$(uname -m)"
@@ -275,6 +268,12 @@ if [ "$INSTALL_SYSTEMD" -eq 1 ]; then
     case "$INSTALL_DIR" in
         *[!A-Za-z0-9_./-]*)
             log_err "--systemd requires an install directory containing only letters, digits, '_', '.', '/', and '-'."
+            exit 1
+            ;;
+    esac
+    case "$SYSTEMD_HOME" in
+        *[!A-Za-z0-9_./-]*)
+            log_err "--systemd requires a home directory containing only letters, digits, '_', '.', '/', and '-'."
             exit 1
             ;;
     esac

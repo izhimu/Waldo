@@ -13,10 +13,12 @@ curl -fsSL https://raw.githubusercontent.com/izhimu/Waldo/main/scripts/install-h
 该命令会：
 
 - 将无头版程序安装到 `/usr/local/bin/waldo`。
-- 创建专用系统账号 `waldo`。
-- 首次运行时生成 `/var/lib/waldo/.config/waldo/waldo.toml`，默认工作区为 `/var/lib/waldo/workspace`。
+- 让 `waldo.service` 跟随安装进程的当前用户，并从系统账号信息解析该用户的 home 目录。
+- 首次运行时在该用户的 `~/.config/waldo/waldo.toml` 生成配置，默认工作区为 `~/.local/share/waldo/workspace`；已有配置和凭证会直接复用。
 - 创建并启用 `/etc/systemd/system/waldo.service`，然后立即启动服务。
 - 重复执行时升级程序、保留已有配置与凭证，并重启服务。
+
+例如通过 root 或 `sudo` 安装后，服务以 `root` 运行，配置路径为 `/root/.config/waldo/waldo.toml`。直接执行 `waldo node join`、`waldo node list` 等命令会与后台服务使用同一份配置。
 
 安装后检查服务：
 
@@ -26,15 +28,15 @@ journalctl -u waldo -f
 curl -fsS http://127.0.0.1:8787/health
 ```
 
-需要暴露实际项目时，编辑 `/var/lib/waldo/.config/waldo/waldo.toml` 中的 `[[workspaces]]`，确保 `waldo` 用户具有相应目录权限，然后运行：
+需要暴露实际项目时，编辑当前用户的 `~/.config/waldo/waldo.toml` 中的 `[[workspaces]]`，确保服务用户具有相应目录权限，然后运行：
 
 ```bash
 sudo systemctl restart waldo
 ```
 
-## 手动配置
+## 手动配置（专用 waldo 账号）
 
-以下手动步骤使用相同的专用系统账号 `waldo`，配置、凭证和工作目录统一位于 `/var/lib/waldo`，不依赖任何登录用户的 home 目录。程序路径统一为 `/usr/local/bin/waldo`；如果实际路径不同，可通过 `command -v waldo` 确认并替换下文路径。
+如果希望限制服务权限，仍可手动使用专用系统账号 `waldo`。以下步骤将配置、凭证和工作目录统一位于 `/var/lib/waldo`。程序路径统一为 `/usr/local/bin/waldo`；如果实际路径不同，可通过 `command -v waldo` 确认并替换下文路径。使用这种方式时，执行 `waldo node join` 也需要传入 `--config /var/lib/waldo/.config/waldo/waldo.toml`，并以 `waldo` 用户运行。
 
 ### 1. 创建专用系统账号
 
