@@ -147,7 +147,13 @@ curl -fsSL https://raw.githubusercontent.com/izhimu/Waldo/main/scripts/install-h
 curl -fsSL https://raw.githubusercontent.com/izhimu/Waldo/main/scripts/install-headless.sh | sh -s -- --dir /usr/local/bin
 curl -fsSL https://raw.githubusercontent.com/izhimu/Waldo/main/scripts/install-headless.sh | sh -s -- --from-source
 curl -fsSL https://raw.githubusercontent.com/izhimu/Waldo/main/scripts/install-headless.sh | sh -s -- --gui
+
+# Linux systemd 服务：安装至 /usr/local/bin，创建 waldo 系统账号，并启用、立即启动服务
+# 重复执行会升级程序、保留 /var/lib/waldo 中的配置与凭证并重启服务
+curl -fsSL https://raw.githubusercontent.com/izhimu/Waldo/main/scripts/install-headless.sh | sudo sh -s -- --systemd
 ```
+
+`--systemd` 生成的服务名为 `waldo.service`，配置文件为 `/var/lib/waldo/.config/waldo/waldo.toml`，默认工作区为 `/var/lib/waldo/workspace`。可通过 `systemctl status waldo`、`journalctl -u waldo -f` 查看状态与日志，通过 `curl -fsS http://127.0.0.1:8787/health` 执行健康检查。手动配置与完整管理命令见 [Linux systemd 部署](docs/linux-systemd.md)。
 
 ```powershell
 # 2. Windows (PowerShell) 一键下载安装最新预编译无 GUI 版（原生命令行子系统，安装至 ~\.local\bin\waldo.exe）

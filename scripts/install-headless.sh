@@ -6,6 +6,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/izhimu/Waldo/main/scripts/install-headless.sh | sh
 #   curl -fsSL https://raw.githubusercontent.com/izhimu/Waldo/main/scripts/install-headless.sh | sh -s -- --gui
 #   curl -fsSL https://raw.githubusercontent.com/izhimu/Waldo/main/scripts/install-headless.sh | sh -s -- --dir /usr/local/bin
+#   curl -fsSL https://raw.githubusercontent.com/izhimu/Waldo/main/scripts/install-headless.sh | sudo sh -s -- --systemd
 
 set -eu
 
@@ -17,6 +18,12 @@ INSTALL_DIR="${WALDO_INSTALL_DIR:-}"
 VERIFY_CHECKSUM=1
 FROM_SOURCE=0
 INSTALL_GUI=0
+INSTALL_SYSTEMD=0
+SYSTEMD_SERVICE="waldo"
+SYSTEMD_USER="waldo"
+SYSTEMD_HOME="/var/lib/waldo"
+SYSTEMD_CONFIG="${SYSTEMD_HOME}/.config/waldo/waldo.toml"
+SYSTEMD_WORKSPACE="${SYSTEMD_HOME}/workspace"
 
 usage() {
     cat <<'EOF'
@@ -25,6 +32,7 @@ Install Waldo on Linux or macOS (defaults to zero-GUI Headless edition; pass --g
 Options:
       --gui               Install or upgrade to the full GPUI Desktop GUI edition (includes all headless CLI commands)
       --headless          Install the zero-GUI-dependency Headless edition (default)
+      --systemd           Linux root install: create/enable/restart the waldo systemd service
   -d, --dir <DIR>         Target CLI directory (default: /usr/local/bin as root, ~/.local/bin otherwise)
   -v, --version <TAG>     Release tag to install (e.g. v0.1.6; default: latest stable release)
       --from-source       Build and install via `cargo install`
@@ -44,6 +52,98 @@ log_info() {
 
 log_err() {
     printf '[waldo-install] ERROR: %s\n' "$*" >&2
+}
+
+setup_systemd() {
+    if ! id "$SYSTEMD_USER" >/dev/null 2>&1; then
+        command -v useradd >/dev/null 2>&1 || {
+            log_err "'useradd' is required to create the $SYSTEMD_USER service account."
+            exit 1
+        }
+        if command -v nologin >/dev/null 2>&1; then
+            NOLOGIN_SHELL="$(command -v nologin)"
+        else
+            NOLOGIN_SHELL="/bin/false"
+        fi
+        log_info "Creating $SYSTEMD_USER system account..."
+        useradd --system --user-group \
+            --home-dir "$SYSTEMD_HOME" \
+            --shell "$NOLOGIN_SHELL" \
+            "$SYSTEMD_USER"
+    fi
+
+    install -d -o "$SYSTEMD_USER" -m 700 \
+        "$SYSTEMD_HOME" \
+        "$SYSTEMD_HOME/.config" \
+        "${SYSTEMD_HOME}/.config/waldo" \
+        "$SYSTEMD_WORKSPACE"
+
+    if [ ! -f "$SYSTEMD_CONFIG" ]; then
+        log_info "Creating service configuration at $SYSTEMD_CONFIG..."
+        "${INSTALL_DIR}/waldo" init --output "$SYSTEMD_CONFIG"
+        cat >> "$SYSTEMD_CONFIG" <<EOF
+
+[[workspaces]]
+id = "workspace"
+alias = "Workspace"
+path = "$SYSTEMD_WORKSPACE"
+mode = "workspace-write"
+require_git_repo_for_write = true
+EOF
+    else
+        log_info "Preserving existing service configuration at $SYSTEMD_CONFIG."
+    fi
+    chown "$SYSTEMD_USER" "$SYSTEMD_CONFIG"
+    if [ -f "${SYSTEMD_HOME}/.config/waldo/secrets.json" ]; then
+        chown "$SYSTEMD_USER" "${SYSTEMD_HOME}/.config/waldo/secrets.json"
+    fi
+
+    if ! "${INSTALL_DIR}/waldo" check --config "$SYSTEMD_CONFIG" >/dev/null; then
+        log_err "Service configuration check failed: $SYSTEMD_CONFIG"
+        exit 1
+    fi
+
+    log_info "Installing ${SYSTEMD_SERVICE}.service..."
+    cat > "/etc/systemd/system/${SYSTEMD_SERVICE}.service" <<EOF
+[Unit]
+Description=Waldo Headless MCP Server
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=${SYSTEMD_USER}
+WorkingDirectory=${SYSTEMD_HOME}
+Environment=HOME=${SYSTEMD_HOME}
+Environment=XDG_CONFIG_HOME=${SYSTEMD_HOME}/.config
+Environment=XDG_DATA_HOME=${SYSTEMD_HOME}/.local/share
+Environment=RUST_LOG=info
+ExecStart=${INSTALL_DIR}/waldo serve --config ${SYSTEMD_CONFIG} --transport http
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGINT
+TimeoutStopSec=30
+UMask=0077
+StateDirectory=${SYSTEMD_SERVICE}
+StateDirectoryMode=0700
+NoNewPrivileges=true
+PrivateTmp=true
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=${SYSTEMD_SERVICE}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    chmod 644 "/etc/systemd/system/${SYSTEMD_SERVICE}.service"
+
+    systemctl daemon-reload
+    systemctl enable "${SYSTEMD_SERVICE}.service"
+    if ! systemctl restart "${SYSTEMD_SERVICE}.service"; then
+        log_err "Failed to start ${SYSTEMD_SERVICE}.service; inspect: journalctl -u ${SYSTEMD_SERVICE} -n 50"
+        exit 1
+    fi
+    log_info "Enabled and started ${SYSTEMD_SERVICE}.service (config: $SYSTEMD_CONFIG)."
 }
 
 while [ $# -gt 0 ]; do
@@ -66,6 +166,10 @@ while [ $# -gt 0 ]; do
             INSTALL_GUI=0
             shift
             ;;
+        --systemd)
+            INSTALL_SYSTEMD=1
+            shift
+            ;;
         --from-source)
             FROM_SOURCE=1
             shift
@@ -84,6 +188,11 @@ while [ $# -gt 0 ]; do
             ;;
     esac
 done
+
+if [ "$FROM_SOURCE" -eq 1 ] && [ "$INSTALL_SYSTEMD" -eq 1 ]; then
+    log_err "--systemd currently requires a prebuilt release; omit --from-source."
+    exit 1
+fi
 
 if [ "$FROM_SOURCE" -eq 1 ]; then
     command -v cargo >/dev/null 2>&1 || {
@@ -124,6 +233,25 @@ case "$RAW_OS" in
         ;;
 esac
 
+if [ "$INSTALL_SYSTEMD" -eq 1 ]; then
+    [ "$OS" = "linux" ] || {
+        log_err "--systemd is only supported on Linux."
+        exit 1
+    }
+    [ "$(id -u)" -eq 0 ] || {
+        log_err "--systemd requires root; run: curl -fsSL https://raw.githubusercontent.com/${REPO}/main/scripts/install-headless.sh | sudo sh -s -- --systemd"
+        exit 1
+    }
+    command -v systemctl >/dev/null 2>&1 || {
+        log_err "--systemd requires systemctl."
+        exit 1
+    }
+    command -v install >/dev/null 2>&1 || {
+        log_err "--systemd requires the 'install' command."
+        exit 1
+    }
+fi
+
 RAW_ARCH="$(uname -m)"
 case "$RAW_ARCH" in
     x86_64|amd64)   ARCH="x86_64" ;;
@@ -141,6 +269,15 @@ if [ -z "$INSTALL_DIR" ]; then
         [ -n "${HOME:-}" ] || { log_err "HOME is not set; pass --dir <DIR> explicitly."; exit 1; }
         INSTALL_DIR="${HOME}/.local/bin"
     fi
+fi
+
+if [ "$INSTALL_SYSTEMD" -eq 1 ]; then
+    case "$INSTALL_DIR" in
+        *[!A-Za-z0-9_./-]*)
+            log_err "--systemd requires an install directory containing only letters, digits, '_', '.', '/', and '-'."
+            exit 1
+            ;;
+    esac
 fi
 
 umask 077
@@ -359,6 +496,10 @@ else
     log_info "Installed ${INSTALLED_VER} -> ${INSTALL_DIR}/waldo"
 fi
 
+if [ "$INSTALL_SYSTEMD" -eq 1 ]; then
+    setup_systemd
+fi
+
 case ":${PATH:-}:" in
     *":${INSTALL_DIR}:"*) ;;
     *)
@@ -368,6 +509,12 @@ case ":${PATH:-}:" in
 esac
 
 printf '\nQuick start:\n'
-printf '  waldo serve                          # Start headless MCP HTTP server\n'
+if [ "$INSTALL_SYSTEMD" -eq 1 ]; then
+    printf '  systemctl status waldo                 # Inspect the systemd service\n'
+    printf '  journalctl -u waldo -f                # Follow service logs\n'
+    printf '  curl -fsS http://127.0.0.1:8787/health # Check the MCP HTTP server\n'
+else
+    printf '  waldo serve                          # Start headless MCP HTTP server\n'
+fi
 printf '  waldo node join "waldo://join/..."   # Join a remote Gateway as a Worker Node\n'
 printf '  waldo update --yes                   # Upgrade headless binary online\n'
