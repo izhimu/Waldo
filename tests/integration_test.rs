@@ -5146,3 +5146,282 @@ async fn mcp_http_and_stdio_switches_operate_independently() {
             .contains("Stdio MCP")
     );
 }
+
+#[tokio::test]
+async fn test_remote_admin_remove_workspace_and_live_node_alias_edit_across_mesh() {
+    use std::net::SocketAddr;
+    use std::time::Duration;
+    use waldo::cluster::ClusterManager;
+    use waldo::cluster::crypto::NodeIdentity;
+    use waldo::cluster::protocol::RemoteAdminAction;
+    use waldo::config::{Config, WorkspaceProfile};
+    use waldo::mcp::http::build_cluster_only_router;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let hub_ws = tmp.path().join("hub-ws");
+    let wk_ws1 = tmp.path().join("wk-ws1");
+    let wk_ws2 = tmp.path().join("wk-ws2");
+    std::fs::create_dir_all(&hub_ws).unwrap();
+    std::fs::create_dir_all(&wk_ws1).unwrap();
+    std::fs::create_dir_all(&wk_ws2).unwrap();
+
+    let hub_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hub_addr = hub_listener.local_addr().unwrap();
+    let hub_cfg_path = tmp.path().join("hub-waldo.toml");
+    let mut hub_cfg = Config {
+        workspaces: vec![WorkspaceProfile {
+            id: "hub-ws".to_string(),
+            alias: "HubWS".to_string(),
+            path: hub_ws,
+            mode: SecurityMode::WorkspaceWrite,
+            require_git_repo_for_write: false,
+        }],
+        ..Config::default()
+    };
+    hub_cfg.ensure_workspaces_populated();
+    hub_cfg.cluster.node_id = "hub-node".to_string();
+    hub_cfg.cluster.node_alias = "Hub-Original".to_string();
+    hub_cfg.cluster.management_enabled = true;
+    hub_cfg.cluster.lan_discovery = false;
+    hub_cfg.cluster.cluster_bind = Some(hub_addr.to_string());
+    hub_cfg.save_to_file(&hub_cfg_path).unwrap();
+
+    let hub_reg =
+        Arc::new(ToolRegistry::from_config(&hub_cfg, Arc::new(FileMutationQueue::new())).unwrap());
+    let (hub_id, _) = NodeIdentity::from_pkcs8_b64_or_generate(None).unwrap();
+    let hub_cluster = ClusterManager::new(
+        &hub_cfg,
+        Arc::new(hub_id),
+        &[],
+        hub_reg.clone(),
+        Arc::new(AuditLogger::new(None)),
+    );
+    hub_cluster.attach_config_path(hub_cfg_path.clone());
+    hub_reg.attach_cluster(Arc::downgrade(&hub_cluster));
+
+    let invite = hub_cluster
+        .mint_enrollment_ticket_with_options(300, None, Some(SecurityMode::Full), true)
+        .unwrap();
+
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let hub_app = build_cluster_only_router(hub_cluster.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            hub_listener,
+            hub_app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async {
+            let _ = stop_rx.await;
+        })
+        .await;
+    });
+
+    let wk_cfg_path = tmp.path().join("wk-waldo.toml");
+    let mut wk_cfg = Config {
+        workspaces: vec![WorkspaceProfile {
+            id: "wk-ws1".to_string(),
+            alias: "PrimaryWS".to_string(),
+            path: wk_ws1,
+            mode: SecurityMode::WorkspaceWrite,
+            require_git_repo_for_write: false,
+        }],
+        ..Config::default()
+    };
+    wk_cfg.ensure_workspaces_populated();
+    wk_cfg.cluster.node_id = "worker-box".to_string();
+    wk_cfg.cluster.node_alias = "Worker-Original".to_string();
+    wk_cfg.cluster.management_enabled = true;
+    wk_cfg.cluster.lan_discovery = false;
+    wk_cfg.save_to_file(&wk_cfg_path).unwrap();
+
+    let wk_reg =
+        Arc::new(ToolRegistry::from_config(&wk_cfg, Arc::new(FileMutationQueue::new())).unwrap());
+    let (wk_id, _) = NodeIdentity::from_pkcs8_b64_or_generate(None).unwrap();
+    let wk_cluster = ClusterManager::new(
+        &wk_cfg,
+        Arc::new(wk_id),
+        &[],
+        wk_reg.clone(),
+        Arc::new(AuditLogger::new(None)),
+    );
+    wk_cluster.attach_config_path(wk_cfg_path.clone());
+    wk_reg.attach_cluster(Arc::downgrade(&wk_cluster));
+    wk_cluster
+        .add_upstream_from_ticket(&invite.join_uri, Some("Hub-Original"), Vec::new())
+        .unwrap();
+
+    // Wait for mutual E2EE tunnel & ManagementStateSync in both directions
+    for _ in 0..80 {
+        let hub_ready = hub_cluster
+            .snapshot()
+            .peers
+            .iter()
+            .any(|p| p.node_id == "worker-box" && p.online && p.admin_route_id.is_some());
+        let wk_ready = wk_cluster
+            .snapshot()
+            .peers
+            .iter()
+            .any(|p| p.node_id == "hub-node" && p.online && p.admin_route_id.is_some());
+        if hub_ready && wk_ready {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 1. Add a 2nd workspace on Worker remotely, then remove it via RemoteAdminAction::RemoveWorkspace
+    hub_cluster
+        .send_remote_admin_action(
+            "worker-box",
+            RemoteAdminAction::CreateWorkspace {
+                path: wk_ws2.display().to_string(),
+                alias: Some("TempWS".to_string()),
+                mode: SecurityMode::ReadOnly,
+                require_git_repo_for_write: false,
+            },
+        )
+        .await
+        .unwrap();
+    for _ in 0..60 {
+        if hub_cluster
+            .snapshot()
+            .peers
+            .iter()
+            .find(|p| p.node_id == "worker-box")
+            .is_some_and(|p| p.workspaces.len() == 2)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(wk_cluster.config_snapshot().workspaces.len(), 2);
+
+    hub_cluster
+        .send_remote_admin_action(
+            "worker-box",
+            RemoteAdminAction::RemoveWorkspace {
+                workspace_id: "tempws".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    for _ in 0..60 {
+        if hub_cluster
+            .snapshot()
+            .peers
+            .iter()
+            .find(|p| p.node_id == "worker-box")
+            .is_some_and(|p| p.workspaces.len() == 1)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(wk_cluster.config_snapshot().workspaces.len(), 1);
+    assert_eq!(
+        Config::load_from_file(&wk_cfg_path)
+            .unwrap()
+            .workspaces
+            .len(),
+        1
+    );
+
+    // Removing the last remaining workspace on a node must be rejected cleanly
+    let last_ws_err = hub_cluster
+        .send_remote_admin_action(
+            "worker-box",
+            RemoteAdminAction::RemoveWorkspace {
+                workspace_id: "wk-ws1".to_string(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        last_ws_err
+            .to_string()
+            .contains("keep at least one workspace")
+    );
+    assert_eq!(wk_cluster.config_snapshot().workspaces.len(), 1);
+
+    // 2. Rename Worker node remotely from Hub -> Worker's waldo.toml AND Hub's peer snapshot update live!
+    hub_cluster
+        .send_remote_admin_action(
+            "worker-box",
+            RemoteAdminAction::SetNodeAlias {
+                alias: "Edge-Bot-223".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        Config::load_from_file(&wk_cfg_path)
+            .unwrap()
+            .cluster
+            .node_alias,
+        "Edge-Bot-223"
+    );
+    for _ in 0..60 {
+        if hub_cluster
+            .snapshot()
+            .peers
+            .iter()
+            .find(|p| p.node_id == "worker-box")
+            .is_some_and(|p| p.alias == "Edge-Bot-223")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        hub_cluster
+            .snapshot()
+            .peers
+            .iter()
+            .find(|p| p.node_id == "worker-box")
+            .unwrap()
+            .alias,
+        "Edge-Bot-223"
+    );
+
+    // 3. Rename Hub node remotely from Worker -> Hub's waldo.toml AND Worker's outbound peer snapshot update live!
+    wk_cluster
+        .send_remote_admin_action(
+            "hub-node",
+            RemoteAdminAction::SetNodeAlias {
+                alias: "Core-Gateway".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        Config::load_from_file(&hub_cfg_path)
+            .unwrap()
+            .cluster
+            .node_alias,
+        "Core-Gateway"
+    );
+    for _ in 0..60 {
+        if wk_cluster
+            .snapshot()
+            .peers
+            .iter()
+            .find(|p| p.node_id == "hub-node")
+            .is_some_and(|p| p.alias == "Core-Gateway")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        wk_cluster
+            .snapshot()
+            .peers
+            .iter()
+            .find(|p| p.node_id == "hub-node")
+            .unwrap()
+            .alias,
+        "Core-Gateway"
+    );
+
+    wk_cluster.stop_background_tasks();
+    let _ = stop_tx.send(());
+}

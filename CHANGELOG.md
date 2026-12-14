@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.4 - 2026-12-14
+
+### Mesh Workspace Deletion & Live Peer Node Alias Editing
+- Added workspace deletion in GPUI **Nodes -> Peer Nodes** (`WorkspaceRemoveConfirm`) across both the local node (`remove_workspace_and_persist`) and managed remote peer nodes (`RemoteAdminAction::RemoveWorkspace`), enforcing the `>= 1` workspace invariant per node (with localized disabled-button tooltips) while automatically pruning stale `<node>/<workspace>` entries from `client_workspaces` and clearing active session bindings.
+- Added live node display name editing (`NodeAliasEditor` modal with Enter-to-save and coordinate validation) across the Nodes Hero card, Local Node card, and paired Peer Node cards, updating `cluster.node_alias` locally (reloading `ToolRegistry`, `OAuthService`, `LanDiscoveryService`, and alias-referenced client rules) and synchronizing across E2EE peer tunnels via `RemoteAdminAction::SetNodeAlias` + `ManagementStateSync`.
+
+### Standardized Cross-Platform Scaffold & Modal Layout Polish
+- Modularized the unified single-crate architecture into `src/main.rs` (15-line bootstrap), `src/cli/{mod,update_cmd}.rs`, `src/platform/{mod,paths,fs,instance,desktop_entry,windows_entry}.rs`, `src/update/{mod,controller,linux,tests}.rs`, and `#[cfg(feature = "gui")]` `src/gui/{mod,assets,components,shell,state,tray,views/{mod,tabs,nodes}.rs}`.
+- Fixed horizontal text overflow on multi-sentence warning and error banners inside the Workspace Editor, OAuth Client Registration, and Node Alias Editor modals by constraining Flexbox text children with `.flex_1().min_w_0()`.
+
 ## 0.2.3 - 2026-12-14
 
 ### Independent HTTP & Stdio MCP Switches & Resident Loopback Bridge

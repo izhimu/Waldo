@@ -2,7 +2,7 @@
 //! Waldo's embedded 3D Airlock logo helper and bespoke Airlock/Hero action button.
 
 use crate::gui::Theme;
-use crate::gui::icons::{APP_ICON_PATH, IconName, svg_icon};
+use crate::gui::assets::{APP_ICON_PATH, IconName, svg_icon};
 use crate::i18n::Language;
 use gpui::{
     AnyElement, App, ClickEvent, Div, ElementId, FontWeight, ImageSource, Resource, SharedString,

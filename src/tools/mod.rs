@@ -240,6 +240,24 @@ impl ToolRegistry {
             .retain(|_, (coord, _)| !coord.node_id.eq_ignore_ascii_case(node_id));
     }
 
+    /// Drop any active MCP session bindings pointing to a specific removed workspace on `node_id`.
+    pub fn clear_bindings_for_remote_workspace(&self, node_id: &str, workspace_id: &str) {
+        self.session_workspaces
+            .write()
+            .expect("session workspace lock poisoned")
+            .retain(|_, (coord, _)| {
+                !(coord.node_id.eq_ignore_ascii_case(node_id)
+                    && coord.workspace_id.eq_ignore_ascii_case(workspace_id))
+            });
+        self.client_workspaces_fallback
+            .write()
+            .expect("client fallback workspace lock poisoned")
+            .retain(|_, (coord, _)| {
+                !(coord.node_id.eq_ignore_ascii_case(node_id)
+                    && coord.workspace_id.eq_ignore_ascii_case(workspace_id))
+            });
+    }
+
     fn build_state_from_config(
         cfg: &Config,
         file_queue: Arc<FileMutationQueue>,

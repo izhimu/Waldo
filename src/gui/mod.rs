@@ -2,17 +2,21 @@
 //! background Streamable HTTP MCP server, OAuth 2.1 + PKCE Pairing Airlock, multi-workspace isolation,
 //! live Unified Diff audit inspector, SHA-256 online updater, and system tray stay-alive.
 
+pub mod assets;
+pub use assets as icons;
 pub mod components;
-pub mod icons;
-pub mod nodes;
-pub mod tabs;
+pub mod shell;
+pub mod state;
+pub mod tray;
 pub mod views;
+pub use views::{nodes, tabs};
 
 use crate::audit::{AuditEntry, AuditLogger, load_recent_audit_entries};
 use crate::cluster::{
     ClusterManager, ClusterSnapshot,
     crypto::NodeIdentity,
     protocol::{MeshOAuthSync, RemoteAdminAction},
+    rewrite_node_alias_in_client_policies, validate_node_alias,
 };
 use crate::config::{
     Config, GuiWakeListener, InstanceLock, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
@@ -22,7 +26,7 @@ use crate::config::{
     ui_state_path_for_config, user_home_dir,
 };
 use crate::file_queue::FileMutationQueue;
-use crate::gui::icons::{APP_ICON_PNG, waldo_assets};
+use crate::gui::assets::waldo_assets;
 use crate::gui::views::WaldoGuiView;
 use crate::i18n::Language;
 use crate::mcp::McpDispatcher;
@@ -55,14 +59,14 @@ use crate::update::{
 use anyhow::{Context as AnyhowContext, Result};
 use chrono::{DateTime, Local, Utc};
 use gpui::{
-    App, AppContext, Application, Bounds, KeyBinding, TitlebarOptions, WindowBackgroundAppearance,
-    WindowBounds, WindowOptions, actions, point, px, size,
+    App, AppContext, Application, Bounds, KeyBinding, WindowBounds, WindowOptions, actions, px,
+    size,
 };
 use similar::{ChangeTag, TextDiff};
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
@@ -78,9 +82,9 @@ pub(crate) const MACOS_TRAFFIC_LIGHT_POS: (f32, f32) = (16.0, 15.0);
 /// Horizontal inset (`px`) reserving clear breathing room to the right of macOS traffic lights (`16..70px`).
 pub(crate) const MACOS_TRAFFIC_LIGHT_CLEARANCE_X: f32 = 82.0;
 pub(crate) const UNIFIED_HEADER_HEIGHT: f32 = 44.0;
-const APP_ID: &str = "io.waldo.mcp";
-#[cfg(target_os = "linux")]
-const APP_ICON_SVG: &[u8] = include_bytes!("../assets/logo.svg");
+pub(crate) const APP_ID: &str = "io.waldo.mcp";
+pub(crate) use shell::*;
+pub(crate) use tray::*;
 
 const TOAST_FADE_IN_SECS: f32 = 0.16;
 const TOAST_HOLD_SECS: f32 = 2.60;
@@ -127,6 +131,7 @@ pub(crate) enum ActiveDialog {
     NodeJoinUpstream,
     NodeAirlock,
     NodeRevokeConfirm,
+    NodeAliasEditor,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,14 +140,6 @@ pub(crate) enum LogFilter {
     Mutations,
     Blocked,
 }
-
-enum TrayCommand {
-    Show,
-    Quit,
-}
-
-const TRAY_MENU_SHOW: &str = "waldo-show";
-const TRAY_MENU_QUIT: &str = "waldo-quit";
 
 /// Cross-thread wake signal that wakes both active GPUI window pollers and idle tray sleep loops.
 #[derive(Clone, Default)]
@@ -377,6 +374,27 @@ pub(crate) struct RemoteHubTarget {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct PendingRemoteWorkspaceRemoval {
+    pub admin_route_id: String,
+    pub node_id: String,
+    pub node_alias: String,
+    pub ws_id: String,
+    pub ws_alias: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct NodeAliasEditorForm {
+    /// `None` when editing this host's `cluster.node_alias`; `Some(target_key)` for a paired peer.
+    pub target_node_id: Option<String>,
+    pub admin_route_id: Option<String>,
+    pub display_node_id: String,
+    pub current_alias: String,
+    pub pubkey_fp: String,
+    pub alias_input: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct UnifiedOAuthClientView {
     pub client_id: String,
     pub has_secret: bool,
@@ -583,6 +601,8 @@ pub struct WaldoGuiApp {
     pub(crate) workspace_form: WorkspaceEditorForm,
     pub(crate) workspace_remote_hub: Option<RemoteHubTarget>,
     pub(crate) pending_remove_workspace: Option<String>,
+    pub(crate) pending_remove_workspace_remote: Option<PendingRemoteWorkspaceRemoval>,
+    pub(crate) node_alias_form: NodeAliasEditorForm,
     pub(crate) settings_draft: SettingsDraft,
     pub(crate) update_ui: UpdateUiState,
 
@@ -803,6 +823,8 @@ impl WaldoGuiApp {
             workspace_form: WorkspaceEditorForm::default(),
             workspace_remote_hub: None,
             pending_remove_workspace: None,
+            pending_remove_workspace_remote: None,
+            node_alias_form: NodeAliasEditorForm::default(),
             settings_draft,
             update_ui: UpdateUiState::default(),
             tab_motion: PageTransition::new(0, DURATION_STANDARD, 10.0),
@@ -831,12 +853,40 @@ impl WaldoGuiApp {
 
     pub(crate) fn close_dialog(&mut self, dlg: ActiveDialog) {
         if self.active_dialog == Some(dlg) {
+            self.cleanup_dialog_transient_state(dlg);
             self.active_dialog = None;
         }
     }
 
     pub(crate) fn close_topmost_dialog(&mut self) -> bool {
-        self.active_dialog.take().is_some()
+        if let Some(dlg) = self.active_dialog.take() {
+            self.cleanup_dialog_transient_state(dlg);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn cleanup_dialog_transient_state(&mut self, dlg: ActiveDialog) {
+        match dlg {
+            ActiveDialog::WorkspaceEditor => {
+                self.workspace_remote_hub = None;
+            }
+            ActiveDialog::WorkspaceRemoveConfirm => {
+                self.pending_remove_workspace = None;
+                self.pending_remove_workspace_remote = None;
+            }
+            ActiveDialog::NodeRevokeConfirm => {
+                self.pending_revoke_node_id = None;
+            }
+            ActiveDialog::OAuthRemoveClient => {
+                self.pending_remove_client = None;
+            }
+            ActiveDialog::NodeAliasEditor => {
+                self.node_alias_form.error = None;
+            }
+            _ => {}
+        }
     }
 
     pub(crate) fn show_toast(&mut self, msg: impl Into<String>) {
@@ -2032,10 +2082,149 @@ impl WaldoGuiApp {
         if self.config.workspaces.len() <= 1 {
             return None;
         }
+        let prev_policies = self.config.client_workspaces.clone();
         let idx = self.config.workspaces.iter().position(|w| w.id == ws_id)?;
         let removed = self.config.workspaces.remove(idx);
         let _ = self.reload_workspaces_and_persist();
+        for (cid, prev_list) in prev_policies {
+            if self.config.client_workspaces.get(&cid) != Some(&prev_list) {
+                self.sync_client_policy_to_mesh(&cid);
+            }
+        }
         Some(removed.alias)
+    }
+
+    pub(crate) fn remove_remote_workspace_and_dispatch(
+        &mut self,
+        target: PendingRemoteWorkspaceRemoval,
+    ) {
+        self.registry
+            .clear_bindings_for_remote_workspace(&target.node_id, &target.ws_id);
+
+        let mut affected_clients = Vec::new();
+        for (cid, entries) in &mut self.config.client_workspaces {
+            if entries.len() <= 1 {
+                continue;
+            }
+            let before = entries.len();
+            entries.retain(|entry| {
+                let Some((node_part, ws_part)) = entry.split_once('/') else {
+                    return true;
+                };
+                let np = node_part.trim();
+                let wp = ws_part.trim();
+                let node_matches = np.eq_ignore_ascii_case(&target.node_id)
+                    || (!target.node_alias.is_empty()
+                        && np.eq_ignore_ascii_case(&target.node_alias));
+                let ws_matches = wp.eq_ignore_ascii_case(&target.ws_id)
+                    || (!target.ws_alias.is_empty() && wp.eq_ignore_ascii_case(&target.ws_alias));
+                !(node_matches && ws_matches)
+            });
+            if entries.len() != before && !affected_clients.contains(cid) {
+                affected_clients.push(cid.clone());
+            }
+        }
+        if !affected_clients.is_empty() {
+            let _ = self.reload_workspaces_and_persist();
+            for cid in affected_clients {
+                self.sync_client_policy_to_mesh(&cid);
+            }
+        }
+
+        self.dispatch_remote_hub_action(
+            target.admin_route_id,
+            RemoteAdminAction::RemoveWorkspace {
+                workspace_id: target.ws_id,
+            },
+        );
+    }
+
+    pub(crate) fn open_local_node_alias_editor(&mut self) {
+        self.node_alias_form = NodeAliasEditorForm {
+            target_node_id: None,
+            admin_route_id: None,
+            display_node_id: self.config.cluster.node_id.clone(),
+            current_alias: self.config.cluster.node_alias.clone(),
+            pubkey_fp: self.cluster_snapshot.local_pubkey_fp.clone(),
+            alias_input: self.config.cluster.node_alias.clone(),
+            error: None,
+        };
+        self.open_dialog(ActiveDialog::NodeAliasEditor);
+    }
+
+    pub(crate) fn open_peer_node_alias_editor(
+        &mut self,
+        target_key: String,
+        display_node_id: String,
+        admin_route_id: Option<String>,
+        current_alias: String,
+        pubkey_fp: String,
+    ) {
+        self.node_alias_form = NodeAliasEditorForm {
+            target_node_id: Some(target_key),
+            admin_route_id,
+            display_node_id,
+            current_alias: current_alias.clone(),
+            pubkey_fp,
+            alias_input: current_alias,
+            error: None,
+        };
+        self.open_dialog(ActiveDialog::NodeAliasEditor);
+    }
+
+    pub(crate) fn submit_node_alias_form(&mut self) -> Result<String, String> {
+        let tr = self.language.tr();
+        let raw = self.node_alias_form.alias_input.trim();
+        if raw.is_empty() {
+            return Err(tr.err_node_alias_empty.to_string());
+        }
+        let next_alias =
+            validate_node_alias(raw).map_err(|_| tr.err_node_alias_invalid.to_string())?;
+
+        if let Some(target_key) = self.node_alias_form.target_node_id.clone() {
+            let prev_alias = self.node_alias_form.current_alias.clone();
+            let _ = self.cluster.set_peer_alias(&target_key, &next_alias);
+            self.config.cluster.upstreams = self.cluster.export_upstreams();
+            let affected =
+                rewrite_node_alias_in_client_policies(&mut self.config, &prev_alias, &next_alias);
+            let _ = self.registry.reload_from_config(&self.config);
+            let _ = self.persist_config();
+            let _ = self.persist_secrets();
+            self.refresh_cluster_snapshot();
+            for cid in affected {
+                self.sync_client_policy_to_mesh(&cid);
+            }
+            if self.config.cluster.management_enabled
+                && let Some(route_id) = self.node_alias_form.admin_route_id.clone()
+                && prev_alias != next_alias
+            {
+                self.dispatch_remote_hub_action(
+                    route_id,
+                    RemoteAdminAction::SetNodeAlias {
+                        alias: next_alias.clone(),
+                    },
+                );
+            }
+        } else {
+            let prev_alias = self.config.cluster.node_alias.clone();
+            self.config.cluster.node_alias = next_alias.clone();
+            let affected =
+                rewrite_node_alias_in_client_policies(&mut self.config, &prev_alias, &next_alias);
+            let _ = self.registry.reload_from_config(&self.config);
+            if let Some(ref svc) = self.oauth {
+                svc.set_client_mcp_node_policy(
+                    &self.config.cluster.node_id,
+                    &self.config.cluster.node_alias,
+                    &self.config.client_mcp_nodes,
+                );
+            }
+            let _ = self.persist_config();
+            self.refresh_cluster_snapshot();
+            for cid in affected {
+                self.sync_client_policy_to_mesh(&cid);
+            }
+        }
+        Ok(next_alias)
     }
 
     pub(crate) fn push_log_entry(&mut self, entry: AuditEntry) {
@@ -2102,11 +2291,19 @@ impl WaldoGuiApp {
                         self.pending_clipboard_text = Some(invite_uri);
                         self.show_toast(self.language.tr().nodes_toast_remote_invite_copied);
                     }
-                    Ok((_msg, None)) => {
-                        self.show_toast(self.language.tr().nodes_toast_remote_action_sent);
+                    Ok((msg, None)) => {
+                        if !msg.starts_with("Updated node alias")
+                            && !msg.starts_with("Removed workspace")
+                        {
+                            self.show_toast(self.language.tr().nodes_toast_remote_action_sent);
+                        }
                     }
                     Err(err) => {
-                        self.show_toast(err);
+                        let is_legacy_alias_op =
+                            err.contains("unknown variant") && err.contains("set_node_alias");
+                        if !is_legacy_alias_op {
+                            self.show_toast(err);
+                        }
                     }
                 },
                 RuntimeEvent::MeshOAuthSyncErrors(errs) => {
@@ -3456,695 +3653,6 @@ fn bind_waldo_global_keys(cx: &mut App, initial_theme: ThemeId) {
     ]);
 }
 
-/// Cached native OS window frame & backdrop blur state so DWM / AppKit / Wayland updates run only on change.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct NativeChromeSyncState {
-    pub is_dark: bool,
-    pub blur_enabled: bool,
-    pub caption_colorref: u32,
-    pub text_colorref: u32,
-    pub border_colorref: u32,
-}
-
-#[cfg(any(target_os = "windows", test))]
-#[inline]
-pub(crate) fn windows_direct_composition_disabled() -> bool {
-    cfg!(target_os = "windows")
-        && std::env::var_os("GPUI_DISABLE_DIRECT_COMPOSITION")
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WindowBlurEnvOverride {
-    ForceEnable,
-    ForceDisable,
-}
-
-#[inline]
-pub(crate) fn parse_window_blur_env_override(raw: Option<&str>) -> Option<WindowBlurEnvOverride> {
-    let trimmed = raw?.trim();
-    if trimmed.eq_ignore_ascii_case("1")
-        || trimmed.eq_ignore_ascii_case("true")
-        || trimmed.eq_ignore_ascii_case("on")
-        || trimmed.eq_ignore_ascii_case("force")
-    {
-        Some(WindowBlurEnvOverride::ForceEnable)
-    } else if trimmed.eq_ignore_ascii_case("0")
-        || trimmed.eq_ignore_ascii_case("false")
-        || trimmed.eq_ignore_ascii_case("off")
-    {
-        Some(WindowBlurEnvOverride::ForceDisable)
-    } else {
-        None
-    }
-}
-
-static COMPOSITOR_WINDOW_BLUR_CACHE: OnceLock<AtomicBool> = OnceLock::new();
-
-#[inline]
-pub(crate) fn compositor_supports_window_blur() -> bool {
-    COMPOSITOR_WINDOW_BLUR_CACHE
-        .get_or_init(|| AtomicBool::new(detect_compositor_window_blur_support()))
-        .load(Ordering::Relaxed)
-}
-
-pub(crate) fn refresh_compositor_window_blur_support() -> bool {
-    let supported = detect_compositor_window_blur_support();
-    COMPOSITOR_WINDOW_BLUR_CACHE
-        .get_or_init(|| AtomicBool::new(supported))
-        .store(supported, Ordering::Relaxed);
-    supported
-}
-
-fn detect_compositor_window_blur_support() -> bool {
-    if let Some(ov) =
-        parse_window_blur_env_override(std::env::var("WALDO_WINDOW_BLUR").ok().as_deref())
-    {
-        return ov == WindowBlurEnvOverride::ForceEnable;
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        true
-    }
-    #[cfg(target_os = "windows")]
-    {
-        !windows_direct_composition_disabled()
-    }
-    #[cfg(target_os = "linux")]
-    {
-        detect_linux_compositor_window_blur_support()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-    {
-        false
-    }
-}
-
-#[cfg(all(unix, any(target_os = "linux", test)))]
-fn resolve_wayland_socket_path(
-    wayland_display: Option<&std::ffi::OsStr>,
-    xdg_runtime_dir: Option<&std::ffi::OsStr>,
-    xdg_session_type: Option<&std::ffi::OsStr>,
-) -> Option<PathBuf> {
-    let display = if let Some(d) = wayland_display.filter(|v| !v.is_empty()) {
-        std::path::Path::new(d)
-    } else if xdg_session_type.is_some_and(|s| s.eq_ignore_ascii_case("wayland")) {
-        std::path::Path::new("wayland-0")
-    } else {
-        return None;
-    };
-
-    if display.is_absolute() {
-        Some(display.to_path_buf())
-    } else {
-        let runtime_dir = xdg_runtime_dir.filter(|v| !v.is_empty())?;
-        Some(std::path::Path::new(runtime_dir).join(display))
-    }
-}
-
-#[cfg(all(unix, any(target_os = "linux", test)))]
-fn parse_wayland_registry_global_interface(payload: &[u8]) -> Option<&str> {
-    if payload.len() < 12 {
-        return None;
-    }
-    let str_len = u32::from_ne_bytes(payload[4..8].try_into().ok()?) as usize;
-    if str_len == 0 {
-        return None;
-    }
-    let padded_len = (str_len.checked_add(3)?) & !3;
-    if 8usize.checked_add(padded_len)?.checked_add(4)? > payload.len() {
-        return None;
-    }
-    let raw = &payload[8..8 + str_len];
-    let trimmed = raw.strip_suffix(&[0]).unwrap_or(raw);
-    std::str::from_utf8(trimmed).ok()
-}
-
-/// Performs a lightweight 24-byte Wayland `wl_display.get_registry` + `wl_display.sync` wire
-/// probe to verify whether the active Wayland compositor actually advertises `target_interface`
-/// (specifically `org_kde_kwin_blur_manager`, the protocol bound by GPUI's Wayland backend).
-#[cfg(all(unix, any(target_os = "linux", test)))]
-fn wayland_socket_advertises_global(socket_path: &std::path::Path, target_interface: &str) -> bool {
-    use std::io::{Read, Write};
-    use std::os::unix::net::UnixStream;
-
-    let Ok(mut stream) = UnixStream::connect(socket_path) else {
-        return false;
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(150)));
-
-    // Object 1 = `wl_display`:
-    // - `get_registry(new_id = 2)` -> opcode 1, length 12
-    // - `sync(new_id = 3)`         -> opcode 0, length 12
-    let words: [u32; 6] = [1, (12 << 16) | 1, 2, 1, 12 << 16, 3];
-    let mut req = [0u8; 24];
-    for (idx, word) in words.into_iter().enumerate() {
-        req[idx * 4..(idx + 1) * 4].copy_from_slice(&word.to_ne_bytes());
-    }
-    if stream.write_all(&req).is_err() {
-        return false;
-    }
-
-    let deadline = Instant::now() + Duration::from_millis(250);
-    let mut buf = Vec::with_capacity(4096);
-    let mut chunk = [0u8; 4096];
-    let mut parsed_msgs = 0usize;
-
-    while Instant::now() < deadline && parsed_msgs < 1024 {
-        let Ok(n) = stream.read(&mut chunk) else {
-            return false;
-        };
-        if n == 0 {
-            return false;
-        }
-        buf.extend_from_slice(&chunk[..n]);
-
-        let mut offset = 0usize;
-        while buf.len().saturating_sub(offset) >= 8 {
-            let Ok(w0) = buf[offset..offset + 4].try_into() else {
-                return false;
-            };
-            let Ok(w1) = buf[offset + 4..offset + 8].try_into() else {
-                return false;
-            };
-            let sender = u32::from_ne_bytes(w0);
-            let size_op = u32::from_ne_bytes(w1);
-            let msg_len = (size_op >> 16) as usize;
-            let opcode = (size_op & 0xFFFF) as u16;
-            if !(8..=16_384).contains(&msg_len) || !msg_len.is_multiple_of(4) {
-                return false;
-            }
-            if buf.len() - offset < msg_len {
-                break;
-            }
-            let payload = &buf[offset + 8..offset + msg_len];
-            offset += msg_len;
-            parsed_msgs += 1;
-
-            if sender == 2
-                && opcode == 0
-                && parse_wayland_registry_global_interface(payload) == Some(target_interface)
-            {
-                return true;
-            }
-            // `wl_callback.done` (3, 0) or `wl_display.error` (1, 0) concludes the sync roundtrip.
-            if (sender == 3 && opcode == 0) || (sender == 1 && opcode == 0) {
-                return false;
-            }
-        }
-        if offset > 0 {
-            buf.drain(..offset);
-        }
-    }
-    false
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn gnome_extension_info_is_active(gdbus_stdout: &str) -> bool {
-    let has_active_state = gdbus_stdout.contains("'state': <1.0>")
-        || gdbus_stdout.contains("'state': <1>")
-        || gdbus_stdout.contains("'state': <uint32 1>");
-    has_active_state && !gdbus_stdout.contains("'enabled': <false>")
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn parse_gvariant_quoted_strings(raw_list: &str) -> Vec<String> {
-    let mut items = Vec::new();
-    let mut chars = raw_list.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '\'' || ch == '"' {
-            let quote = ch;
-            let mut val = String::new();
-            while let Some(next) = chars.next() {
-                if next == '\\' {
-                    if let Some(escaped) = chars.next() {
-                        val.push(escaped);
-                    }
-                } else if next == quote {
-                    break;
-                } else {
-                    val.push(next);
-                }
-            }
-            items.push(val);
-        }
-    }
-    items
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn gnome_blur_my_shell_covers_app_id(applications_dconf: &str, app_id: &str) -> bool {
-    let mut blur_enabled = false;
-    let mut enable_all = false;
-    let mut whitelisted = false;
-    let mut blacklisted = false;
-
-    for raw_line in applications_dconf.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('[') || line.starts_with('#') {
-            continue;
-        }
-        let Some((k, v)) = line.split_once('=') else {
-            continue;
-        };
-        let key = k.trim();
-        let val = v.trim();
-        match key {
-            "blur" => blur_enabled = val == "true",
-            "enable-all" => enable_all = val == "true",
-            "whitelist" => {
-                whitelisted = parse_gvariant_quoted_strings(val)
-                    .iter()
-                    .any(|item| item.eq_ignore_ascii_case(app_id));
-            }
-            "blacklist" => {
-                blacklisted = parse_gvariant_quoted_strings(val)
-                    .iter()
-                    .any(|item| item.eq_ignore_ascii_case(app_id));
-            }
-            _ => {}
-        }
-    }
-
-    blur_enabled
-        && if enable_all {
-            !blacklisted
-        } else {
-            whitelisted
-        }
-}
-
-#[cfg(target_os = "linux")]
-fn gnome_extension_installed_on_disk(uuid: &str) -> bool {
-    let rel = format!("gnome-shell/extensions/{uuid}/metadata.json");
-    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-        if std::path::Path::new(&data_home).join(&rel).is_file() {
-            return true;
-        }
-    } else if user_home_dir().join(".local/share").join(&rel).is_file() {
-        return true;
-    }
-
-    let data_dirs = std::env::var("XDG_DATA_DIRS")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "/usr/local/share:/usr/share".to_string());
-    data_dirs
-        .split(':')
-        .filter(|dir| !dir.trim().is_empty())
-        .any(|dir| std::path::Path::new(dir.trim()).join(&rel).is_file())
-}
-
-#[cfg(target_os = "linux")]
-fn probe_gnome_blur_my_shell_for_app(app_id: &str) -> bool {
-    let is_gnome = std::env::var("XDG_CURRENT_DESKTOP")
-        .ok()
-        .is_some_and(|d| d.to_ascii_lowercase().contains("gnome"));
-    if !is_gnome || !gnome_extension_installed_on_disk("blur-my-shell@aunetx") {
-        return false;
-    }
-
-    let Ok(ext_info) = std::process::Command::new("gdbus")
-        .args([
-            "call",
-            "--session",
-            "--dest",
-            "org.gnome.Shell.Extensions",
-            "--object-path",
-            "/org/gnome/Shell/Extensions",
-            "--method",
-            "org.gnome.Shell.Extensions.GetExtensionInfo",
-            "blur-my-shell@aunetx",
-        ])
-        .output()
-    else {
-        return false;
-    };
-    if !ext_info.status.success()
-        || !gnome_extension_info_is_active(&String::from_utf8_lossy(&ext_info.stdout))
-    {
-        return false;
-    }
-
-    let Ok(dconf_out) = std::process::Command::new("dconf")
-        .args([
-            "dump",
-            "/org/gnome/shell/extensions/blur-my-shell/applications/",
-        ])
-        .output()
-    else {
-        return false;
-    };
-    if !dconf_out.status.success() {
-        return false;
-    }
-    gnome_blur_my_shell_covers_app_id(&String::from_utf8_lossy(&dconf_out.stdout), app_id)
-}
-
-#[cfg(target_os = "linux")]
-fn detect_linux_compositor_window_blur_support() -> bool {
-    if let Some(socket_path) = resolve_wayland_socket_path(
-        std::env::var_os("WAYLAND_DISPLAY").as_deref(),
-        std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
-        std::env::var_os("XDG_SESSION_TYPE").as_deref(),
-    ) && wayland_socket_advertises_global(&socket_path, "org_kde_kwin_blur_manager")
-    {
-        return true;
-    }
-
-    probe_gnome_blur_my_shell_for_app(APP_ID)
-}
-
-/// Applies frosted-glass surface translucency over an OS-blurred window backdrop while keeping
-/// foreground text, borders, and elevated modal surfaces crisp and WCAG-readable.
-pub(crate) fn apply_frosted_blur_palette(mut p: Theme) -> Theme {
-    if p.is_dark() {
-        p.background = p.background.alpha(0.78);
-        p.console_bg = p.console_bg.alpha(0.80);
-        p.panel = p.panel.alpha(0.74);
-        p.surface = p.surface.alpha(0.82);
-        p.elevated = p.elevated.alpha(0.92);
-        p.input_bg = p.input_bg.alpha(0.82);
-    } else {
-        p.background = p.background.alpha(0.82);
-        p.console_bg = p.console_bg.alpha(0.84);
-        p.panel = p.panel.alpha(0.78);
-        p.surface = p.surface.alpha(0.86);
-        p.elevated = p.elevated.alpha(0.94);
-        p.input_bg = p.input_bg.alpha(0.88);
-    }
-    p
-}
-
-/// Window controls policy:
-/// - **macOS**: uses genuine native macOS traffic lights (`false`)
-/// - **Windows**: unified custom Minimize / Maximize-Restore / Close controls (`true`)
-/// - **Linux**: unified custom Minimize / Maximize-Restore / Close controls when CSD is active
-#[inline]
-pub(crate) fn should_show_custom_window_controls(
-    is_macos: bool,
-    is_windows: bool,
-    decorations: gpui::Decorations,
-) -> bool {
-    if is_macos {
-        false
-    } else if is_windows {
-        true
-    } else {
-        matches!(decorations, gpui::Decorations::Client { .. })
-    }
-}
-
-#[inline]
-pub(crate) fn uses_custom_window_controls(window: &gpui::Window) -> bool {
-    should_show_custom_window_controls(
-        cfg!(target_os = "macos"),
-        cfg!(target_os = "windows"),
-        window.window_decorations(),
-    )
-}
-
-/// macOS traffic lights float inside the top-left of our full-size content view when windowed/zoomed,
-/// and automatically relocate to the reveal-on-hover menu bar in native fullscreen.
-#[inline]
-pub(crate) fn macos_traffic_light_inset_active(is_macos: bool, is_fullscreen: bool) -> bool {
-    is_macos && !is_fullscreen
-}
-
-/// Converts a `perch_ui::Color` (`0xRRGGBB`) into a Win32 `COLORREF` (`0x00BBGGRR`).
-#[inline]
-pub(crate) fn color_to_win32_colorref(c: perch_ui::Color) -> u32 {
-    let hex = c.to_hex();
-    let r = (hex >> 16) & 0xff;
-    let g = (hex >> 8) & 0xff;
-    let b = hex & 0xff;
-    (b << 16) | (g << 8) | r
-}
-
-/// Platform-tailored `TitlebarOptions`:
-/// - **macOS**: unified full-size content view (`appears_transparent: true`) with native traffic lights centered in `44px` headers
-/// - **Windows & Linux**: frameless custom header bar (`appears_transparent: true`, no macOS traffic-light offset)
-pub(crate) fn platform_titlebar_options(_is_windows: bool, is_macos: bool) -> TitlebarOptions {
-    TitlebarOptions {
-        title: Some("Waldo".into()),
-        appears_transparent: true,
-        traffic_light_position: is_macos
-            .then(|| point(px(MACOS_TRAFFIC_LIGHT_POS.0), px(MACOS_TRAFFIC_LIGHT_POS.1))),
-    }
-}
-
-#[inline]
-pub(crate) fn platform_window_background(
-    is_linux: bool,
-    blur_enabled: bool,
-) -> WindowBackgroundAppearance {
-    if blur_enabled {
-        WindowBackgroundAppearance::Blurred
-    } else if is_linux {
-        WindowBackgroundAppearance::Transparent
-    } else {
-        WindowBackgroundAppearance::Opaque
-    }
-}
-
-/// Handles drag-to-move and double-click zoom on unified custom header strips (Linux CSD & macOS full-size content view).
-/// On Windows, the native DWM titlebar owns window dragging, Aero Snap, and double-click maximize natively.
-pub(crate) fn handle_custom_titlebar_mouse_down(
-    ev: &gpui::MouseDownEvent,
-    window: &mut gpui::Window,
-) {
-    #[cfg(target_os = "linux")]
-    if matches!(
-        window.window_decorations(),
-        gpui::Decorations::Client { .. }
-    ) {
-        if ev.click_count >= 2 {
-            window.zoom_window();
-        } else {
-            window.start_window_move();
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        if ev.click_count >= 2 {
-            window.titlebar_double_click();
-        } else {
-            start_macos_window_drag(window);
-        }
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let _ = (ev, window);
-}
-
-#[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
-fn raw_platform_window_handle(window: &gpui::Window) -> Option<raw_window_handle::RawWindowHandle> {
-    raw_window_handle::HasWindowHandle::window_handle(window)
-        .ok()
-        .map(|h| h.as_raw())
-}
-
-#[cfg(target_os = "macos")]
-#[allow(unexpected_cfgs)]
-fn start_macos_window_drag(window: &gpui::Window) {
-    use objc::{class, msg_send, runtime::Object, sel, sel_impl};
-    use raw_window_handle::RawWindowHandle;
-
-    const NS_EVENT_TYPE_LEFT_MOUSE_DOWN: usize = 1;
-
-    let Some(RawWindowHandle::AppKit(appkit)) = raw_platform_window_handle(window) else {
-        return;
-    };
-    // SAFETY: GPUI invokes `on_mouse_down` synchronously on the main AppKit thread while `GPUIView`
-    // and its owning `NSWindow` are live; verifying `NSEventTypeLeftMouseDown` ensures `currentEvent`
-    // is the active mouse-down event expected by `-[NSWindow performWindowDragWithEvent:]`.
-    unsafe {
-        let ns_view = appkit.ns_view.as_ptr().cast::<Object>();
-        if ns_view.is_null() {
-            return;
-        }
-        let ns_window: *mut Object = msg_send![ns_view, window];
-        if ns_window.is_null() {
-            return;
-        }
-        let ns_app: *mut Object = msg_send![class!(NSApplication), sharedApplication];
-        if ns_app.is_null() {
-            return;
-        }
-        let current_event: *mut Object = msg_send![ns_app, currentEvent];
-        if current_event.is_null() {
-            return;
-        }
-        let event_type: usize = msg_send![current_event, type];
-        if event_type == NS_EVENT_TYPE_LEFT_MOUSE_DOWN {
-            let _: () = msg_send![ns_window, performWindowDragWithEvent: current_event];
-        }
-    }
-}
-
-/// Synchronizes OS window frame appearance and live Gaussian backdrop blur (`Blurred` vs solid)
-/// across Windows DWM, macOS AppKit, and Linux Wayland/X11 compositors.
-pub(crate) fn sync_native_window_chrome(
-    window: &gpui::Window,
-    cache: &mut Option<NativeChromeSyncState>,
-    is_dark: bool,
-    blur_enabled: bool,
-    caption_bg: perch_ui::Color,
-    caption_fg: perch_ui::Color,
-    border_c: perch_ui::Color,
-) {
-    let next = NativeChromeSyncState {
-        is_dark,
-        blur_enabled,
-        caption_colorref: color_to_win32_colorref(caption_bg),
-        text_colorref: color_to_win32_colorref(caption_fg),
-        border_colorref: color_to_win32_colorref(border_c),
-    };
-    if *cache == Some(next) {
-        return;
-    }
-    let prev_dark = cache.map(|s| s.is_dark);
-    let prev_blur = cache.map(|s| s.blur_enabled);
-    *cache = Some(next);
-
-    if prev_blur != Some(blur_enabled) {
-        window.set_background_appearance(platform_window_background(
-            cfg!(target_os = "linux"),
-            blur_enabled,
-        ));
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let _ = prev_dark;
-        apply_windows_dwm_chrome(window, next);
-    }
-
-    #[cfg(target_os = "macos")]
-    if prev_dark != Some(is_dark) {
-        apply_macos_window_appearance(window, is_dark);
-    }
-
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let _ = prev_dark;
-}
-
-#[cfg(target_os = "windows")]
-fn apply_windows_dwm_chrome(window: &gpui::Window, state: NativeChromeSyncState) {
-    use raw_window_handle::RawWindowHandle;
-
-    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
-    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
-    const DWMWA_BORDER_COLOR: u32 = 34;
-    const DWMWCP_ROUND: u32 = 2;
-
-    #[link(name = "dwmapi")]
-    unsafe extern "system" {
-        fn DwmSetWindowAttribute(
-            hwnd: *mut core::ffi::c_void,
-            dw_attribute: u32,
-            pv_attribute: *const core::ffi::c_void,
-            cb_attribute: u32,
-        ) -> i32;
-    }
-
-    let Some(RawWindowHandle::Win32(win32)) = raw_platform_window_handle(window) else {
-        return;
-    };
-    let hwnd = win32.hwnd.get() as *mut core::ffi::c_void;
-    let dark_bool: i32 = i32::from(state.is_dark);
-    let corner_pref: u32 = DWMWCP_ROUND;
-    // SAFETY: `hwnd` is a valid live Win32 window handle owned by GPUI on the UI thread, and each
-    // attribute pointer references a properly aligned stack `u32`/`i32` matching its `sizeof` byte count.
-    // On Windows 10 (< build 22000), attributes 33..=34 return `E_INVALIDARG` harmlessly.
-    unsafe {
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            (&raw const dark_bool).cast(),
-            core::mem::size_of::<i32>() as u32,
-        );
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            (&raw const corner_pref).cast(),
-            core::mem::size_of::<u32>() as u32,
-        );
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_BORDER_COLOR,
-            (&raw const state.border_colorref).cast(),
-            core::mem::size_of::<u32>() as u32,
-        );
-    }
-}
-
-#[cfg(target_os = "macos")]
-#[allow(unexpected_cfgs)]
-fn apply_macos_window_appearance(window: &gpui::Window, is_dark: bool) {
-    use objc::{class, msg_send, runtime::Object, sel, sel_impl};
-    use raw_window_handle::RawWindowHandle;
-
-    let Some(RawWindowHandle::AppKit(appkit)) = raw_platform_window_handle(window) else {
-        return;
-    };
-    let name_cstr = if is_dark {
-        c"NSAppearanceNameDarkAqua"
-    } else {
-        c"NSAppearanceNameAqua"
-    };
-    // SAFETY: Executed on the main AppKit thread against GPUI's live `NSView` handle;
-    // `stringWithUTF8String:` and `appearanceNamed:` return autoreleased/singleton AppKit objects.
-    unsafe {
-        let ns_view = appkit.ns_view.as_ptr().cast::<Object>();
-        if ns_view.is_null() {
-            return;
-        }
-        let ns_window: *mut Object = msg_send![ns_view, window];
-        if ns_window.is_null() {
-            return;
-        }
-        let ns_name: *mut Object =
-            msg_send![class!(NSString), stringWithUTF8String: name_cstr.as_ptr()];
-        if ns_name.is_null() {
-            return;
-        }
-        let appearance: *mut Object = msg_send![class!(NSAppearance), appearanceNamed: ns_name];
-        if !appearance.is_null() {
-            let _: () = msg_send![ns_window, setAppearance: appearance];
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn ensure_windows_window_visible(window: &gpui::Window) {
-    use raw_window_handle::RawWindowHandle;
-
-    const SW_SHOWNORMAL: i32 = 1;
-
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn IsWindowVisible(hwnd: *mut core::ffi::c_void) -> i32;
-        fn ShowWindow(hwnd: *mut core::ffi::c_void, n_cmd_show: i32) -> i32;
-    }
-
-    let Some(RawWindowHandle::Win32(win32)) = raw_platform_window_handle(window) else {
-        return;
-    };
-    let hwnd = win32.hwnd.get() as *mut core::ffi::c_void;
-    // SAFETY: `hwnd` is GPUI's live Win32 window on the main UI thread; explicitly calling
-    // `ShowWindow(..., SW_SHOWNORMAL)` ensures launchers passing `SW_HIDE` in `STARTUPINFO`
-    // never leave the desktop window invisible.
-    unsafe {
-        if IsWindowVisible(hwnd) == 0 {
-            let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
-        }
-    }
-}
-
 fn open_waldo_main_window(
     cx: &mut App,
     app: std::rc::Rc<Mutex<WaldoGuiApp>>,
@@ -4327,7 +3835,7 @@ pub fn run_gui(config: Config, config_path: Option<PathBuf>) -> Result<()> {
     };
 
     #[cfg(target_os = "linux")]
-    ensure_linux_desktop_integration();
+    crate::platform::desktop_entry::ensure_linux_desktop_integration();
 
     let wake_cfg_path = config_path.clone();
     let initial_app = WaldoGuiApp::new(config, config_path, true)?;
@@ -4549,361 +4057,6 @@ fn build_gui_tokio_runtime() -> Result<tokio::runtime::Runtime> {
         .thread_name("waldo-gui-rt")
         .build()
         .context("Failed to create background Tokio runtime")
-}
-
-#[cfg(windows)]
-fn pump_windows_tray_messages_if_needed() {
-    #[repr(C)]
-    #[derive(Default)]
-    struct PointW {
-        x: i32,
-        y: i32,
-    }
-    #[repr(C)]
-    #[derive(Default)]
-    struct MsgW {
-        hwnd: *mut core::ffi::c_void,
-        message: u32,
-        wparam: usize,
-        lparam: isize,
-        time: u32,
-        pt: PointW,
-    }
-    const PM_REMOVE: u32 = 0x0001;
-    unsafe extern "system" {
-        fn PeekMessageW(
-            lp_msg: *mut MsgW,
-            h_wnd: *mut core::ffi::c_void,
-            w_msg_filter_min: u32,
-            w_msg_filter_max: u32,
-            w_remove_msg: u32,
-        ) -> i32;
-        fn TranslateMessage(lp_msg: *const MsgW) -> i32;
-        fn DispatchMessageW(lp_msg: *const MsgW) -> isize;
-    }
-    // SAFETY: Standard Win32 thread message queue drain so `tray-icon`'s hidden HWND receives click/menu messages while GPUI window is closed.
-    unsafe {
-        let mut msg = MsgW::default();
-        while PeekMessageW(&mut msg, core::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
-            let _ = TranslateMessage(&msg);
-            let _ = DispatchMessageW(&msg);
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn pump_windows_tray_messages_if_needed() {}
-
-fn build_tray_menu(lang: Language) -> Option<tray_icon::menu::Menu> {
-    use tray_icon::menu::{Menu, MenuItem};
-    let tr = lang.tr();
-    let menu = Menu::new();
-    menu.append_items(&[
-        &MenuItem::with_id(TRAY_MENU_SHOW, tr.tray_show, true, None),
-        &MenuItem::with_id(TRAY_MENU_QUIT, tr.tray_quit, true, None),
-    ])
-    .ok()?;
-    Some(menu)
-}
-
-fn spawn_tray(
-    wake: WakeSignal,
-    lang: Language,
-) -> Option<(tray_icon::TrayIcon, std::sync::mpsc::Receiver<TrayCommand>)> {
-    use tray_icon::TrayIconBuilder;
-    use tray_icon::menu::MenuEvent;
-
-    let menu = build_tray_menu(lang)?;
-    let tray = TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
-        .with_menu_on_left_click(cfg!(target_os = "macos"))
-        .with_autosave_name(APP_ID)
-        .with_tooltip(lang.tr().tray_tooltip)
-        .with_icon(waldo_tray_icon())
-        .build()
-        .ok()?;
-
-    let (tx, rx) = std::sync::mpsc::channel();
-    {
-        let tx = tx.clone();
-        let wake_menu = wake.clone();
-        std::thread::Builder::new()
-            .name("waldo-tray-menu".to_string())
-            .spawn(move || {
-                let recv = MenuEvent::receiver();
-                while let Ok(ev) = recv.recv() {
-                    let cmd = match ev.id().0.as_str() {
-                        TRAY_MENU_SHOW => TrayCommand::Show,
-                        TRAY_MENU_QUIT => TrayCommand::Quit,
-                        _ => continue,
-                    };
-                    if tx.send(cmd).is_err() {
-                        break;
-                    }
-                    wake_menu.wake();
-                }
-            })
-            .ok()?;
-    }
-    if !cfg!(target_os = "macos") {
-        std::thread::Builder::new()
-            .name("waldo-tray-click".to_string())
-            .spawn(move || {
-                let recv = tray_icon::TrayIconEvent::receiver();
-                while let Ok(ev) = recv.recv() {
-                    let should_open = matches!(
-                        ev,
-                        tray_icon::TrayIconEvent::Click {
-                            button: tray_icon::MouseButton::Left,
-                            button_state: tray_icon::MouseButtonState::Up,
-                            ..
-                        } | tray_icon::TrayIconEvent::DoubleClick {
-                            button: tray_icon::MouseButton::Left,
-                            ..
-                        }
-                    );
-                    if should_open {
-                        if tx.send(TrayCommand::Show).is_err() {
-                            break;
-                        }
-                        wake.wake();
-                    }
-                }
-            })
-            .ok()?;
-    }
-
-    Some((tray, rx))
-}
-
-/// Decodes the embedded 256×256 PNG application icon dimensions `(width, height)`.
-pub fn waldo_app_icon_dimensions() -> Option<(u32, u32)> {
-    let decoder = png::Decoder::new(std::io::Cursor::new(APP_ICON_PNG));
-    let reader = decoder.read_info().ok()?;
-    let info = reader.info();
-    Some((info.width, info.height))
-}
-
-#[cfg(target_os = "linux")]
-fn system_desktop_entry_exists_in(
-    xdg_data_dirs: Option<&std::ffi::OsStr>,
-    data_home: &std::path::Path,
-) -> bool {
-    let raw = xdg_data_dirs
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| std::ffi::OsStr::new("/usr/local/share:/usr/share"));
-    let rel = format!("applications/{APP_ID}.desktop");
-    let canonical_home = clean_canonicalize(data_home).ok();
-    std::env::split_paths(raw)
-        .filter(|dir| dir.is_absolute() && dir != data_home)
-        .filter(|dir| {
-            canonical_home
-                .as_ref()
-                .is_none_or(|home| clean_canonicalize(dir).ok().as_ref() != Some(home))
-        })
-        .any(|dir| dir.join(&rel).is_file())
-}
-
-#[cfg(target_os = "linux")]
-fn should_auto_write_linux_desktop_entry(
-    release_build: Option<&str>,
-    system_desktop_exists: bool,
-) -> bool {
-    !system_desktop_exists && matches!(release_build, Some("1" | "appimage"))
-}
-
-#[cfg(target_os = "linux")]
-fn ensure_linux_desktop_integration() {
-    let data_home = std::env::var_os("XDG_DATA_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| user_home_dir().join(".local").join("share"));
-
-    let system_desktop_exists =
-        system_desktop_entry_exists_in(std::env::var_os("XDG_DATA_DIRS").as_deref(), &data_home);
-    if system_desktop_exists {
-        // System package (.deb / .rpm) already provides icons and /usr/share/applications/io.waldo.mcp.desktop.
-        return;
-    }
-
-    let svg_path = data_home
-        .join("icons/hicolor/scalable/apps")
-        .join(format!("{APP_ID}.svg"));
-    let png_path = data_home
-        .join("icons/hicolor/256x256/apps")
-        .join(format!("{APP_ID}.png"));
-    let pixmap_path = data_home.join("pixmaps").join(format!("{APP_ID}.png"));
-
-    let write_if_changed = |path: &std::path::Path, bytes: &[u8]| -> bool {
-        if std::fs::read(path).ok().as_deref() == Some(bytes) {
-            return false;
-        }
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        std::fs::write(path, bytes).is_ok()
-    };
-
-    let mut icons_changed = false;
-    icons_changed |= write_if_changed(&svg_path, APP_ICON_SVG);
-    icons_changed |= write_if_changed(&png_path, APP_ICON_PNG);
-    icons_changed |= write_if_changed(&pixmap_path, APP_ICON_PNG);
-
-    let mut desktop_changed = false;
-    if should_auto_write_linux_desktop_entry(
-        option_env!("WALDO_RELEASE_BUILD"),
-        system_desktop_exists,
-    ) {
-        let desktop_path = data_home
-            .join("applications")
-            .join(format!("{APP_ID}.desktop"));
-        let exe_str = crate::update::executable_path()
-            .ok()
-            .and_then(|p| clean_canonicalize(&p).ok().or(Some(p)))
-            .and_then(|p| p.to_str().map(str::to_owned))
-            .unwrap_or_else(|| "waldo".to_string());
-        let desktop_content = crate::desktop_entry::render_desktop_entry(&exe_str);
-        desktop_changed = write_if_changed(&desktop_path, desktop_content.as_bytes());
-    }
-
-    if icons_changed || desktop_changed {
-        let hicolor_dir = data_home.join("icons/hicolor");
-        let apps_dir = data_home.join("applications");
-        std::thread::spawn(move || {
-            if icons_changed {
-                let _ = std::process::Command::new("gtk-update-icon-cache")
-                    .args(["-f", "-t"])
-                    .arg(&hicolor_dir)
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
-            }
-            if desktop_changed {
-                let _ = std::process::Command::new("update-desktop-database")
-                    .arg(&apps_dir)
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
-            }
-        });
-    }
-}
-
-const TRAY_ICON_SIZE: u32 = 48;
-
-fn waldo_tray_icon() -> tray_icon::Icon {
-    tray_icon::Icon::from_rgba(waldo_tray_rgba().to_vec(), TRAY_ICON_SIZE, TRAY_ICON_SIZE)
-        .expect("tray icon rgba buffer is well-formed")
-}
-
-fn waldo_tray_rgba() -> &'static [u8] {
-    static CACHED_RGBA: OnceLock<Vec<u8>> = OnceLock::new();
-    CACHED_RGBA.get_or_init(compute_waldo_tray_rgba).as_slice()
-}
-
-fn lanczos3_kernel(x: f32) -> f32 {
-    let ax = x.abs();
-    if ax < 1e-6 {
-        1.0
-    } else if ax < 3.0 {
-        let px = std::f32::consts::PI * ax;
-        let px3 = px / 3.0;
-        (px.sin() / px) * (px3.sin() / px3)
-    } else {
-        0.0
-    }
-}
-
-fn compute_waldo_tray_rgba() -> Vec<u8> {
-    let decoder = png::Decoder::new(std::io::Cursor::new(APP_ICON_PNG));
-    let mut reader = decoder
-        .read_info()
-        .expect("embedded assets/icon.png header is valid");
-    let mut src_buf = vec![0u8; reader.output_buffer_size().expect("valid png buffer size")];
-    let info = reader
-        .next_frame(&mut src_buf)
-        .expect("embedded assets/icon.png frame decodes");
-    assert_eq!(
-        (info.color_type, info.bit_depth),
-        (png::ColorType::Rgba, png::BitDepth::Eight),
-        "assets/icon.png must be 8-bit RGBA"
-    );
-    let (sw, sh) = (info.width as usize, info.height as usize);
-    let dst = TRAY_ICON_SIZE as usize;
-    let src = &src_buf[..info.buffer_size()];
-
-    let build_weights = |src_len: usize, dst_len: usize| -> Vec<(usize, Vec<f32>)> {
-        let ratio = src_len as f32 / dst_len as f32;
-        let scale = ratio.max(1.0);
-        let support = 3.0 * scale;
-        (0..dst_len)
-            .map(|d| {
-                let center = (d as f32 + 0.5) * ratio - 0.5;
-                let left = (center - support).ceil().max(0.0) as usize;
-                let right =
-                    ((center + support).floor() as isize).clamp(0, src_len as isize - 1) as usize;
-                let mut taps = Vec::with_capacity(right.saturating_sub(left) + 1);
-                let mut sum = 0.0f32;
-                for s in left..=right {
-                    let w = lanczos3_kernel((s as f32 - center) / scale);
-                    taps.push(w);
-                    sum += w;
-                }
-                if sum.abs() > 1e-6 {
-                    for w in &mut taps {
-                        *w /= sum;
-                    }
-                }
-                (left, taps)
-            })
-            .collect()
-    };
-
-    let x_weights = build_weights(sw, dst);
-    let y_weights = build_weights(sh, dst);
-
-    let mut horiz = vec![[0.0f32; 4]; dst * sh];
-    for y in 0..sh {
-        let row_off = y * sw * 4;
-        for (dx, (left, taps)) in x_weights.iter().enumerate() {
-            let mut acc = [0.0f32; 4];
-            for (k, &w) in taps.iter().enumerate() {
-                let idx = row_off + (left + k) * 4;
-                let a = src[idx + 3] as f32 / 255.0;
-                acc[0] += (src[idx] as f32) * a * w;
-                acc[1] += (src[idx + 1] as f32) * a * w;
-                acc[2] += (src[idx + 2] as f32) * a * w;
-                acc[3] += a * w;
-            }
-            horiz[y * dst + dx] = acc;
-        }
-    }
-
-    let mut out = Vec::with_capacity(dst * dst * 4);
-    for (left, taps) in &y_weights {
-        for dx in 0..dst {
-            let mut acc = [0.0f32; 4];
-            for (k, &w) in taps.iter().enumerate() {
-                let p = horiz[(left + k) * dst + dx];
-                acc[0] += p[0] * w;
-                acc[1] += p[1] * w;
-                acc[2] += p[2] * w;
-                acc[3] += p[3] * w;
-            }
-            let a = acc[3].clamp(0.0, 1.0);
-            let alpha_u8 = (a * 255.0).round() as u8;
-            if alpha_u8 == 0 {
-                out.extend_from_slice(&[0, 0, 0, 0]);
-            } else {
-                let inv_a = 1.0 / a;
-                let r = (acc[0] * inv_a).round().clamp(0.0, 255.0) as u8;
-                let g = (acc[1] * inv_a).round().clamp(0.0, 255.0) as u8;
-                let b = (acc[2] * inv_a).round().clamp(0.0, 255.0) as u8;
-                out.extend_from_slice(&[r, g, b, alpha_u8]);
-            }
-        }
-    }
-    out
 }
 
 // =========================================================================
@@ -5622,300 +4775,6 @@ mod tests {
         assert_eq!(app.settings_update_nav_badge(), None);
     }
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_desktop_auto_integration_never_hijacks_system_packages_or_source_builds() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let data_home = tmp.path().join("local-share");
-        let sys_share = tmp.path().join("usr-share");
-        std::fs::create_dir_all(data_home.join("applications")).unwrap();
-        std::fs::create_dir_all(sys_share.join("applications")).unwrap();
-
-        // User-level entry inside data_home must never be mistaken for a system-wide package entry.
-        std::fs::write(
-            data_home
-                .join("applications")
-                .join(format!("{APP_ID}.desktop")),
-            b"[Desktop Entry]\n",
-        )
-        .unwrap();
-        let dirs_with_home = std::env::join_paths([&data_home, &sys_share]).unwrap();
-        assert!(!system_desktop_entry_exists_in(
-            Some(&dirs_with_home),
-            &data_home
-        ));
-
-        // Once a system package (.deb / .rpm) entry exists, it is detected properly.
-        std::fs::write(
-            sys_share
-                .join("applications")
-                .join(format!("{APP_ID}.desktop")),
-            b"[Desktop Entry]\n",
-        )
-        .unwrap();
-        assert!(system_desktop_entry_exists_in(
-            Some(&dirs_with_home),
-            &data_home
-        ));
-
-        // Dev/source builds (`None`) and system package builds (`deb`/`rpm`) never auto-write user `.desktop`.
-        assert!(!should_auto_write_linux_desktop_entry(None, false));
-        assert!(!should_auto_write_linux_desktop_entry(None, true));
-        assert!(!should_auto_write_linux_desktop_entry(Some("deb"), false));
-        assert!(!should_auto_write_linux_desktop_entry(Some("rpm"), false));
-
-        // Portable tar/AppImage builds auto-write user `.desktop` only when no system package entry exists.
-        assert!(should_auto_write_linux_desktop_entry(Some("1"), false));
-        assert!(should_auto_write_linux_desktop_entry(
-            Some("appimage"),
-            false
-        ));
-        assert!(!should_auto_write_linux_desktop_entry(Some("1"), true));
-        assert!(!should_auto_write_linux_desktop_entry(
-            Some("appimage"),
-            true
-        ));
-    }
-
-    #[test]
-    fn cross_platform_native_vs_custom_window_chrome_policy() {
-        let client_dec = gpui::Decorations::Client {
-            tiling: gpui::Tiling::default(),
-        };
-        let server_dec = gpui::Decorations::Server;
-
-        // macOS always uses native traffic lights; Windows and Linux CSD share custom controls.
-        assert!(!should_show_custom_window_controls(true, false, client_dec));
-        assert!(!should_show_custom_window_controls(true, false, server_dec));
-        assert!(should_show_custom_window_controls(false, true, client_dec));
-        assert!(should_show_custom_window_controls(false, true, server_dec));
-        assert!(should_show_custom_window_controls(false, false, client_dec));
-        assert!(!should_show_custom_window_controls(
-            false, false, server_dec
-        ));
-
-        // Windows & Linux use frameless custom header (`appears_transparent: true`, no traffic-light inset);
-        // macOS uses unified full-size content view (`appears_transparent: true`) with centered traffic lights.
-        let win_tb = platform_titlebar_options(true, false);
-        assert_eq!(win_tb.title.as_ref().map(AsRef::as_ref), Some("Waldo"));
-        assert!(win_tb.appears_transparent);
-        assert!(win_tb.traffic_light_position.is_none());
-
-        let mac_tb = platform_titlebar_options(false, true);
-        assert!(mac_tb.appears_transparent);
-        assert_eq!(
-            mac_tb.traffic_light_position,
-            Some(point(
-                px(MACOS_TRAFFIC_LIGHT_POS.0),
-                px(MACOS_TRAFFIC_LIGHT_POS.1),
-            ))
-        );
-
-        let linux_tb = platform_titlebar_options(false, false);
-        assert!(linux_tb.appears_transparent);
-        assert!(linux_tb.traffic_light_position.is_none());
-
-        // Gaussian blur enables `WindowBackgroundAppearance::Blurred` on all platforms;
-        // when blur is turned off, Linux keeps `Transparent` for anti-aliased CSD outer corners while Windows/macOS use `Opaque`.
-        assert!(matches!(
-            platform_window_background(true, true),
-            WindowBackgroundAppearance::Blurred
-        ));
-        assert!(matches!(
-            platform_window_background(false, true),
-            WindowBackgroundAppearance::Blurred
-        ));
-        assert!(matches!(
-            platform_window_background(true, false),
-            WindowBackgroundAppearance::Transparent
-        ));
-        assert!(matches!(
-            platform_window_background(false, false),
-            WindowBackgroundAppearance::Opaque
-        ));
-
-        let frosted_dark = apply_frosted_blur_palette(waldo_dark_theme());
-        assert!(frosted_dark.background.a < 1.0 && frosted_dark.background.a > 0.65);
-        assert_eq!(frosted_dark.text.a, 1.0);
-
-        // macOS traffic-light clearance collapses automatically in native fullscreen.
-        assert!(macos_traffic_light_inset_active(true, false));
-        assert!(!macos_traffic_light_inset_active(true, true));
-        assert!(!macos_traffic_light_inset_active(false, false));
-
-        // Win32 COLORREF encodes 0x00BBGGRR from 0xRRGGBB sRGB tokens.
-        assert_eq!(
-            color_to_win32_colorref(perch_ui::Color::hex(0x14191f)),
-            0x001f_1914
-        );
-        assert_eq!(
-            color_to_win32_colorref(perch_ui::Color::hex(0xecefe7)),
-            0x00e7_efec
-        );
-    }
-
-    #[test]
-    fn linux_compositor_blur_detection_and_gnome_fallback_parsers() {
-        assert!(!windows_direct_composition_disabled());
-        assert_eq!(
-            parse_window_blur_env_override(Some("1")),
-            Some(WindowBlurEnvOverride::ForceEnable)
-        );
-        assert_eq!(
-            parse_window_blur_env_override(Some("force")),
-            Some(WindowBlurEnvOverride::ForceEnable)
-        );
-        assert_eq!(
-            parse_window_blur_env_override(Some("0")),
-            Some(WindowBlurEnvOverride::ForceDisable)
-        );
-        assert_eq!(
-            parse_window_blur_env_override(Some("false")),
-            Some(WindowBlurEnvOverride::ForceDisable)
-        );
-        assert_eq!(parse_window_blur_env_override(None), None);
-        assert_eq!(parse_window_blur_env_override(Some("auto")), None);
-
-        // GNOME `Blur my Shell` dconf parser rejects non-whitelisted apps and disabled blur,
-        // while accepting explicit `io.waldo.mcp` whitelist or `enable-all=true` without blacklist.
-        let unwhitelisted_dconf = "\
-[/]
-blur=true
-dynamic-opacity=false
-enable-all=false
-opacity=220
-whitelist=['tabby', 'org.gnome.Ptyxis']
-";
-        assert!(!gnome_blur_my_shell_covers_app_id(
-            unwhitelisted_dconf,
-            APP_ID
-        ));
-
-        let whitelisted_dconf = "\
-[/]
-blur=true
-enable-all=false
-whitelist=['tabby', 'io.waldo.mcp']
-";
-        assert!(gnome_blur_my_shell_covers_app_id(whitelisted_dconf, APP_ID));
-
-        let enable_all_dconf = "\
-[/]
-blur=true
-enable-all=true
-blacklist=['org.gnome.Nautilus']
-";
-        assert!(gnome_blur_my_shell_covers_app_id(enable_all_dconf, APP_ID));
-
-        let blacklisted_dconf = "\
-[/]
-blur=true
-enable-all=true
-blacklist=['io.waldo.mcp']
-";
-        assert!(!gnome_blur_my_shell_covers_app_id(
-            blacklisted_dconf,
-            APP_ID
-        ));
-
-        assert!(gnome_extension_info_is_active(
-            "({'uuid': <'blur-my-shell@aunetx'>, 'state': <1.0>, 'enabled': <true>},)"
-        ));
-        assert!(!gnome_extension_info_is_active("({},)"));
-        assert!(!gnome_extension_info_is_active(
-            "({'uuid': <'blur-my-shell@aunetx'>, 'state': <2.0>, 'enabled': <false>},)"
-        ));
-
-        #[cfg(unix)]
-        {
-            use std::io::{Read, Write};
-            use std::os::unix::net::UnixListener;
-
-            assert_eq!(
-                resolve_wayland_socket_path(
-                    Some(std::ffi::OsStr::new("wayland-0")),
-                    Some(std::ffi::OsStr::new("/run/user/1000")),
-                    Some(std::ffi::OsStr::new("wayland")),
-                ),
-                Some(PathBuf::from("/run/user/1000/wayland-0"))
-            );
-            assert_eq!(
-                resolve_wayland_socket_path(
-                    None,
-                    Some(std::ffi::OsStr::new("/run/user/1000")),
-                    Some(std::ffi::OsStr::new("x11")),
-                ),
-                None
-            );
-
-            fn encode_wl_global(name: u32, iface: &str, version: u32) -> Vec<u8> {
-                let mut str_bytes = iface.as_bytes().to_vec();
-                str_bytes.push(0);
-                let str_len = str_bytes.len() as u32;
-                while !str_bytes.len().is_multiple_of(4) {
-                    str_bytes.push(0);
-                }
-                let total_len = (8 + 4 + 4 + str_bytes.len() + 4) as u32;
-                let mut pkt = Vec::with_capacity(total_len as usize);
-                pkt.extend_from_slice(&2u32.to_ne_bytes()); // sender = wl_registry (2)
-                pkt.extend_from_slice(&(total_len << 16).to_ne_bytes()); // opcode = 0 (`global`)
-                pkt.extend_from_slice(&name.to_ne_bytes());
-                pkt.extend_from_slice(&str_len.to_ne_bytes());
-                pkt.extend_from_slice(&str_bytes);
-                pkt.extend_from_slice(&version.to_ne_bytes());
-                pkt
-            }
-
-            fn encode_wl_callback_done() -> [u8; 12] {
-                let mut pkt = [0u8; 12];
-                pkt[0..4].copy_from_slice(&3u32.to_ne_bytes()); // sender = wl_callback (3)
-                pkt[4..8].copy_from_slice(&(12u32 << 16).to_ne_bytes()); // opcode = 0 (`done`)
-                pkt[8..12].copy_from_slice(&1u32.to_ne_bytes());
-                pkt
-            }
-
-            let dir = tempfile::tempdir().expect("tempdir");
-
-            // 1. GNOME Mutter-like compositor (no `org_kde_kwin_blur_manager` global)
-            let mutter_sock = dir.path().join("mutter-wayland-0");
-            let mutter_listener = UnixListener::bind(&mutter_sock).expect("bind mutter");
-            let mutter_handle = std::thread::spawn(move || {
-                let (mut conn, _) = mutter_listener.accept().expect("accept");
-                let mut req = [0u8; 24];
-                conn.read_exact(&mut req).expect("read req");
-                let mut resp = Vec::new();
-                resp.extend_from_slice(&encode_wl_global(1, "wl_compositor", 6));
-                resp.extend_from_slice(&encode_wl_global(2, "xdg_wm_base", 6));
-                resp.extend_from_slice(&encode_wl_callback_done());
-                conn.write_all(&resp).expect("write resp");
-            });
-            assert!(!wayland_socket_advertises_global(
-                &mutter_sock,
-                "org_kde_kwin_blur_manager"
-            ));
-            mutter_handle.join().expect("join mutter");
-
-            // 2. KDE KWin / Hyprland compositor advertising `org_kde_kwin_blur_manager`
-            let kwin_sock = dir.path().join("kwin-wayland-0");
-            let kwin_listener = UnixListener::bind(&kwin_sock).expect("bind kwin");
-            let kwin_handle = std::thread::spawn(move || {
-                let (mut conn, _) = kwin_listener.accept().expect("accept");
-                let mut req = [0u8; 24];
-                conn.read_exact(&mut req).expect("read req");
-                let mut resp = Vec::new();
-                resp.extend_from_slice(&encode_wl_global(1, "wl_compositor", 6));
-                resp.extend_from_slice(&encode_wl_global(2, "org_kde_kwin_blur_manager", 1));
-                resp.extend_from_slice(&encode_wl_callback_done());
-                conn.write_all(&resp).expect("write resp");
-            });
-            assert!(wayland_socket_advertises_global(
-                &kwin_sock,
-                "org_kde_kwin_blur_manager"
-            ));
-            kwin_handle.join().expect("join kwin");
-        }
-    }
-
     #[test]
     fn nodes_view_defaults_to_focused_workers_subtab_and_collapsed_node_rows() {
         let mut cfg = Config::default();
@@ -6030,6 +4889,97 @@ blacklist=['io.waldo.mcp']
         let disk_after_swap = Config::load_from_file(&cfg_path).expect("reload disk 2");
         assert!(disk_after_swap.server.mcp_http_enabled);
         assert!(!disk_after_swap.server.mcp_stdio_enabled);
+
+        app.shutdown_all();
+    }
+
+    #[test]
+    fn gui_edits_local_and_peer_node_aliases_and_deletes_node_workspaces_safely() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let ws1 = tmp.path().join("ws-one");
+        let ws2 = tmp.path().join("ws-two");
+        std::fs::create_dir_all(&ws1).expect("create ws1");
+        std::fs::create_dir_all(&ws2).expect("create ws2");
+        let cfg_path = tmp.path().join("waldo.toml");
+
+        let mut cfg = Config::default();
+        cfg.audit.log_file = None;
+        cfg.server.allow_unauthenticated = true;
+        cfg.cluster.lan_discovery = false;
+        cfg.cluster.node_id = "host-alpha".to_string();
+        cfg.cluster.node_alias = "Old-Host".to_string();
+        cfg.workspaces = vec![
+            WorkspaceProfile {
+                id: "ws-one".to_string(),
+                alias: "One".to_string(),
+                path: ws1,
+                mode: SecurityMode::WorkspaceWrite,
+                require_git_repo_for_write: false,
+            },
+            WorkspaceProfile {
+                id: "ws-two".to_string(),
+                alias: "Two".to_string(),
+                path: ws2,
+                mode: SecurityMode::ReadOnly,
+                require_git_repo_for_write: false,
+            },
+        ];
+        cfg.ensure_workspaces_populated();
+        cfg.client_workspaces.insert(
+            "claude".to_string(),
+            vec!["Old-Host/ws-one".to_string(), "Old-Host/ws-two".to_string()],
+        );
+        cfg.client_mcp_nodes
+            .insert("claude".to_string(), vec!["Old-Host".to_string()]);
+        cfg.save_to_file(&cfg_path).expect("save initial config");
+
+        let mut app = WaldoGuiApp::new(cfg, Some(cfg_path.clone()), false).expect("init app");
+
+        // 1. Validate node alias constraints (empty, slash, reserved 'local')
+        app.open_local_node_alias_editor();
+        assert_eq!(app.active_dialog, Some(ActiveDialog::NodeAliasEditor));
+        app.node_alias_form.alias_input = "   ".to_string();
+        assert!(app.submit_node_alias_form().is_err());
+        app.node_alias_form.alias_input = "Bad/Name".to_string();
+        assert!(app.submit_node_alias_form().is_err());
+        app.node_alias_form.alias_input = "local".to_string();
+        assert!(app.submit_node_alias_form().is_err());
+
+        // 2. Rename local node -> updates config, cluster snapshot, client policies & disk TOML
+        app.node_alias_form.alias_input = "  Studio-Workstation  ".to_string();
+        let saved_alias = app.submit_node_alias_form().expect("valid local alias");
+        assert_eq!(saved_alias, "Studio-Workstation");
+        assert_eq!(app.config.cluster.node_alias, "Studio-Workstation");
+        assert_eq!(app.cluster_snapshot.local_node_alias, "Studio-Workstation");
+        assert_eq!(
+            app.config.client_mcp_nodes.get("claude").cloned(),
+            Some(vec!["Studio-Workstation".to_string()])
+        );
+        assert_eq!(
+            app.config.client_workspaces.get("claude").cloned(),
+            Some(vec![
+                "Studio-Workstation/ws-one".to_string(),
+                "Studio-Workstation/ws-two".to_string(),
+            ])
+        );
+        let reloaded = Config::load_from_file(&cfg_path).expect("reload disk");
+        assert_eq!(reloaded.cluster.node_alias, "Studio-Workstation");
+
+        // 3. Delete one workspace -> removes it, prunes client_workspaces, and guards the last workspace
+        let removed_alias = app
+            .remove_workspace_and_persist("ws-two")
+            .expect("remove second workspace");
+        assert_eq!(removed_alias, "Two");
+        assert_eq!(app.config.workspaces.len(), 1);
+        assert_eq!(app.config.workspaces[0].id, "ws-one");
+        assert_eq!(
+            app.config.client_workspaces.get("claude").cloned(),
+            Some(vec!["Studio-Workstation/ws-one".to_string()])
+        );
+        assert!(
+            app.remove_workspace_and_persist("ws-one").is_none(),
+            "Last remaining workspace on a node must be preserved"
+        );
 
         app.shutdown_all();
     }

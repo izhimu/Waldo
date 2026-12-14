@@ -8,7 +8,7 @@ use crate::gui::components::{
     render_modal_overlay, render_pill_item, render_sliding_pill_group, render_toggle_option_card,
     render_waldo_logo, surface_card, waldo_button, waldo_button_with_spinner,
 };
-use crate::gui::icons::{IconName, svg_icon};
+use crate::gui::assets::{IconName, svg_icon};
 use crate::gui::views::WaldoGuiView;
 use crate::gui::{
     ActiveDialog, CachedLogItem, LogFilter, NavTab, NewClientForm, ServerStatus, Theme,
@@ -415,6 +415,7 @@ impl WaldoGuiView {
                                                 Some(tr.tip_delete_workspace.into()),
                                                 cx.listener(move |this, _, _, cx| {
                                                     let mut g = this.app.lock().expect("app lock");
+                                                    g.pending_remove_workspace_remote = None;
                                                     g.pending_remove_workspace =
                                                         Some(ws_id_for_del.clone());
                                                     g.open_dialog(
@@ -1656,6 +1657,7 @@ impl WaldoGuiView {
                         .child(
                             div()
                                 .flex_1()
+                                .min_w_0()
                                 .text_size(px(12.0))
                                 .text_color(t.warning.to_hsla())
                                 .child(tr.legacy_static_warning),
@@ -2989,7 +2991,10 @@ impl WaldoGuiView {
                         }
                     }
                     ActiveDialog::WorkspaceRemoveConfirm => {
-                        if let Some(alias) = g
+                        if let Some(ref rem) = g.pending_remove_workspace_remote {
+                            self.last_modal_target_label =
+                                format!("{}\0{}", rem.node_alias, rem.ws_alias);
+                        } else if let Some(alias) = g
                             .pending_remove_workspace
                             .as_deref()
                             .and_then(|id| g.config.workspaces.iter().find(|w| w.id == id))
@@ -3096,6 +3101,9 @@ impl WaldoGuiView {
             }
             ActiveDialog::NodeRevokeConfirm => {
                 self.render_node_revoke_alert(t, progress, interactive, scrim_corners, cx)
+            }
+            ActiveDialog::NodeAliasEditor => {
+                self.render_node_alias_modal(t, wide, progress, interactive, scrim_corners, cx)
             }
         }
     }
@@ -3789,11 +3797,19 @@ impl WaldoGuiView {
                         .border_1()
                         .border_color(t.danger.alpha(0.28).to_hsla())
                         .flex()
-                        .items_center()
-                        .child(svg_icon(IconName::Warning, 14.0, t.danger))
+                        .items_start()
                         .child(
                             div()
+                                .flex_none()
+                                .pt(px(1.5))
+                                .child(svg_icon(IconName::Warning, 14.0, t.danger)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
                                 .text_size(px(12.0))
+                                .line_height(px(17.0))
                                 .text_color(t.danger.to_hsla())
                                 .child(err),
                         ),
@@ -4067,14 +4083,16 @@ impl WaldoGuiView {
                                 .border_color(t.warning.alpha(0.28).to_hsla())
                                 .flex()
                                 .items_start()
-                                .child(div().pt(px(2.0)).child(svg_icon(
-                                    IconName::Warning,
-                                    13.5,
-                                    t.warning,
-                                )))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .pt(px(2.0))
+                                        .child(svg_icon(IconName::Warning, 13.5, t.warning)),
+                                )
                                 .child(
                                     div()
                                         .flex_1()
+                                        .min_w_0()
                                         .text_size(px(11.5))
                                         .line_height(px(17.0))
                                         .text_color(t.warning.to_hsla())
@@ -4112,11 +4130,19 @@ impl WaldoGuiView {
                         .border_1()
                         .border_color(t.danger.alpha(0.28).to_hsla())
                         .flex()
-                        .items_center()
-                        .child(svg_icon(IconName::Warning, 14.0, t.danger))
+                        .items_start()
                         .child(
                             div()
+                                .flex_none()
+                                .pt(px(1.5))
+                                .child(svg_icon(IconName::Warning, 14.0, t.danger)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
                                 .text_size(px(12.0))
+                                .line_height(px(17.0))
                                 .text_color(t.danger.to_hsla())
                                 .child(err),
                         ),
@@ -4361,26 +4387,35 @@ impl WaldoGuiView {
         scrim_corners: Corners<Pixels>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (lang, remove_alias) = {
+        let (lang, dialog_title) = {
             let g = self.app.lock().expect("app lock");
-            let fallback = if self.last_modal_target_label.is_empty() {
-                "workspace"
-            } else {
-                self.last_modal_target_label.as_str()
-            };
-            let alias = g
+            let lang = g.language;
+            let title = if let Some(ref rem) = g.pending_remove_workspace_remote {
+                lang.fmt_remote_ws_remove_title(&rem.node_alias, &rem.ws_alias)
+            } else if let Some(alias) = g
                 .pending_remove_workspace
                 .as_deref()
                 .and_then(|id| g.config.workspaces.iter().find(|w| w.id == id))
-                .map(|w| w.alias.clone())
-                .unwrap_or_else(|| fallback.to_string());
-            (g.language, alias)
+                .map(|w| w.alias.as_str())
+            {
+                lang.fmt_ws_remove_title(alias)
+            } else if let Some((node_lbl, ws_lbl)) = self.last_modal_target_label.split_once('\0') {
+                lang.fmt_remote_ws_remove_title(node_lbl, ws_lbl)
+            } else {
+                let fallback = if self.last_modal_target_label.is_empty() {
+                    "workspace"
+                } else {
+                    self.last_modal_target_label.as_str()
+                };
+                lang.fmt_ws_remove_title(fallback)
+            };
+            (lang, title)
         };
         let tr = lang.tr();
         render_alert_dialog_overlay(
             t,
             "alert-workspace-remove",
-            lang.fmt_ws_remove_title(&remove_alias),
+            dialog_title,
             tr.dialog_remove_ws_desc,
             tr.btn_cancel,
             tr.btn_remove,
@@ -4390,7 +4425,6 @@ impl WaldoGuiView {
             scrim_corners,
             cx.listener(|this, _, window, cx| {
                 let mut g = this.app.lock().expect("app lock");
-                g.pending_remove_workspace = None;
                 g.close_dialog(ActiveDialog::WorkspaceRemoveConfirm);
                 drop(g);
                 window.focus(&this.root_focus);
@@ -4399,7 +4433,12 @@ impl WaldoGuiView {
             cx.listener(|this, _, window, cx| {
                 {
                     let mut g = this.app.lock().expect("app lock");
-                    if let Some(ws_id) = g.pending_remove_workspace.take()
+                    if let Some(rem) = g.pending_remove_workspace_remote.take() {
+                        let removed_alias = rem.ws_alias.clone();
+                        g.remove_remote_workspace_and_dispatch(rem);
+                        let msg = g.language.fmt_ws_removed_toast(&removed_alias);
+                        g.show_toast(msg);
+                    } else if let Some(ws_id) = g.pending_remove_workspace.take()
                         && let Some(removed_alias) = g.remove_workspace_and_persist(&ws_id)
                     {
                         let msg = g.language.fmt_ws_removed_toast(&removed_alias);

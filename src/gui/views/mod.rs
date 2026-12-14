@@ -1,6 +1,9 @@
 //! Main GPUI root view (`WaldoGuiView`), Focused OAuth 2.1 Pairing Airlock,
 //! Chrome bars, Sidebar, Banners, and Wide/Compact Overview dashboards.
 
+pub mod nodes;
+pub mod tabs;
+
 use crate::config::{
     MAX_WINDOW_HEIGHT, MAX_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, SecurityMode,
     clean_canonicalize, default_workspace_alias,
@@ -13,7 +16,7 @@ use crate::gui::components::{
     render_waldo_logo, render_window_controls, render_window_resize_handles, surface_card,
     surface_card_stretch, text_tooltip, waldo_button, window_corner_radii,
 };
-use crate::gui::icons::{IconName, svg_icon};
+use crate::gui::assets::{IconName, svg_icon};
 use crate::gui::{
     ActiveDialog, COMPACT_MAX_WIDTH, CONTENT_MAX_WIDTH, CommandPalette, FocusNext, FocusPrev,
     MACOS_TRAFFIC_LIGHT_CLEARANCE_X, NativeChromeSyncState, NavTab, SIDEBAR_WIDTH, ServerStatus,
@@ -73,6 +76,7 @@ pub struct WaldoGuiView {
     pub(crate) command_query_input: Entity<TextInput>,
     pub(crate) join_uri_input: Entity<TextInput>,
     pub(crate) join_alias_input: Entity<TextInput>,
+    pub(crate) node_alias_input: Entity<TextInput>,
 
     _subscriptions: Vec<Subscription>,
     poller_task: Option<gpui::Task<()>>,
@@ -110,6 +114,7 @@ impl WaldoGuiView {
             cmd_q,
             jn_uri,
             jn_alias,
+            node_alias_val,
         ) = {
             let guard = app.lock().expect("app mutex poisoned");
             (
@@ -127,6 +132,7 @@ impl WaldoGuiView {
                 guard.command_query.clone(),
                 guard.join_upstream_form.uri_input.clone(),
                 guard.join_upstream_form.alias_input.clone(),
+                guard.node_alias_form.alias_input.clone(),
             )
         };
 
@@ -174,6 +180,8 @@ impl WaldoGuiView {
         });
         let join_alias_input =
             cx.new(|cx| TextInput::new(cx, jn_alias, tr.nodes_join_alias_placeholder));
+        let node_alias_input =
+            cx.new(|cx| TextInput::new(cx, node_alias_val, tr.nodes_alias_input_placeholder));
 
         let root_focus = cx.focus_handle();
         window.focus(&root_focus);
@@ -321,6 +329,37 @@ impl WaldoGuiView {
                 }
             }),
         );
+        subs.push(
+            cx.subscribe(&node_alias_input, |this, input, _: &InputChanged, cx| {
+                if !this.syncing_inputs {
+                    let mut g = this.app.lock().expect("app lock");
+                    g.node_alias_form.alias_input = input.read(cx).text();
+                    g.node_alias_form.error = None;
+                    drop(g);
+                    cx.notify();
+                }
+            }),
+        );
+        subs.push(
+            cx.subscribe(&node_alias_input, |this, _, _: &InputSubmitted, cx| {
+                let mut g = this.app.lock().expect("app lock");
+                if g.active_dialog != Some(ActiveDialog::NodeAliasEditor) {
+                    return;
+                }
+                match g.submit_node_alias_form() {
+                    Ok(updated) => {
+                        let msg = g.language.fmt_node_alias_updated_toast(&updated);
+                        g.show_toast(msg);
+                        g.close_dialog(ActiveDialog::NodeAliasEditor);
+                    }
+                    Err(err) => {
+                        g.node_alias_form.error = Some(err);
+                    }
+                }
+                drop(g);
+                cx.notify();
+            }),
+        );
         subs.push(cx.subscribe(
             &command_query_input,
             |this, input, _: &InputSubmitted, cx| {
@@ -380,6 +419,7 @@ impl WaldoGuiView {
             command_query_input,
             join_uri_input,
             join_alias_input,
+            node_alias_input,
             _subscriptions: subs,
             poller_task: None,
             picker_task: None,
@@ -534,6 +574,7 @@ impl WaldoGuiView {
             cmd_q,
             jn_uri,
             jn_alias,
+            node_alias_val,
         ) = {
             let g = self.app.lock().expect("app lock");
             (
@@ -550,6 +591,7 @@ impl WaldoGuiView {
                 g.command_query.clone(),
                 g.join_upstream_form.uri_input.clone(),
                 g.join_upstream_form.alias_input.clone(),
+                g.node_alias_form.alias_input.clone(),
             )
         };
         let tr = lang.tr();
@@ -610,6 +652,10 @@ impl WaldoGuiView {
         self.join_alias_input.update(cx, |inp, cx| {
             inp.set_text(&jn_alias, cx);
             inp.set_placeholder(tr.nodes_join_alias_placeholder, cx);
+        });
+        self.node_alias_input.update(cx, |inp, cx| {
+            inp.set_text(&node_alias_val, cx);
+            inp.set_placeholder(tr.nodes_alias_input_placeholder, cx);
         });
         self.syncing_inputs = false;
     }
@@ -3412,6 +3458,7 @@ impl WaldoGuiView {
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
                                     .text_size(px(12.5))
                                     .text_color(t.danger.to_hsla())
                                     .child(msg),
@@ -3750,6 +3797,7 @@ impl WaldoGuiView {
                                 .child(
                                     div()
                                         .flex_1()
+                                        .min_w_0()
                                         .text_size(px(12.5))
                                         .text_color(t.text.to_hsla())
                                         .truncate()
@@ -3766,6 +3814,7 @@ impl WaldoGuiView {
                                 .child(
                                     div()
                                         .flex_1()
+                                        .min_w_0()
                                         .text_size(px(12.5))
                                         .text_color(t.warning.to_hsla())
                                         .truncate()
@@ -3781,6 +3830,7 @@ impl WaldoGuiView {
                                 .child(
                                     div()
                                         .flex_1()
+                                        .min_w_0()
                                         .text_size(px(12.5))
                                         .text_color(t.muted.to_hsla())
                                         .truncate()

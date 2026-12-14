@@ -509,6 +509,12 @@ pub enum RemoteAdminAction {
         mode: SecurityMode,
         require_git_repo_for_write: bool,
     },
+    RemoveWorkspace {
+        workspace_id: String,
+    },
+    SetNodeAlias {
+        alias: String,
+    },
 }
 
 /// Mesh-wide idempotent OAuth client registry, token revocation, and scope policy operations.

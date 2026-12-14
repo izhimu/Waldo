@@ -158,6 +158,7 @@ pub struct LocalBeaconInfo {
 }
 
 pub struct LanDiscoveryService {
+    local_alias: Arc<RwLock<String>>,
     peers: Arc<RwLock<HashMap<String, DiscoveredLanPeer>>>,
     probe_tx: mpsc::Sender<()>,
     shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
@@ -183,6 +184,8 @@ impl LanDiscoveryService {
             tx_sockets.push(rx_udp.clone());
         }
 
+        let local_alias = Arc::new(RwLock::new(local.alias.clone()));
+        let local_alias_bg = local_alias.clone();
         let peers: Arc<RwLock<HashMap<String, DiscoveredLanPeer>>> =
             Arc::new(RwLock::new(HashMap::new()));
         let (probe_tx, mut probe_rx) = mpsc::channel::<()>(8);
@@ -193,6 +196,11 @@ impl LanDiscoveryService {
 
         tokio::spawn(async move {
             let make_signed_packet = |kind: &str| -> Option<Vec<u8>> {
+                let current_alias = local_alias_bg
+                    .read()
+                    .ok()
+                    .map(|g| g.clone())
+                    .unwrap_or_else(|| local.alias.clone());
                 let ts = Utc::now().timestamp();
                 let os = std::env::consts::OS.to_string();
                 let arch = std::env::consts::ARCH.to_string();
@@ -204,7 +212,7 @@ impl LanDiscoveryService {
                     kind,
                     &local.instance_id,
                     &local.node_id,
-                    &local.alias,
+                    &current_alias,
                     local.http_port,
                     &os,
                     &arch,
@@ -220,7 +228,7 @@ impl LanDiscoveryService {
                     kind: kind.to_string(),
                     instance_id: local.instance_id.clone(),
                     node_id: local.node_id.clone(),
-                    alias: local.alias.clone(),
+                    alias: current_alias,
                     http_port: local.http_port,
                     os,
                     arch,
@@ -331,10 +339,24 @@ impl LanDiscoveryService {
         });
 
         Some(Self {
+            local_alias,
             peers,
             probe_tx,
             shutdown_tx: Some(shutdown_tx),
         })
+    }
+
+    pub fn update_local_alias(&self, alias: &str) {
+        let mut changed = false;
+        if let Ok(mut guard) = self.local_alias.write()
+            && *guard != alias
+        {
+            *guard = alias.to_string();
+            changed = true;
+        }
+        if changed {
+            self.trigger_probe();
+        }
     }
 
     pub fn trigger_probe(&self) {

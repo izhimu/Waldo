@@ -8,15 +8,27 @@ use crate::gui::components::{
     render_hero_surface_with_glow, render_modal_overlay, render_pill_item,
     render_sliding_pill_group, render_status_dot, surface_card, text_tooltip, waldo_button,
 };
-use crate::gui::icons::{IconName, svg_icon};
+use crate::gui::assets::{IconName, svg_icon};
 use crate::gui::views::WaldoGuiView;
 use crate::gui::{
-    ActiveDialog, JoinUpstreamForm, NodesSubTab, RemoteHubTarget, ServerStatus, Theme,
-    shorten_home_path, theme_color,
+    ActiveDialog, JoinUpstreamForm, NodesSubTab, PendingRemoteWorkspaceRemoval, RemoteHubTarget,
+    ServerStatus, Theme, shorten_home_path, theme_color,
 };
 use gpui::{AnyElement, ClipboardItem, Corners, FontWeight, Pixels, div, prelude::*, px};
 use perch_ui::Color;
 use std::path::Path;
+
+#[derive(Clone)]
+enum WorkspaceSubrowDeleteSpec {
+    Local {
+        can_delete: bool,
+    },
+    Remote {
+        admin_route_id: String,
+        node_alias: String,
+        can_delete: bool,
+    },
+}
 
 impl WaldoGuiView {
     pub(crate) fn render_nodes_view(
@@ -717,6 +729,29 @@ impl WaldoGuiView {
                                                         .text_color(t.text.to_hsla())
                                                         .child(snap.local_node_alias.clone()),
                                                 )
+                                                .child(waldo_button(
+                                                    "nodes-hero-edit-local-alias",
+                                                    t,
+                                                    tr.nodes_tip_edit_alias,
+                                                    ButtonVariant::Ghost,
+                                                    ButtonSize::Small,
+                                                    Some(IconName::Edit),
+                                                    true,
+                                                    false,
+                                                    Some(tr.nodes_tip_edit_alias.into()),
+                                                    cx.listener(move |this, _, window, cx| {
+                                                        {
+                                                            let mut g =
+                                                                this.app.lock().expect("app lock");
+                                                            g.open_local_node_alias_editor();
+                                                        }
+                                                        this.sync_inputs_from_app(wide, cx);
+                                                        this.node_alias_input
+                                                            .read(cx)
+                                                            .focus(window);
+                                                        cx.notify();
+                                                    }),
+                                                ))
                                                 .child(
                                                     div()
                                                         .px(px(8.0))
@@ -1108,6 +1143,7 @@ impl WaldoGuiView {
         let tr = lang.tr();
         let local_expanded = expanded_set.contains("local");
         let local_ws_exposed = snap.expose_local_workspaces;
+        let local_can_delete_ws = local_workspaces.len() > 1;
         let local_ws_rows: Vec<AnyElement> = local_workspaces
             .iter()
             .enumerate()
@@ -1121,6 +1157,9 @@ impl WaldoGuiView {
                     &shorten_home_path(&ws.path),
                     ws.mode,
                     registered_clients,
+                    Some(WorkspaceSubrowDeleteSpec::Local {
+                        can_delete: local_can_delete_ws,
+                    }),
                     cx,
                 )
             })
@@ -1181,6 +1220,29 @@ impl WaldoGuiView {
                                                         .text_color(t.text.to_hsla())
                                                         .child(snap.local_node_alias.clone()),
                                                 )
+                                                .child(waldo_button(
+                                                    "nodes-card-edit-local-alias",
+                                                    t,
+                                                    tr.nodes_tip_edit_alias,
+                                                    ButtonVariant::Ghost,
+                                                    ButtonSize::Small,
+                                                    Some(IconName::Edit),
+                                                    true,
+                                                    false,
+                                                    Some(tr.nodes_tip_edit_alias.into()),
+                                                    cx.listener(move |this, _, window, cx| {
+                                                        {
+                                                            let mut g =
+                                                                this.app.lock().expect("app lock");
+                                                            g.open_local_node_alias_editor();
+                                                        }
+                                                        this.sync_inputs_from_app(wide, cx);
+                                                        this.node_alias_input
+                                                            .read(cx)
+                                                            .focus(window);
+                                                        cx.notify();
+                                                    }),
+                                                ))
                                                 .child(
                                                     div()
                                                         .px(px(7.0))
@@ -1368,6 +1430,17 @@ impl WaldoGuiView {
                 .collect()
             };
 
+            let remote_delete_spec = if snap.management_enabled {
+                peer.admin_route_id
+                    .as_ref()
+                    .map(|route_id| WorkspaceSubrowDeleteSpec::Remote {
+                        admin_route_id: route_id.clone(),
+                        node_alias: peer.alias.clone(),
+                        can_delete: peer.workspaces.len() > 1,
+                    })
+            } else {
+                None
+            };
             let ws_rows: Vec<AnyElement> = peer
                 .workspaces
                 .iter()
@@ -1384,6 +1457,7 @@ impl WaldoGuiView {
                         &display_path,
                         eff_mode,
                         registered_clients,
+                        remote_delete_spec.clone(),
                         cx,
                     )
                 })
@@ -1639,6 +1713,14 @@ impl WaldoGuiView {
                 IconName::Flow
             };
 
+            let can_edit_peer_alias =
+                has_direct_link || (snap.management_enabled && peer.admin_route_id.is_some());
+            let edit_target_key = revoke_key.clone();
+            let edit_display_nid = peer.node_id.clone();
+            let edit_admin_route = peer.admin_route_id.clone();
+            let edit_current_alias = peer.alias.clone();
+            let edit_pubkey_fp = peer.pubkey_fp.clone();
+
             cards.push(
                 surface_card(
                     t,
@@ -1698,6 +1780,48 @@ impl WaldoGuiView {
                                                                 .text_color(t.text.to_hsla())
                                                                 .child(peer.alias.clone()),
                                                         )
+                                                        .when(can_edit_peer_alias, |row| {
+                                                            row.child(waldo_button(
+                                                                ("peer-edit-alias-btn", p_idx),
+                                                                t,
+                                                                tr.nodes_tip_edit_alias,
+                                                                ButtonVariant::Ghost,
+                                                                ButtonSize::Small,
+                                                                Some(IconName::Edit),
+                                                                true,
+                                                                false,
+                                                                Some(tr.nodes_tip_edit_alias.into()),
+                                                                cx.listener(
+                                                                    move |this, _, window, cx| {
+                                                                        {
+                                                                            let mut g = this
+                                                                                .app
+                                                                                .lock()
+                                                                                .expect("app lock");
+                                                                            g.open_peer_node_alias_editor(
+                                                                                edit_target_key
+                                                                                    .clone(),
+                                                                                edit_display_nid
+                                                                                    .clone(),
+                                                                                edit_admin_route
+                                                                                    .clone(),
+                                                                                edit_current_alias
+                                                                                    .clone(),
+                                                                                edit_pubkey_fp
+                                                                                    .clone(),
+                                                                            );
+                                                                        }
+                                                                        this.sync_inputs_from_app(
+                                                                            wide, cx,
+                                                                        );
+                                                                        this.node_alias_input
+                                                                            .read(cx)
+                                                                            .focus(window);
+                                                                        cx.notify();
+                                                                    },
+                                                                ),
+                                                            ))
+                                                        })
                                                         .when(peer.is_relayed, |row| {
                                                             row.child(
                                                                 div()
@@ -2238,16 +2362,18 @@ impl WaldoGuiView {
         display_path: &str,
         mode: SecurityMode,
         registered_clients: &[String],
+        delete_spec: Option<WorkspaceSubrowDeleteSpec>,
         cx: &mut gpui::Context<Self>,
     ) -> AnyElement {
         let lang = self.app.lock().expect("app lock").language;
+        let tr = lang.tr();
         let mode_fg = match mode {
             SecurityMode::ReadOnly => t.muted,
             SecurityMode::WorkspaceWrite => t.accent,
             SecurityMode::Full => t.warning,
         };
 
-        let client_chips: Vec<AnyElement> = registered_clients
+        let mut right_actions: Vec<AnyElement> = registered_clients
             .iter()
             .enumerate()
             .map(|(c_idx, cid)| {
@@ -2261,7 +2387,7 @@ impl WaldoGuiView {
                 let wid_click = ws_id.to_string();
                 render_access_toggle_chip(
                     t,
-                    (base_id.0, base_id.1 * 50 + c_idx),
+                    (base_id.0, base_id.1 * 64 + c_idx),
                     cid.clone(),
                     allowed,
                     cx.listener(move |this, _, _, cx| {
@@ -2285,6 +2411,67 @@ impl WaldoGuiView {
                 .into_any_element()
             })
             .collect();
+
+        if let Some(spec) = delete_spec {
+            let (can_delete, remote_target) = match spec {
+                WorkspaceSubrowDeleteSpec::Local { can_delete } => (can_delete, None),
+                WorkspaceSubrowDeleteSpec::Remote {
+                    admin_route_id,
+                    node_alias,
+                    can_delete,
+                } => (
+                    can_delete,
+                    Some((
+                        admin_route_id,
+                        node_id.to_string(),
+                        node_alias,
+                        ws_id.to_string(),
+                        ws_alias.to_string(),
+                    )),
+                ),
+            };
+            let local_ws_id = ws_id.to_string();
+            let tip = if can_delete {
+                tr.tip_delete_workspace
+            } else {
+                tr.tip_keep_last_workspace
+            };
+            right_actions.push(
+                waldo_button(
+                    (base_id.0, base_id.1 * 64 + 63),
+                    t,
+                    tip,
+                    ButtonVariant::Ghost,
+                    ButtonSize::Small,
+                    Some(IconName::Trash),
+                    true,
+                    !can_delete,
+                    Some(tip.into()),
+                    cx.listener(move |this, _, _, cx| {
+                        let mut g = this.app.lock().expect("app lock");
+                        if let Some((route_id, nid, n_alias, wid, w_alias)) = remote_target.clone()
+                        {
+                            g.pending_remove_workspace = None;
+                            g.pending_remove_workspace_remote =
+                                Some(PendingRemoteWorkspaceRemoval {
+                                    admin_route_id: route_id,
+                                    node_id: nid,
+                                    node_alias: n_alias,
+                                    ws_id: wid,
+                                    ws_alias: w_alias,
+                                });
+                        } else {
+                            g.pending_remove_workspace_remote = None;
+                            g.pending_remove_workspace = Some(local_ws_id.clone());
+                        }
+                        g.open_dialog(ActiveDialog::WorkspaceRemoveConfirm);
+                        drop(g);
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+            );
+        }
 
         div()
             .w_full()
@@ -2339,7 +2526,7 @@ impl WaldoGuiView {
                             .child(display_path.to_string()),
                     ),
             )
-            .when(!client_chips.is_empty(), |row| {
+            .when(!right_actions.is_empty(), |row| {
                 row.child(
                     div()
                         .flex()
@@ -2347,7 +2534,7 @@ impl WaldoGuiView {
                         .justify_end()
                         .gap(px(5.0))
                         .flex_wrap()
-                        .children(client_chips),
+                        .children(right_actions),
                 )
             })
             .into_any_element()
@@ -2907,6 +3094,217 @@ impl WaldoGuiView {
                 }
                 g.close_dialog(ActiveDialog::NodeRevokeConfirm);
                 drop(g);
+                window.focus(&this.root_focus);
+                cx.notify();
+            }),
+        )
+        .into_any_element()
+    }
+
+    // =========================================================================
+    // Modal 5: Node Display Name (Alias) Editor Modal
+    // =========================================================================
+
+    pub(crate) fn render_node_alias_modal(
+        &self,
+        t: &Theme,
+        _wide: bool,
+        progress: f32,
+        interactive: bool,
+        scrim_corners: Corners<Pixels>,
+        cx: &mut gpui::Context<Self>,
+    ) -> AnyElement {
+        let (lang, is_local, display_node_id, pubkey_fp, err_opt) = {
+            let g = self.app.lock().expect("app lock");
+            (
+                g.language,
+                g.node_alias_form.target_node_id.is_none(),
+                g.node_alias_form.display_node_id.clone(),
+                g.node_alias_form.pubkey_fp.clone(),
+                g.node_alias_form.error.clone(),
+            )
+        };
+        let tr = lang.tr();
+        let modal_title = if is_local {
+            tr.nodes_alias_modal_local_title
+        } else {
+            tr.nodes_alias_modal_peer_title
+        };
+        let modal_sub = if is_local {
+            tr.nodes_alias_modal_local_sub
+        } else {
+            tr.nodes_alias_modal_peer_sub
+        };
+        let mut id_parts = Vec::with_capacity(2);
+        if !display_node_id.is_empty() {
+            id_parts.push(display_node_id);
+        }
+        if !pubkey_fp.is_empty() {
+            id_parts.push(pubkey_fp);
+        }
+        let id_meta = id_parts.join(" · ");
+
+        let body = div()
+            .w_full()
+            .gap(px(13.0))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .line_height(px(18.0))
+                    .text_color(t.muted.to_hsla())
+                    .child(modal_sub),
+            )
+            .when(!id_meta.is_empty(), |col| {
+                col.child(
+                    div()
+                        .w_full()
+                        .px(px(11.0))
+                        .py(px(8.0))
+                        .rounded(px(9.0))
+                        .bg(t.background)
+                        .border_1()
+                        .border_color(t.border_subtle.to_hsla())
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(svg_icon(
+                            if is_local {
+                                IconName::Cpu
+                            } else {
+                                IconName::Flow
+                            },
+                            14.5,
+                            t.accent,
+                        ))
+                        .child(
+                            div()
+                                .font_family("monospace")
+                                .text_size(px(11.5))
+                                .text_color(t.muted.to_hsla())
+                                .child(id_meta),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .w_full()
+                    .gap(px(6.0))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text.to_hsla())
+                            .child(tr.nodes_alias_input_label),
+                    )
+                    .child(self.node_alias_input.clone()),
+            )
+            .when_some(err_opt, |col, err| {
+                col.child(
+                    div()
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(9.0))
+                        .gap(px(8.0))
+                        .rounded(px(9.0))
+                        .bg(t.danger.alpha(0.11))
+                        .border_1()
+                        .border_color(t.danger.alpha(0.28).to_hsla())
+                        .flex()
+                        .items_start()
+                        .child(
+                            div()
+                                .flex_none()
+                                .pt(px(1.5))
+                                .child(svg_icon(IconName::Warning, 14.0, t.danger)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.0))
+                                .line_height(px(17.0))
+                                .text_color(t.danger.to_hsla())
+                                .child(err),
+                        ),
+                )
+            })
+            .child(div().w_full().h(px(1.0)).bg(t.border))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(waldo_button(
+                        "modal-node-alias-cancel",
+                        t,
+                        tr.btn_cancel,
+                        ButtonVariant::Outline,
+                        ButtonSize::Normal,
+                        None,
+                        false,
+                        false,
+                        None,
+                        cx.listener(|this, _, window, cx| {
+                            this.app
+                                .lock()
+                                .expect("app lock")
+                                .close_dialog(ActiveDialog::NodeAliasEditor);
+                            window.focus(&this.root_focus);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(waldo_button(
+                        "modal-node-alias-submit",
+                        t,
+                        tr.nodes_alias_save_btn,
+                        ButtonVariant::Primary,
+                        ButtonSize::Normal,
+                        Some(IconName::Check),
+                        false,
+                        false,
+                        None,
+                        cx.listener(|this, _, window, cx| {
+                            let mut saved = false;
+                            {
+                                let mut g = this.app.lock().expect("app lock");
+                                match g.submit_node_alias_form() {
+                                    Ok(updated) => {
+                                        let msg = g.language.fmt_node_alias_updated_toast(&updated);
+                                        g.show_toast(msg);
+                                        g.close_dialog(ActiveDialog::NodeAliasEditor);
+                                        saved = true;
+                                    }
+                                    Err(err) => {
+                                        g.node_alias_form.error = Some(err);
+                                    }
+                                }
+                            }
+                            if saved {
+                                window.focus(&this.root_focus);
+                            }
+                            cx.notify();
+                        }),
+                    )),
+            );
+
+        render_modal_overlay(
+            t,
+            "modal-node-alias-editor",
+            modal_title,
+            body,
+            progress,
+            interactive,
+            scrim_corners,
+            cx.listener(|this, _, window, cx| {
+                this.app
+                    .lock()
+                    .expect("app lock")
+                    .close_dialog(ActiveDialog::NodeAliasEditor);
                 window.focus(&this.root_focus);
                 cx.notify();
             }),

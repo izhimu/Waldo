@@ -75,6 +75,68 @@ const LAN_KNOCK_DECISION_TIMEOUT: Duration = Duration::from_secs(120);
 const CLUSTER_NOTIFY_CAPACITY: usize = 128;
 const RTT_UNMEASURED: u64 = u64::MAX;
 
+/// Validate and normalize a human-friendly node display name (`cluster.node_alias` or peer alias).
+/// Disallows `/` and `\` (reserved for `<node>/<workspace>` routing coordinates), control characters,
+/// empty strings, >64 character names, and reserved self-routing tokens (`local`, `self`).
+pub fn validate_node_alias(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("Node name cannot be empty");
+    }
+    if trimmed.chars().count() > 64 {
+        bail!("Node name cannot exceed 64 characters");
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.chars().any(char::is_control) {
+        bail!("Node name cannot contain '/' or '\\' or control characters");
+    }
+    if trimmed.eq_ignore_ascii_case("local") || trimmed.eq_ignore_ascii_case("self") {
+        bail!("Node name cannot use reserved identifier 'local' or 'self'");
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Update any alias-referenced rules in `cfg.client_workspaces` and `cfg.client_mcp_nodes` when a
+/// node's display alias changes, returning the list of affected OAuth `client_id`s.
+pub fn rewrite_node_alias_in_client_policies(
+    cfg: &mut Config,
+    old_alias: &str,
+    new_alias: &str,
+) -> Vec<String> {
+    let old_trimmed = old_alias.trim();
+    let new_trimmed = new_alias.trim();
+    if old_trimmed.is_empty() || new_trimmed.is_empty() || old_trimmed == new_trimmed {
+        return Vec::new();
+    }
+    let mut affected = Vec::new();
+    for (cid, entries) in &mut cfg.client_workspaces {
+        let mut changed = false;
+        for entry in entries.iter_mut() {
+            if let Some((node_part, ws_part)) = entry.split_once('/')
+                && node_part.trim().eq_ignore_ascii_case(old_trimmed)
+            {
+                *entry = format!("{new_trimmed}/{}", ws_part.trim());
+                changed = true;
+            }
+        }
+        if changed && !affected.contains(cid) {
+            affected.push(cid.clone());
+        }
+    }
+    for (cid, entries) in &mut cfg.client_mcp_nodes {
+        let mut changed = false;
+        for entry in entries.iter_mut() {
+            if entry.trim().eq_ignore_ascii_case(old_trimmed) {
+                *entry = new_trimmed.to_string();
+                changed = true;
+            }
+        }
+        if changed && !affected.contains(cid) {
+            affected.push(cid.clone());
+        }
+    }
+    affected
+}
+
 /// Amortized $O(1)$ replay-protection cache backed by a FIFO expiration queue + hash set.
 /// Never evicts entries that are still inside their active signature validity horizon: if the
 /// window reaches `cap` before entries expire, new requests fail closed until old ones age out.
@@ -786,6 +848,46 @@ impl ClusterManager {
         created.ok_or_else(|| anyhow!("Workspace was not created"))
     }
 
+    fn remove_workspace_from_remote(&self, raw_workspace_id: String) -> Result<WorkspaceProfile> {
+        let q = raw_workspace_id.trim();
+        if q.is_empty() {
+            bail!("Workspace ID cannot be empty");
+        }
+        let mut removed_profile = None;
+        self.apply_remote_config_update(|cfg| {
+            cfg.ensure_workspaces_populated();
+            if cfg.workspaces.len() <= 1 {
+                bail!("Each node must keep at least one workspace");
+            }
+            let pos = cfg
+                .workspaces
+                .iter()
+                .position(|ws| ws.id.eq_ignore_ascii_case(q))
+                .or_else(|| {
+                    cfg.workspaces
+                        .iter()
+                        .position(|ws| ws.alias.eq_ignore_ascii_case(q))
+                })
+                .ok_or_else(|| anyhow!("Workspace '{q}' not found on this node"))?;
+            let removed = cfg.workspaces.remove(pos);
+            cfg.sync_legacy_security_from_workspaces();
+            removed_profile = Some(removed);
+            Ok(())
+        })?;
+        removed_profile.ok_or_else(|| anyhow!("Workspace was not removed"))
+    }
+
+    fn set_node_alias_from_remote(&self, raw_alias: String) -> Result<String> {
+        let next_alias = validate_node_alias(&raw_alias)?;
+        self.apply_remote_config_update(|cfg| {
+            let prev_alias = cfg.cluster.node_alias.clone();
+            let _ = rewrite_node_alias_in_client_policies(cfg, &prev_alias, &next_alias);
+            cfg.cluster.node_alias = next_alias.clone();
+            Ok(())
+        })?;
+        Ok(next_alias)
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<()> {
         self.notify_tx.subscribe()
     }
@@ -955,7 +1057,8 @@ impl ClusterManager {
             }
             return;
         }
-        if disc_guard.is_some() {
+        if let Some(ref existing) = *disc_guard {
+            existing.update_local_alias(&cfg.cluster.node_alias);
             return;
         }
         let bind_for_port = cfg
@@ -1429,6 +1532,91 @@ impl ClusterManager {
             self.notify_changed();
         }
         updated
+    }
+
+    /// Update the local display alias for a paired peer node across both `trusted_workers` and
+    /// `cluster.upstreams`, matching by `node_id`, `upstream_id`, or `Ed25519` fingerprint.
+    pub fn set_peer_alias(&self, target_key: &str, new_alias: &str) -> bool {
+        let q = target_key.trim();
+        let cleaned = new_alias.trim();
+        if q.is_empty() || cleaned.is_empty() {
+            return false;
+        }
+
+        let mut matched_fps: Vec<String> = Vec::new();
+        let mut matched_route_ids: Vec<String> = Vec::new();
+        {
+            let hubs = self
+                .remote_hub_states
+                .read()
+                .expect("remote hub states lock");
+            for (route_id, hub) in hubs.iter() {
+                if route_id.eq_ignore_ascii_case(q)
+                    || hub.hub_node_id.eq_ignore_ascii_case(q)
+                    || (!hub.hub_pubkey_fp.is_empty() && hub.hub_pubkey_fp.eq_ignore_ascii_case(q))
+                {
+                    matched_route_ids.push(route_id.clone());
+                    if !hub.hub_pubkey_fp.is_empty() {
+                        matched_fps.push(hub.hub_pubkey_fp.clone());
+                    }
+                }
+            }
+        }
+
+        let mut changed = false;
+        if let Ok(mut trusted) = self.trusted_workers.write() {
+            for w in trusted.values_mut() {
+                if w.node_id.eq_ignore_ascii_case(q)
+                    || (!w.pubkey_fp.is_empty() && w.pubkey_fp.eq_ignore_ascii_case(q))
+                    || matched_route_ids
+                        .iter()
+                        .any(|rid| rid.eq_ignore_ascii_case(&w.node_id))
+                    || matched_fps
+                        .iter()
+                        .any(|fp| !w.pubkey_fp.is_empty() && fp.eq_ignore_ascii_case(&w.pubkey_fp))
+                {
+                    if !w.pubkey_fp.is_empty() && !matched_fps.contains(&w.pubkey_fp) {
+                        matched_fps.push(w.pubkey_fp.clone());
+                    }
+                    if w.alias != cleaned {
+                        w.alias = cleaned.to_string();
+                    }
+                    changed = true;
+                }
+            }
+        }
+
+        if let Ok(mut cfg) = self.config.write() {
+            for up in &mut cfg.cluster.upstreams {
+                let up_fp = if !up.gateway_pubkey_fp.is_empty() {
+                    up.gateway_pubkey_fp.clone()
+                } else {
+                    crypto::decode_fixed_32_b64(&up.gateway_pubkey_b64, "gw")
+                        .map(|b| compute_pubkey_fingerprint(&b))
+                        .unwrap_or_default()
+                };
+                if up.id.eq_ignore_ascii_case(q)
+                    || (!up_fp.is_empty() && up_fp.eq_ignore_ascii_case(q))
+                    || matched_route_ids
+                        .iter()
+                        .any(|rid| rid.eq_ignore_ascii_case(&up.id))
+                    || matched_fps
+                        .iter()
+                        .any(|fp| !up_fp.is_empty() && fp.eq_ignore_ascii_case(&up_fp))
+                {
+                    if up.alias != cleaned {
+                        up.alias = cleaned.to_string();
+                    }
+                    changed = true;
+                }
+            }
+        }
+
+        if changed {
+            self.push_management_sync_to_managers();
+            self.notify_changed();
+        }
+        changed
     }
 
     /// Immediately revoke trust for a worker node, send an encrypted `Revoke` frame, and tear down its tunnel.
@@ -2657,6 +2845,32 @@ impl ClusterManager {
                 ),
                 Err(err) => mk_resp(false, err.to_string(), None, None),
             },
+            RemoteAdminAction::RemoveWorkspace { workspace_id } => {
+                match self.remove_workspace_from_remote(workspace_id) {
+                    Ok(removed) => mk_resp(
+                        true,
+                        format!(
+                            "Removed workspace '{}' ({})",
+                            removed.alias,
+                            removed.path.display()
+                        ),
+                        None,
+                        None,
+                    ),
+                    Err(err) => mk_resp(false, err.to_string(), None, None),
+                }
+            }
+            RemoteAdminAction::SetNodeAlias { alias } => {
+                match self.set_node_alias_from_remote(alias) {
+                    Ok(updated) => mk_resp(
+                        true,
+                        format!("Updated node alias to '{updated}'"),
+                        None,
+                        None,
+                    ),
+                    Err(err) => mk_resp(false, err.to_string(), None, None),
+                }
+            }
         }
     }
 
@@ -4461,17 +4675,53 @@ impl ClusterManager {
                 .expect("reconciled routes lock")
                 .remove(route_id);
         }
-        let changed = {
+        let next_hub_alias = state.hub_alias.trim().to_string();
+        let hub_fp = state.hub_pubkey_fp.clone();
+        let hub_nid = state.hub_node_id.clone();
+        let (changed, alias_live_updated) = {
             let mut states = self
                 .remote_hub_states
                 .write()
                 .expect("remote hub states lock");
+            let prev_alias = states
+                .get(route_id)
+                .map(|prev| prev.hub_alias.trim().to_string());
+            let alias_changed = !next_hub_alias.is_empty()
+                && prev_alias
+                    .as_deref()
+                    .is_some_and(|prev| prev != next_hub_alias);
             let changed = states.get(route_id) != Some(&state);
             if changed {
                 states.insert(route_id.to_string(), state);
             }
-            changed
+            (changed, alias_changed)
         };
+        if alias_live_updated {
+            if let Ok(mut trusted) = self.trusted_workers.write() {
+                for w in trusted.values_mut() {
+                    if w.node_id.eq_ignore_ascii_case(route_id)
+                        || (!hub_nid.is_empty() && w.node_id.eq_ignore_ascii_case(&hub_nid))
+                        || (!hub_fp.is_empty()
+                            && !w.pubkey_fp.is_empty()
+                            && w.pubkey_fp.eq_ignore_ascii_case(&hub_fp))
+                    {
+                        w.alias = next_hub_alias.clone();
+                    }
+                }
+            }
+            if let Ok(mut cfg) = self.config.write() {
+                for up in &mut cfg.cluster.upstreams {
+                    if up.id.eq_ignore_ascii_case(route_id)
+                        || (!hub_fp.is_empty()
+                            && !up.gateway_pubkey_fp.is_empty()
+                            && up.gateway_pubkey_fp.eq_ignore_ascii_case(&hub_fp))
+                    {
+                        up.alias = next_hub_alias.clone();
+                    }
+                }
+            }
+            self.push_management_sync_to_managers();
+        }
         if changed {
             self.notify_changed();
         }

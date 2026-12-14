@@ -593,6 +593,20 @@ impl Language {
         }
     }
 
+    pub fn fmt_remote_ws_remove_title(self, node_alias: &str, ws_alias: &str) -> String {
+        match self {
+            Self::ZhCn => format!("移除节点「{node_alias}」的工作区「{ws_alias}」？"),
+            Self::EnUs => format!("Remove workspace \"{ws_alias}\" on \"{node_alias}\"?"),
+        }
+    }
+
+    pub fn fmt_node_alias_updated_toast(self, alias: &str) -> String {
+        match self {
+            Self::ZhCn => format!("节点名称已更新为「{alias}」"),
+            Self::EnUs => format!("Updated node name to \"{alias}\""),
+        }
+    }
+
     pub fn fmt_ws_removed_toast(self, alias: &str) -> String {
         match self {
             Self::ZhCn => format!("已移除工作区「{alias}」"),
@@ -924,6 +938,7 @@ pub struct I18n {
     pub btn_new_workspace: &'static str,
     pub btn_edit_workspace: &'static str,
     pub tip_delete_workspace: &'static str,
+    pub tip_keep_last_workspace: &'static str,
     pub ws_git_guard_on: &'static str,
     pub ws_git_guard_off: &'static str,
     pub ws_clients_label: &'static str,
@@ -1323,6 +1338,16 @@ pub struct I18n {
     pub nodes_hub_btn_revoke_tokens: &'static str,
     pub nodes_toast_remote_action_sent: &'static str,
     pub nodes_toast_remote_invite_copied: &'static str,
+    pub nodes_tip_edit_alias: &'static str,
+    pub nodes_alias_modal_local_title: &'static str,
+    pub nodes_alias_modal_peer_title: &'static str,
+    pub nodes_alias_modal_local_sub: &'static str,
+    pub nodes_alias_modal_peer_sub: &'static str,
+    pub nodes_alias_input_label: &'static str,
+    pub nodes_alias_input_placeholder: &'static str,
+    pub nodes_alias_save_btn: &'static str,
+    pub err_node_alias_empty: &'static str,
+    pub err_node_alias_invalid: &'static str,
 }
 
 pub const ZH_CN: I18n = I18n {
@@ -1354,6 +1379,7 @@ pub const ZH_CN: I18n = I18n {
     btn_new_workspace: "新建工作区",
     btn_edit_workspace: "编辑",
     tip_delete_workspace: "移除该工作区",
+    tip_keep_last_workspace: "每个节点至少需保留 1 个工作区",
     ws_git_guard_on: "Git 仓库保护",
     ws_git_guard_off: "不限 Git",
     ws_clients_label: "可访问客户端",
@@ -1741,6 +1767,16 @@ pub const ZH_CN: I18n = I18n {
     nodes_hub_btn_revoke_tokens: "吊销令牌",
     nodes_toast_remote_action_sent: "已下发远程管理操作",
     nodes_toast_remote_invite_copied: "已复制对等节点邀请链接",
+    nodes_tip_edit_alias: "编辑节点名称",
+    nodes_alias_modal_local_title: "编辑本机节点名称",
+    nodes_alias_modal_peer_title: "编辑节点名称",
+    nodes_alias_modal_local_sub: "更新本机在对等网格、局域网发现与 AI 客户端节点路由中的显示名称。",
+    nodes_alias_modal_peer_sub: "更新该对等节点的显示名称；若已开启审批管理且节点在线，将同步更新对端节点名称。",
+    nodes_alias_input_label: "节点名称",
+    nodes_alias_input_placeholder: "例如：MacBook-Pro、223-bot、Ubuntu-Studio",
+    nodes_alias_save_btn: "保存名称",
+    err_node_alias_empty: "节点名称不能为空",
+    err_node_alias_invalid: "节点名称不能超过 64 个字符，不能包含 / 或 \\，且不能使用保留名 local / self",
 };
 
 pub const EN_US: I18n = I18n {
@@ -1772,6 +1808,7 @@ pub const EN_US: I18n = I18n {
     btn_new_workspace: "New Workspace",
     btn_edit_workspace: "Edit",
     tip_delete_workspace: "Remove workspace",
+    tip_keep_last_workspace: "Each node must keep at least 1 workspace",
     ws_git_guard_on: "Git Guard",
     ws_git_guard_off: "No Git Check",
     ws_clients_label: "Allowed Clients",
@@ -2159,6 +2196,16 @@ pub const EN_US: I18n = I18n {
     nodes_hub_btn_revoke_tokens: "Revoke Tokens",
     nodes_toast_remote_action_sent: "Applied remote management action",
     nodes_toast_remote_invite_copied: "Copied remote Hub invite link",
+    nodes_tip_edit_alias: "Edit node name",
+    nodes_alias_modal_local_title: "Edit Local Node Name",
+    nodes_alias_modal_peer_title: "Edit Node Name",
+    nodes_alias_modal_local_sub: "Updates this host's display name across the peer mesh, LAN discovery, and AI MCP node routing.",
+    nodes_alias_modal_peer_sub: "Updates this peer's display name, and syncs to the remote node when online with Approvals enabled.",
+    nodes_alias_input_label: "Node Name",
+    nodes_alias_input_placeholder: "e.g. MacBook-Pro, 223-bot, Ubuntu-Studio",
+    nodes_alias_save_btn: "Save Name",
+    err_node_alias_empty: "Node name cannot be empty",
+    err_node_alias_invalid: "Node name must be <= 64 chars, cannot contain / or \\, and cannot be 'local' or 'self'",
 };
 
 #[cfg(test)]
@@ -2213,6 +2260,7 @@ mod tests {
             t.btn_new_workspace,
             t.btn_edit_workspace,
             t.tip_delete_workspace,
+            t.tip_keep_last_workspace,
             t.ws_git_guard_on,
             t.ws_git_guard_off,
             t.ws_clients_label,
@@ -2587,6 +2635,16 @@ mod tests {
             t.nodes_hub_btn_revoke_tokens,
             t.nodes_toast_remote_action_sent,
             t.nodes_toast_remote_invite_copied,
+            t.nodes_tip_edit_alias,
+            t.nodes_alias_modal_local_title,
+            t.nodes_alias_modal_peer_title,
+            t.nodes_alias_modal_local_sub,
+            t.nodes_alias_modal_peer_sub,
+            t.nodes_alias_input_label,
+            t.nodes_alias_input_placeholder,
+            t.nodes_alias_save_btn,
+            t.err_node_alias_empty,
+            t.err_node_alias_invalid,
         ];
         for s in fields {
             assert!(!s.is_empty());
@@ -2627,6 +2685,10 @@ mod tests {
         ));
         assert!(!contains_cjk(&en.fmt_node_ws_toggle(2, false)));
         assert!(!contains_cjk(&en.fmt_node_ws_toggle(2, true)));
+        assert!(!contains_cjk(
+            &en.fmt_remote_ws_remove_title("223-bot", "bot-work")
+        ));
+        assert!(!contains_cjk(&en.fmt_node_alias_updated_toast("Studio-PC")));
         assert!(!contains_cjk(&en.fmt_toast_skipped_missing_workspaces(2)));
         assert!(!contains_cjk(&en.fmt_win_startup_panic_body(
             "0.2.0",

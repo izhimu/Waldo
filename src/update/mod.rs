@@ -6,7 +6,6 @@ use std::io::Write;
 use std::{
     env,
     io::Read,
-    path::PathBuf,
     process::{Command, Stdio},
     time::Duration,
 };
@@ -274,27 +273,8 @@ fn check_at(
     )
 }
 
-/// Resolves the persistent executable path that users and desktop launchers can re-open
-/// (returning the outer `.AppImage` file rather than the ephemeral FUSE mount inside `/tmp`).
-pub fn executable_path() -> std::io::Result<PathBuf> {
-    let executable = env::current_exe()?;
-    #[cfg(target_os = "linux")]
-    if option_env!("WALDO_RELEASE_BUILD") == Some("appimage")
-        && let (Some(dir), Some(image)) = (env_path("APPDIR"), env_path("APPIMAGE"))
-        && dir.join("usr/bin/waldo") == executable
-        && image.is_absolute()
-    {
-        return Ok(image);
-    }
-    Ok(executable)
-}
 
-#[cfg(target_os = "linux")]
-fn env_path(key: &str) -> Option<PathBuf> {
-    env::var_os(key)
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
-}
+pub use crate::platform::paths::executable_path;
 
 /// Opens an HTTPS URL in the user's default system browser without shell interpolation.
 pub fn open_https_url(url: &str) -> Result<()> {
