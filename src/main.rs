@@ -1938,17 +1938,10 @@ fn call_local_admin_json(
 
 #[cfg(all(windows, feature = "gui"))]
 fn configure_windows_gpui_defaults() {
-    // Waldo uses native Win32/DWM window chrome (`appears_transparent: false`, `Opaque` background)
-    // on Windows. Disabling GPUI's frameless DirectComposition path (`WS_EX_NOREDIRECTIONBITMAP` +
-    // `CreateSwapChainForComposition`) switches to standard DXGI `CreateSwapChainForHwnd`, keeping
-    // the Win32 non-client DWM titlebar redirection surface intact and ensuring reliable startup
-    // across physical GPUs, hybrid laptops, Remote Desktop (RDP), and virtual machines.
-    if std::env::var_os("GPUI_DISABLE_DIRECT_COMPOSITION").is_none() {
-        // SAFETY: Executed synchronously on the main thread at process start before any threads exist.
-        unsafe {
-            std::env::set_var("GPUI_DISABLE_DIRECT_COMPOSITION", "1");
-        }
-    }
+    // Windows now unifies with Linux on frameless custom window controls (`appears_transparent: true`)
+    // paired with DirectComposition (`DXGI_ALPHA_MODE_PREMULTIPLIED`) so DWM Acrylic / Gaussian backdrop
+    // blur (`WindowBackgroundAppearance::Blurred`) renders smoothly. Users on legacy RDP/software VMs
+    // can still explicitly set `GPUI_DISABLE_DIRECT_COMPOSITION=1` in their environment if desired.
 }
 
 #[cfg(not(all(windows, feature = "gui")))]

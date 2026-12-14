@@ -656,6 +656,8 @@ pub struct PersistedUiState {
     pub is_dark: bool,
     pub language: crate::i18n::Language,
     #[serde(default = "default_true")]
+    pub window_blur: bool,
+    #[serde(default = "default_true")]
     pub auto_check_updates: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skipped_update_version: Option<String>,
@@ -668,6 +670,7 @@ impl Default for PersistedUiState {
             window_height: DEFAULT_WINDOW_HEIGHT,
             is_dark: true,
             language: crate::i18n::Language::default(),
+            window_blur: true,
             auto_check_updates: true,
             skipped_update_version: None,
         }
@@ -2039,16 +2042,18 @@ mod tests {
         )
         .unwrap();
         let legacy = PersistedUiState::load_or_default(&ui_path);
+        assert!(legacy.window_blur);
         assert!(legacy.auto_check_updates);
         assert_eq!(legacy.skipped_update_version, None);
 
         // Blank skipped_update_version is normalized to None
         std::fs::write(
             &ui_path,
-            r#"{"window_width":1200,"window_height":800,"is_dark":false,"language":"en-US","auto_check_updates":false,"skipped_update_version":"   "}"#,
+            r#"{"window_width":1200,"window_height":800,"is_dark":false,"language":"en-US","window_blur":false,"auto_check_updates":false,"skipped_update_version":"   "}"#,
         )
         .unwrap();
         let normalized = PersistedUiState::load_or_default(&ui_path);
+        assert!(!normalized.window_blur);
         assert!(!normalized.auto_check_updates);
         assert_eq!(normalized.skipped_update_version, None);
 
@@ -2057,6 +2062,7 @@ mod tests {
         custom.skipped_update_version = Some("0.9.0".to_string());
         custom.save_to_file(&ui_path).unwrap();
         let reloaded = PersistedUiState::load_or_default(&ui_path);
+        assert!(!reloaded.window_blur);
         assert!(!reloaded.auto_check_updates);
         assert_eq!(reloaded.skipped_update_version.as_deref(), Some("0.9.0"));
     }

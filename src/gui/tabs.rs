@@ -1953,6 +1953,8 @@ impl WaldoGuiView {
     ) -> impl IntoElement {
         let (
             lang,
+            window_blur_pref,
+            compositor_blur_supported,
             mcp_http_enabled,
             mcp_stdio_enabled,
             auth_token_env,
@@ -1963,6 +1965,8 @@ impl WaldoGuiView {
             let g = self.app.lock().expect("app lock");
             (
                 g.language,
+                g.ui_state.window_blur,
+                g.compositor_supports_window_blur(),
                 g.config.server.mcp_http_enabled,
                 g.config.server.mcp_stdio_enabled,
                 g.config.server.auth_token_env.clone(),
@@ -2079,7 +2083,44 @@ impl WaldoGuiView {
                                     .text_color(t.muted.to_hsla())
                                     .child(tr.settings_language_hint),
                             ),
-                    ),
+                    )
+                    .child(render_toggle_option_card(
+                        t,
+                        "settings_window_blur_card",
+                        window_blur_pref && compositor_blur_supported,
+                        tr.settings_window_blur_title,
+                        Some(if compositor_blur_supported {
+                            (tr.settings_window_blur_badge, ToggleBadgeTone::Success)
+                        } else {
+                            (
+                                tr.settings_window_blur_fallback_badge,
+                                ToggleBadgeTone::Amber,
+                            )
+                        }),
+                        if compositor_blur_supported {
+                            tr.settings_window_blur_desc
+                        } else {
+                            tr.settings_window_blur_fallback_desc
+                        },
+                        None,
+                        cx.listener(move |this, _, _, cx| {
+                            let supported = crate::gui::refresh_compositor_window_blur_support();
+                            let mut g = this.app.lock().expect("app lock");
+                            if supported {
+                                let next = if compositor_blur_supported {
+                                    !g.ui_state.window_blur
+                                } else {
+                                    true
+                                };
+                                g.set_window_blur(next);
+                            } else {
+                                let msg = g.language.tr().toast_window_blur_unsupported;
+                                g.show_toast(msg);
+                            }
+                            drop(g);
+                            cx.notify();
+                        }),
+                    )),
             ))
             // 2. Network Bind & Static Credentials [server] Card
             .child(surface_card(

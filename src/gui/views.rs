@@ -19,9 +19,10 @@ use crate::gui::{
     MACOS_TRAFFIC_LIGHT_CLEARANCE_X, NativeChromeSyncState, NavTab, SIDEBAR_WIDTH, ServerStatus,
     TabLogs, TabNodes, TabOAuth, TabSettings, TabStatus, TabWorkspaces, Theme, ToggleLanguage,
     ToggleTheme, UNIFIED_HEADER_HEIGHT, WIDE_LAYOUT_BREAKPOINT, WINDOW_CORNER_RADIUS, WaldoGuiApp,
-    client_brand_name, client_monogram_char, expand_tilde_path, format_enabled_tools_two_lines,
-    handle_custom_titlebar_mouse_down, macos_traffic_light_inset_active, mod_shortcut_prefix,
-    sync_native_window_chrome, theme_color, uses_custom_window_controls, waldo_dark_theme,
+    apply_frosted_blur_palette, client_brand_name, client_monogram_char, expand_tilde_path,
+    format_enabled_tools_two_lines, handle_custom_titlebar_mouse_down,
+    macos_traffic_light_inset_active, mod_shortcut_prefix, sync_native_window_chrome, theme_color,
+    uses_custom_window_controls, waldo_dark_theme,
 };
 use crate::i18n::Language;
 use crate::update::{UpdateBadgeState, UpdatePhase, open_releases_page, update_prompt_content};
@@ -29,7 +30,7 @@ use chrono::Utc;
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Corners, Entity, FocusHandle, Focusable, FontWeight,
     KeyDownEvent, MouseButton, MouseDownEvent, PathPromptOptions, Pixels, Subscription, Window,
-    div, prelude::*, px,
+    WindowControlArea, div, prelude::*, px,
 };
 use perch_ui::{
     Color, InputChanged, InputSubmitted, TextInput, ThemeId,
@@ -758,6 +759,7 @@ impl WaldoGuiView {
             lang,
             security_mode,
             enabled_tools,
+            blur_enabled,
             airlock_t,
             airlock_animating,
         ) = {
@@ -782,6 +784,7 @@ impl WaldoGuiView {
                 g.language,
                 g.config.security.mode,
                 g.enabled_tools.clone(),
+                g.effective_window_blur_enabled(),
                 airlock_t,
                 airlock_animating,
             )
@@ -791,7 +794,12 @@ impl WaldoGuiView {
         }
 
         // Dedicated Deep-Forest Security Airlock Palette
-        let airlock_bg = Color::hex(0x131c18);
+        let airlock_solid_bg = Color::hex(0x131c18);
+        let airlock_bg = if blur_enabled {
+            airlock_solid_bg.alpha(0.82)
+        } else {
+            airlock_solid_bg
+        };
         let badge_bg = Color::hex(0x21332a);
         let badge_border = Color::hex(0x3a5547);
         let code_box_bg = Color::hex(0x1c2d24);
@@ -849,7 +857,8 @@ impl WaldoGuiView {
             window,
             &mut self.native_chrome_sync,
             true,
-            airlock_bg,
+            blur_enabled,
+            airlock_solid_bg,
             text_primary,
             frame_border,
         );
@@ -888,14 +897,10 @@ impl WaldoGuiView {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .when(!cfg!(target_os = "windows"), |d| {
-                            d.on_mouse_down(MouseButton::Left, |ev: &MouseDownEvent, window, _| {
-                                handle_custom_titlebar_mouse_down(ev, window);
-                            })
-                        })
                         .child(
                             div()
                                 .id("airlock-back-btn")
+                                .flex_none()
                                 .h(px(30.0))
                                 .px(px(9.0))
                                 .gap(px(5.0))
@@ -926,6 +931,20 @@ impl WaldoGuiView {
                         )
                         .child(
                             div()
+                                .id("airlock-titlebar-drag")
+                                .flex_1()
+                                .h_full()
+                                .window_control_area(WindowControlArea::Drag)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    |ev: &MouseDownEvent, window, _| {
+                                        handle_custom_titlebar_mouse_down(ev, window);
+                                    },
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
                                 .flex()
                                 .items_center()
                                 .gap(px(8.0))
@@ -2126,6 +2145,7 @@ impl WaldoGuiView {
     fn render_sidebar(
         &self,
         t: &Theme,
+        blur_enabled: bool,
         pulse: Option<f32>,
         inner_corners: Corners<Pixels>,
         window: &Window,
@@ -2159,9 +2179,20 @@ impl WaldoGuiView {
         };
         let tr = lang.tr();
         let is_running = matches!(server_status, ServerStatus::Running { .. });
-        let nav_bg = theme_color(t, Color::hex(0xecefe7), Color::hex(0x14191f));
-        let nav_divider = theme_color(t, Color::hex(0xdce1d6), Color::hex(0x232b33));
-        let status_card_bg = theme_color(t, Color::hex(0xf7f8f4), Color::hex(0x171f26));
+        let nav_solid_bg = theme_color(t, Color::hex(0xecefe7), Color::hex(0x14191f));
+        let nav_bg = if blur_enabled {
+            nav_solid_bg.alpha(if t.is_dark() { 0.72 } else { 0.76 })
+        } else {
+            nav_solid_bg
+        };
+        let nav_divider = theme_color(t, Color::hex(0xdce1d6), Color::hex(0x232b33))
+            .alpha(if blur_enabled { 0.75 } else { 1.0 });
+        let status_card_solid = theme_color(t, Color::hex(0xf7f8f4), Color::hex(0x171f26));
+        let status_card_bg = if blur_enabled {
+            status_card_solid.alpha(if t.is_dark() { 0.80 } else { 0.84 })
+        } else {
+            status_card_solid
+        };
         let status_card_border = theme_color(t, Color::hex(0xd6ded0), Color::hex(0x25313a));
 
         let active_nav_idx = match active_tab {
@@ -2266,13 +2297,7 @@ impl WaldoGuiView {
 
         let macos_traffic_inset =
             macos_traffic_light_inset_active(cfg!(target_os = "macos"), window.is_fullscreen());
-        let sidebar_pt = if macos_traffic_inset {
-            2.0
-        } else if cfg!(target_os = "windows") {
-            8.0
-        } else {
-            12.0
-        };
+        let sidebar_pt = if macos_traffic_inset { 2.0 } else { 12.0 };
         let brand_pb = if macos_traffic_inset { 10.0 } else { 14.0 };
         let brand_logo_side = if macos_traffic_inset { 34.0 } else { 36.0 };
 
@@ -2297,6 +2322,7 @@ impl WaldoGuiView {
                                 .w_full()
                                 .h(px(UNIFIED_HEADER_HEIGHT))
                                 .flex_none()
+                                .window_control_area(WindowControlArea::Drag)
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     |ev: &MouseDownEvent, window, _| {
@@ -2328,14 +2354,13 @@ impl WaldoGuiView {
                                     .gap(px(11.0))
                                     .flex()
                                     .items_center()
-                                    .when(!cfg!(target_os = "windows"), |d| {
-                                        d.on_mouse_down(
-                                            MouseButton::Left,
-                                            |ev: &MouseDownEvent, window, _| {
-                                                handle_custom_titlebar_mouse_down(ev, window);
-                                            },
-                                        )
-                                    })
+                                    .window_control_area(WindowControlArea::Drag)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        |ev: &MouseDownEvent, window, _| {
+                                            handle_custom_titlebar_mouse_down(ev, window);
+                                        },
+                                    )
                                     .child(render_waldo_logo(brand_logo_side))
                                     .child(
                                         div()
@@ -2435,10 +2460,8 @@ impl WaldoGuiView {
                             ),
                     ),
             )
-            // 1px Right Vertical Sidebar Divider (on Windows, the inset workspace sheet renders its own L-border)
-            .when(!cfg!(target_os = "windows"), |row| {
-                row.child(div().w(px(1.0)).h_full().bg(nav_divider))
-            })
+            // 1px Right Vertical Sidebar Divider
+            .child(div().w(px(1.0)).h_full().bg(nav_divider))
     }
 
     fn render_wide_top_chrome(
@@ -2500,16 +2523,19 @@ impl WaldoGuiView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .when(!cfg!(target_os = "windows"), |d| {
-                        d.on_mouse_down(MouseButton::Left, |ev: &MouseDownEvent, window, _| {
-                            handle_custom_titlebar_mouse_down(ev, window);
-                        })
-                    })
                     .child(
                         div()
+                            .id("wide-top-chrome-drag")
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
                             .flex()
                             .items_center()
                             .gap(px(8.0))
+                            .window_control_area(WindowControlArea::Drag)
+                            .on_mouse_down(MouseButton::Left, |ev: &MouseDownEvent, window, _| {
+                                handle_custom_titlebar_mouse_down(ev, window);
+                            })
                             .child(render_status_dot(dot_color, pulse, is_running_top))
                             .child(
                                 div()
@@ -2534,6 +2560,7 @@ impl WaldoGuiView {
                     )
                     .child(
                         div()
+                            .flex_none()
                             .flex()
                             .items_center()
                             .gap(px(7.0))
@@ -2771,122 +2798,64 @@ impl WaldoGuiView {
         };
         let compact_pl = if macos_traffic_inset {
             MACOS_TRAFFIC_LIGHT_CLEARANCE_X + 2.0
-        } else if cfg!(target_os = "windows") {
-            22.0
         } else {
             18.0
         };
-        let compact_pr = if show_custom_controls {
-            9.0
-        } else if cfg!(target_os = "windows") {
-            22.0
-        } else {
-            18.0
-        };
+        let compact_pr = if show_custom_controls { 9.0 } else { 18.0 };
         let compact_logo_side = if cfg!(target_os = "macos") {
             28.0
         } else {
             32.0
         };
+        let _ = (server_status, bind, security_mode, pulse);
 
-        let left_lead: AnyElement = if cfg!(target_os = "windows") {
-            // On Windows, the native DWM titlebar directly above already renders `[Waldo Icon] Waldo`;
-            // surface the live server endpoint + security mode pill instead of repeating the title twice.
-            let bind_label = match server_status {
-                ServerStatus::Running { .. } => bind,
-                ServerStatus::Error(_) => lang.fmt_top_bind_status(&bind, true),
-                ServerStatus::Stopped => lang.fmt_top_bind_status(&bind, false),
-            };
-            let mode_label = lang.mode_short(security_mode);
-            let is_running_top = matches!(server_status, ServerStatus::Running { .. });
-            let dot_color = match server_status {
-                ServerStatus::Running { .. } => t.success,
-                ServerStatus::Error(_) => t.warning,
-                ServerStatus::Stopped => t.muted,
-            };
-            div()
-                .id("compact-brand-home")
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .min_w_0()
-                .when(active_tab != NavTab::Status, |d| {
-                    d.cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.app.lock().expect("app lock").active_tab = NavTab::Status;
-                            cx.notify();
-                        }))
-                })
-                .child(render_status_dot(dot_color, pulse, is_running_top))
-                .child(
-                    div()
-                        .font_family("monospace")
-                        .text_size(px(11.5))
-                        .text_color(t.muted.to_hsla())
-                        .truncate()
-                        .child(bind_label),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(t.muted.alpha(0.55).to_hsla())
-                        .child("·"),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.text.alpha(0.82).to_hsla())
-                        .whitespace_nowrap()
-                        .child(mode_label),
-                )
-                .into_any_element()
-        } else {
-            div()
-                .id("compact-brand-home")
-                .flex()
-                .items_center()
-                .gap(px(9.0))
-                .when(active_tab != NavTab::Status, |d| {
-                    d.cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.app.lock().expect("app lock").active_tab = NavTab::Status;
-                            cx.notify();
-                        }))
-                })
-                .child(render_waldo_logo(compact_logo_side))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(1.0))
-                        .child(
-                            div()
-                                .text_size(px(if cfg!(target_os = "macos") {
-                                    14.5
-                                } else {
-                                    15.5
-                                }))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(t.text.to_hsla())
-                                .child("Waldo"),
-                        )
-                        .child(
-                            div()
-                                .font_family("monospace")
-                                .text_size(px(8.8))
-                                .text_color(t.muted.to_hsla())
-                                .child("LOCAL GATEWAY"),
-                        ),
-                )
-                .into_any_element()
-        };
+        let brand_lockup = div()
+            .id("compact-brand-home")
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(9.0))
+            .when(active_tab != NavTab::Status, |d| {
+                d.cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.app.lock().expect("app lock").active_tab = NavTab::Status;
+                        cx.notify();
+                    }))
+            })
+            .when(active_tab == NavTab::Status, |d| {
+                d.window_control_area(WindowControlArea::Drag)
+                    .on_mouse_down(MouseButton::Left, |ev: &MouseDownEvent, window, _| {
+                        handle_custom_titlebar_mouse_down(ev, window);
+                    })
+            })
+            .child(render_waldo_logo(compact_logo_side))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .child(
+                        div()
+                            .text_size(px(if cfg!(target_os = "macos") {
+                                14.5
+                            } else {
+                                15.5
+                            }))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(t.text.to_hsla())
+                            .child("Waldo"),
+                    )
+                    .child(
+                        div()
+                            .font_family("monospace")
+                            .text_size(px(8.8))
+                            .text_color(t.muted.to_hsla())
+                            .child("LOCAL GATEWAY"),
+                    ),
+            );
 
         div()
             .w_full()
@@ -2904,14 +2873,20 @@ impl WaldoGuiView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .when(!cfg!(target_os = "windows"), |d| {
-                        d.on_mouse_down(MouseButton::Left, |ev: &MouseDownEvent, window, _| {
-                            handle_custom_titlebar_mouse_down(ev, window);
-                        })
-                    })
-                    .child(left_lead)
+                    .child(brand_lockup)
                     .child(
                         div()
+                            .id("compact-top-chrome-drag")
+                            .flex_1()
+                            .h_full()
+                            .window_control_area(WindowControlArea::Drag)
+                            .on_mouse_down(MouseButton::Left, |ev: &MouseDownEvent, window, _| {
+                                handle_custom_titlebar_mouse_down(ev, window);
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
                             .flex()
                             .items_center()
                             .gap(px(6.0))
@@ -4870,7 +4845,7 @@ impl Render for WaldoGuiView {
         let wide = raw_w >= WIDE_LAYOUT_BREAKPOINT;
         let maximized = window.is_maximized() || window.is_fullscreen();
 
-        let (is_dark, is_server_running, active_toast) = {
+        let (is_dark, blur_enabled, is_server_running, active_toast) = {
             let mut g = self.app.lock().expect("app lock");
             g.observe_window_size(
                 raw_w,
@@ -4883,6 +4858,7 @@ impl Render for WaldoGuiView {
             );
             (
                 g.is_dark,
+                g.effective_window_blur_enabled(),
                 matches!(g.server_status, ServerStatus::Running { .. }),
                 g.current_toast_state(),
             )
@@ -4896,13 +4872,20 @@ impl Render for WaldoGuiView {
         if perch_ui::theme::active_theme_id(cx) != target_theme_id {
             perch_ui::theme::set_theme(cx, target_theme_id);
         }
-        let (current_theme, theme_animating) = self
+        let (raw_theme, theme_animating) = self
             .theme_fade
             .step(target_theme_id.palette(), !is_reduced(cx));
-        if theme_animating {
+        let current_theme = if blur_enabled {
+            apply_frosted_blur_palette(raw_theme)
+        } else {
+            raw_theme
+        };
+        if theme_animating || blur_enabled {
             self.theme_was_animating = true;
             perch_ui::theme::set_blended_palette(cx, Some(current_theme));
-            window.request_animation_frame();
+            if theme_animating {
+                window.request_animation_frame();
+            }
         } else if self.theme_was_animating {
             self.theme_was_animating = false;
             perch_ui::theme::set_blended_palette(cx, None);
@@ -4955,9 +4938,10 @@ impl Render for WaldoGuiView {
 
         let pulse = ambient_pulse_window(window, cx, self.pulse_origin, is_server_running);
         let canvas_bg = current_theme.background;
-        let nav_bg = theme_color(&current_theme, Color::hex(0xecefe7), Color::hex(0x14191f));
-        let nav_divider = theme_color(&current_theme, Color::hex(0xdce1d6), Color::hex(0x232b33));
-        let frame_border = theme_color(&current_theme, Color::hex(0xd9dfd4), Color::hex(0x27333c));
+        let nav_solid_bg = theme_color(&raw_theme, Color::hex(0xecefe7), Color::hex(0x14191f));
+        let nav_divider = theme_color(&raw_theme, Color::hex(0xdce1d6), Color::hex(0x232b33));
+        let frame_border = theme_color(&raw_theme, Color::hex(0xd9dfd4), Color::hex(0x27333c));
+        let _ = nav_divider;
         let client_decorated = matches!(
             window.window_decorations(),
             gpui::Decorations::Client { .. }
@@ -4969,7 +4953,12 @@ impl Render for WaldoGuiView {
             window,
             &mut self.native_chrome_sync,
             current_theme.is_dark(),
-            if wide { nav_bg } else { canvas_bg },
+            blur_enabled,
+            if wide {
+                nav_solid_bg
+            } else {
+                raw_theme.background
+            },
             current_theme.text,
             frame_border,
         );
@@ -4979,23 +4968,25 @@ impl Render for WaldoGuiView {
                 .size_full()
                 .opacity(lerp(0.45, 1.0, console_t))
                 .flex()
-                .child(self.render_sidebar(&current_theme, pulse, inner_corners, window, cx))
+                .child(self.render_sidebar(
+                    &current_theme,
+                    blur_enabled,
+                    pulse,
+                    inner_corners,
+                    window,
+                    cx,
+                ))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .min_h_0()
                         .h_full()
+                        .rounded_tr(inner_corners.top_right)
+                        .rounded_br(inner_corners.bottom_right)
                         .flex()
                         .flex_col()
                         .bg(canvas_bg)
-                        .when(cfg!(target_os = "windows"), |d| {
-                            d.rounded_tl(px(10.0))
-                                .overflow_hidden()
-                                .border_t_1()
-                                .border_l_1()
-                                .border_color(nav_divider.to_hsla())
-                        })
                         .child(self.render_wide_top_chrome(&current_theme, pulse, window, cx))
                         .child(self.render_wide_scroll(&current_theme, pulse, window, cx)),
                 )
@@ -5012,8 +5003,9 @@ impl Render for WaldoGuiView {
         };
 
         let modal_layer = self.render_active_modal_layer(&current_theme, wide, inner_corners, cx);
-        let shell_bg = if cfg!(target_os = "windows") && wide {
-            nav_bg
+        // Avoid double-painting `canvas_bg` behind `render_sidebar` + wide content pane when frosted blur is active.
+        let shell_bg = if wide && blur_enabled {
+            Color::TRANSPARENT
         } else {
             canvas_bg
         };

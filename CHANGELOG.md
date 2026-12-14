@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.3 - 2026-12-14
+
+### Independent HTTP & Stdio MCP Switches & Resident Loopback Bridge
+- Split `server.mcp_enabled` into two independent switches — **`server.mcp_http_enabled`** (`HTTP MCP`) and **`server.mcp_stdio_enabled`** (`Stdio MCP`) — with automatic TOML migration from legacy `mcp_enabled` + `transport`, controllable independently across GPUI **Overview**, **Nodes** (local and paired remote peers via `SetMcpHttpEnabled` / `SetMcpStdioEnabled`, with wire fallback to `SetMcpEnabled` for `v0.2.2` peers), **Settings**, and CLI (`waldo stdio`, `waldo serve --http-mcp/--no-http-mcp --stdio-mcp/--no-stdio-mcp`).
+- Enabled concurrent local Stdio access alongside a running desktop or headless daemon without single-instance `.waldo.lock` or TCP port conflicts: `waldo stdio` (`waldo serve --transport stdio`) bridges JSON-RPC over authenticated loopback `/cluster/local-admin/stdio-mcp` when a local daemon is listening (enforcing live `mcp_stdio_enabled` toggles and multi-node mesh routing immediately), and falls back to an in-process `McpDispatcher` with `waldo.toml` mtime hot-reload when running standalone.
+
+### Unified Custom Window Chrome & Compositor-Verified Gaussian Backdrop Blur
+- Unified **Windows** and **Linux** on frameless custom `perch-ui` Minimize / Maximize-Restore / Close window controls (`appears_transparent: true`, preserving Windows 11 `HTMAXBUTTON` Snap Layouts flyout and `DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND`), while keeping native AppKit Traffic Lights on **macOS**.
+- Added live OS-composited **Background Gaussian Blur** (`PersistedUiState.window_blur` in Settings -> `[ui]`, with `WALDO_WINDOW_BLUR=1|0` environment override) across macOS (`NSVisualEffectView`), Windows (DirectComposition `DXGI_ALPHA_MODE_PREMULTIPLIED` + DWM Acrylic), and Linux Wayland (24-byte `wl_registry` wire probe for `org_kde_kwin_blur_manager` + GNOME Shell `blur-my-shell@aunetx` active whitelist check for `io.waldo.mcp`).
+- Added automatic solid-surface fallback on compositors lacking native backdrop blur (such as stock GNOME Mutter or uncomposited X11), preventing windows from degrading into unblurred plain transparency while supporting one-click live re-detection in Settings.
+
 ## 0.2.2 - 2026-12-13
 
 ### Symmetric Peer Mesh Workbench & Unified Peer Directory
