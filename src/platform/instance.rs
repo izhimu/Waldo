@@ -2,7 +2,7 @@
 
 use crate::config::generate_random_secret;
 use crate::platform::fs::write_private_file;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
 pub fn instance_lock_path_for_config(config_path: &Path) -> PathBuf {
@@ -181,7 +181,7 @@ impl InstanceLock {
                 let pid_hint = read_instance_lock_pid(config_path)
                     .map(|pid| format!(" (PID {pid})"))
                     .unwrap_or_default();
-                bail!(
+                anyhow::bail!(
                     "Another Waldo HTTP/GUI instance{pid_hint} is already running for {} (stop existing `waldo serve` or desktop instance first; lock: {})",
                     config_path.display(),
                     lock_path.display()

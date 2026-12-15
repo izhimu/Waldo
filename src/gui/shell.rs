@@ -6,10 +6,8 @@ use crate::gui::APP_ID;
 use crate::gui::{MACOS_TRAFFIC_LIGHT_POS, Theme};
 #[cfg(target_os = "linux")]
 use crate::platform::paths::user_home_dir;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(all(unix, any(target_os = "linux", test)))]
 use std::path::PathBuf;
-#[cfg(target_os = "linux")]
-use std::time::{Duration, Instant};
 use gpui::{TitlebarOptions, WindowBackgroundAppearance, point, px};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -146,6 +144,7 @@ fn parse_wayland_registry_global_interface(payload: &[u8]) -> Option<&str> {
 fn wayland_socket_advertises_global(socket_path: &std::path::Path, target_interface: &str) -> bool {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
 
     let Ok(mut stream) = UnixStream::connect(socket_path) else {
         return false;
