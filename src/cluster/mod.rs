@@ -279,11 +279,17 @@ pub struct ManagedWorkerNodeSnapshot {
     pub os: String,
     pub arch: String,
     pub version: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pubkey_b64: String,
     pub pubkey_fp: String,
     pub rtt_ms: Option<u64>,
     pub max_ceiling: SecurityMode,
     #[serde(default)]
     pub is_manager: bool,
+    #[serde(default)]
+    pub accept_workers: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tunnel_urls: Vec<String>,
     pub paired_at: DateTime<Utc>,
     pub last_seen: Option<DateTime<Utc>>,
     pub workspaces: Vec<RemoteWorkspaceInfo>,
@@ -315,6 +321,8 @@ pub struct UpstreamGatewaySnapshot {
     pub url: String,
     pub gateway_pubkey_fp: String,
     pub expose_workspaces: Vec<String>,
+    #[serde(default)]
+    pub auto_mesh: bool,
     pub enabled: bool,
     pub phase: UpstreamPhase,
     pub rtt_ms: Option<u64>,
@@ -436,6 +444,10 @@ pub struct ClusterManager {
     oauth: RwLock<Option<OAuthService>>,
     oauth_bridge_gen: AtomicU64,
     mcp_auth_ready: AtomicBool,
+    inbound_tunnel_mounted: AtomicBool,
+    routing_config_dirty: AtomicBool,
+    inferred_public_url: RwLock<Option<String>>,
+    revoked_peer_pubkeys: RwLock<HashSet<String>>,
     config: RwLock<Config>,
     config_path: RwLock<Option<PathBuf>>,
     config_io_lock: Mutex<()>,
@@ -497,6 +509,10 @@ impl ClusterManager {
             oauth: RwLock::new(None),
             oauth_bridge_gen: AtomicU64::new(0),
             mcp_auth_ready: AtomicBool::new(true),
+            inbound_tunnel_mounted: AtomicBool::new(false),
+            routing_config_dirty: AtomicBool::new(false),
+            inferred_public_url: RwLock::new(None),
+            revoked_peer_pubkeys: RwLock::new(HashSet::new()),
             config: RwLock::new(cfg_copy),
             config_path: RwLock::new(None),
             config_io_lock: Mutex::new(()),
@@ -667,6 +683,142 @@ impl ClusterManager {
             .clone()
     }
 
+    pub fn set_revoked_peer_pubkeys(&self, keys: &[String]) {
+        let mut guard = self
+            .revoked_peer_pubkeys
+            .write()
+            .expect("revoked peer pubkeys lock");
+        guard.clear();
+        for k in keys {
+            let trimmed = k.trim();
+            if !trimmed.is_empty() {
+                guard.insert(trimmed.to_string());
+            }
+        }
+    }
+
+    pub fn export_revoked_peer_pubkeys(&self) -> Vec<String> {
+        let guard = self
+            .revoked_peer_pubkeys
+            .read()
+            .expect("revoked peer pubkeys lock");
+        let mut list: Vec<String> = guard.iter().cloned().collect();
+        list.sort();
+        list
+    }
+
+    pub fn set_inbound_tunnel_mounted(&self, mounted: bool) {
+        let prev = self.inbound_tunnel_mounted.swap(mounted, Ordering::Relaxed);
+        if prev != mounted {
+            self.push_management_sync_to_managers();
+            self.notify_changed();
+        }
+    }
+
+    pub fn record_verified_public_url(&self, raw_url: &str) {
+        let Ok(parsed) = Url::parse(raw_url.trim()) else {
+            return;
+        };
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return;
+        }
+        let Some(host) = parsed.host_str() else {
+            return;
+        };
+        let clean_host = host.trim_start_matches('[').trim_end_matches(']');
+        if clean_host.is_empty()
+            || clean_host.eq_ignore_ascii_case("localhost")
+            || clean_host
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
+        {
+            return;
+        }
+        let authority = match parsed.port() {
+            Some(port) => format!("{}://{}:{}", parsed.scheme(), host, port),
+            None => format!("{}://{}", parsed.scheme(), host),
+        };
+        let changed = {
+            let mut guard = self
+                .inferred_public_url
+                .write()
+                .expect("inferred public url lock");
+            if guard.as_deref() == Some(authority.as_str()) {
+                false
+            } else {
+                *guard = Some(authority);
+                true
+            }
+        };
+        if changed {
+            self.push_management_sync_to_managers();
+            self.notify_changed();
+        }
+    }
+
+    /// Advertised WebSocket `/cluster/tunnel` endpoints where other mesh peers can dial this node.
+    pub fn local_advertised_tunnel_urls(&self, include_loopback: bool) -> Vec<String> {
+        if !self.inbound_tunnel_mounted.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let cfg = self.config.read().expect("cluster config lock");
+        if !cfg.cluster.enabled || !cfg.cluster.accept_workers {
+            return Vec::new();
+        }
+        let split_cluster_bind = cfg
+            .cluster
+            .cluster_bind
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty() && *b != cfg.server.bind.trim());
+
+        let mut urls: Vec<String> = Vec::new();
+        let mut push_unique = |raw: &str| {
+            let norm = normalize_tunnel_ws_url(raw);
+            if !include_loopback && is_loopback_ws_url(&norm) {
+                return;
+            }
+            if !urls.iter().any(|u| u.eq_ignore_ascii_case(&norm)) {
+                urls.push(norm);
+            }
+        };
+
+        if let Some(c_bind) = split_cluster_bind {
+            for u in collect_bind_tunnel_urls(c_bind, include_loopback) {
+                push_unique(&u);
+            }
+            return urls;
+        }
+
+        if let Some(ref pub_url) = cfg.oauth.public_url {
+            let trimmed = pub_url.trim().trim_end_matches('/');
+            if !trimmed.is_empty() {
+                push_unique(trimmed);
+            }
+        } else {
+            let oauth_eff = self
+                .oauth
+                .read()
+                .expect("cluster oauth lock")
+                .as_ref()
+                .and_then(OAuthService::effective_public_url);
+            if let Some(ref eff) = oauth_eff {
+                push_unique(eff);
+            } else if let Some(ref inf) = *self
+                .inferred_public_url
+                .read()
+                .expect("inferred public url lock")
+            {
+                push_unique(inf);
+            }
+        }
+
+        for u in collect_bind_tunnel_urls(&cfg.server.bind, include_loopback) {
+            push_unique(&u);
+        }
+        urls
+    }
+
     pub fn save_config_to_disk(&self, cfg: &Config) -> Result<()> {
         if let Some(path) = self.config_path.read().expect("config path lock").clone() {
             let _io_guard = self.config_io_lock.lock().expect("cluster config io lock");
@@ -678,12 +830,14 @@ impl ClusterManager {
     /// Synchronize live `worker_ceilings` and `upstreams` into `self.config` and persist to disk
     /// atomically under `config_io_lock` without clobbering concurrent remote config updates.
     pub fn persist_live_cluster_routing(&self) -> bool {
+        let dirty_flag = self.routing_config_dirty.swap(false, Ordering::AcqRel);
         let next_ceilings = self.export_worker_ceilings();
         let next_upstreams = self.export_upstreams();
         let _io_guard = self.config_io_lock.lock().expect("cluster config io lock");
         let maybe_to_save = {
             let mut cfg = self.config.write().expect("cluster config lock");
-            if cfg.cluster.worker_ceilings != next_ceilings
+            if dirty_flag
+                || cfg.cluster.worker_ceilings != next_ceilings
                 || cfg.cluster.upstreams != next_upstreams
             {
                 cfg.cluster.worker_ceilings = next_ceilings;
@@ -1621,20 +1775,61 @@ impl ClusterManager {
 
     /// Immediately revoke trust for a worker node, send an encrypted `Revoke` frame, and tear down its tunnel.
     pub fn revoke_worker(&self, node_id: &str) -> bool {
-        let removed_trust = self
+        let removed_worker = self
             .trusted_workers
             .write()
             .expect("trusted workers lock")
-            .remove(node_id)
-            .is_some();
-        if let Ok(mut cfg) = self.config.write() {
-            cfg.cluster.worker_ceilings.remove(node_id);
+            .remove(node_id);
+        let removed_trust = removed_worker.is_some();
+        let revoked_pubkey = removed_worker
+            .as_ref()
+            .map(|w| w.pubkey_b64.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        if let Some(ref pk) = revoked_pubkey {
+            self.revoked_peer_pubkeys
+                .write()
+                .expect("revoked peer pubkeys lock")
+                .insert(pk.clone());
         }
+
+        let mut removed_up_ids: Vec<String> = Vec::new();
+        if let Ok(mut cfg) = self.config.write() {
+            if cfg.cluster.worker_ceilings.remove(node_id).is_some() {
+                self.routing_config_dirty.store(true, Ordering::Release);
+            }
+            if let Some(ref pk) = revoked_pubkey {
+                cfg.cluster.upstreams.retain(|u| {
+                    if u.gateway_pubkey_b64 == *pk {
+                        removed_up_ids.push(u.id.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if !removed_up_ids.is_empty() {
+                    self.routing_config_dirty.store(true, Ordering::Release);
+                }
+            }
+        }
+        for uid in &removed_up_ids {
+            if let Ok(mut tasks) = self.upstream_tasks.lock()
+                && let Some(mut entry) = tasks.remove(uid)
+                && let Some(tx) = entry.abort_tx.take()
+            {
+                let _ = tx.send(());
+            }
+            if let Ok(mut st) = self.upstream_statuses.write() {
+                st.remove(uid);
+            }
+            self.clear_upstream_admin_state(uid);
+        }
+
         self.last_known_workspaces
             .write()
             .expect("last workspaces lock")
             .remove(node_id);
-        if let Some(conn) = self
+        let closed_conn = if let Some(conn) = self
             .connected_workers
             .write()
             .expect("connected workers lock")
@@ -1644,15 +1839,28 @@ impl ClusterManager {
             let _ = conn.frame_tx.try_send(TunnelFrame::Revoke {
                 reason: "Trust revoked by Gateway administrator".to_string(),
             });
+            true
+        } else {
+            false
+        };
+
+        if let Some(pk) = revoked_pubkey
+            && self
+                .config
+                .read()
+                .expect("cluster config lock")
+                .cluster
+                .management_enabled
+        {
+            self.forward_mesh_peer_revoke("", &[], pk, node_id.to_string());
+        }
+
+        if closed_conn || removed_trust || !removed_up_ids.is_empty() {
             self.push_management_sync_to_managers();
             self.notify_changed();
             return true;
         }
-        if removed_trust {
-            self.push_management_sync_to_managers();
-            self.notify_changed();
-        }
-        removed_trust
+        false
     }
 
     /// Register and connect to a new upstream Gateway using a `waldo://join/...` ticket URI.
@@ -1668,6 +1876,11 @@ impl ClusterManager {
         }
         let gw_pub = crypto::decode_fixed_32_b64(&ticket.gw_pubkey_b64, "Gateway Ed25519 key")?;
         let verified_fp = compute_pubkey_fingerprint(&gw_pub);
+
+        self.revoked_peer_pubkeys
+            .write()
+            .expect("revoked peer pubkeys lock")
+            .remove(ticket.gw_pubkey_b64.trim());
 
         let alias = custom_alias
             .map(str::trim)
@@ -1687,6 +1900,7 @@ impl ClusterManager {
                     existing.gateway_pubkey_fp = verified_fp;
                     existing.enrollment_token = Some(ticket.token);
                     existing.expose_workspaces = expose_workspaces;
+                    existing.auto_mesh = false;
                     existing.enabled = true;
                     existing.clone()
                 } else {
@@ -1697,16 +1911,19 @@ impl ClusterManager {
                         id,
                         alias,
                         url: ticket.gw_url,
+                        fallback_urls: Vec::new(),
                         gateway_pubkey_b64: ticket.gw_pubkey_b64,
                         gateway_pubkey_fp: verified_fp,
                         enrollment_token: Some(ticket.token),
                         expose_workspaces,
+                        auto_mesh: false,
                         enabled: true,
                     };
                     cfg.cluster.upstreams.push(created.clone());
                     created
                 }
             };
+        self.routing_config_dirty.store(true, Ordering::Release);
 
         // Reset any prior terminal halt for this upstream ID before syncing connectors
         if let Ok(mut tasks) = self.upstream_tasks.lock()
@@ -1730,13 +1947,31 @@ impl ClusterManager {
     }
 
     pub fn remove_upstream(self: &Arc<Self>, upstream_id: &str) -> bool {
+        let mut removed_pubkeys: Vec<String> = Vec::new();
         let removed = {
             let mut cfg = self.config.write().expect("cluster config lock");
             let before = cfg.cluster.upstreams.len();
-            cfg.cluster.upstreams.retain(|u| u.id != upstream_id);
+            cfg.cluster.upstreams.retain(|u| {
+                if u.id == upstream_id {
+                    let pk = u.gateway_pubkey_b64.trim();
+                    if !pk.is_empty() {
+                        removed_pubkeys.push(pk.to_string());
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
             cfg.cluster.upstreams.len() != before
         };
         if removed {
+            self.routing_config_dirty.store(true, Ordering::Release);
+            for pk in &removed_pubkeys {
+                self.revoked_peer_pubkeys
+                    .write()
+                    .expect("revoked peer pubkeys lock")
+                    .insert(pk.clone());
+            }
             if let Ok(mut tasks) = self.upstream_tasks.lock()
                 && let Some(mut entry) = tasks.remove(upstream_id)
                 && let Some(tx) = entry.abort_tx.take()
@@ -1746,6 +1981,46 @@ impl ClusterManager {
             if let Ok(mut st) = self.upstream_statuses.write() {
                 st.remove(upstream_id);
             }
+            self.clear_upstream_admin_state(upstream_id);
+
+            // Also revoke any symmetric inbound trust for the same peer public key
+            let matching_worker_ids: Vec<String> = self
+                .trusted_workers
+                .read()
+                .expect("trusted workers lock")
+                .values()
+                .filter(|w| removed_pubkeys.contains(&w.pubkey_b64))
+                .map(|w| w.node_id.clone())
+                .collect();
+            for wid in &matching_worker_ids {
+                self.trusted_workers
+                    .write()
+                    .expect("trusted workers lock")
+                    .remove(wid);
+                if let Some(conn) = self
+                    .connected_workers
+                    .write()
+                    .expect("connected workers lock")
+                    .remove(wid)
+                {
+                    conn.in_flight.lock().expect("in_flight lock").clear();
+                    let _ = conn.frame_tx.try_send(TunnelFrame::Revoke {
+                        reason: "Peer removed by administrator".to_string(),
+                    });
+                }
+            }
+            if self
+                .config
+                .read()
+                .expect("cluster config lock")
+                .cluster
+                .management_enabled
+            {
+                for pk in removed_pubkeys {
+                    self.forward_mesh_peer_revoke("", &[], pk, upstream_id.to_string());
+                }
+            }
+            self.push_management_sync_to_managers();
             self.notify_changed();
         }
         removed
@@ -1858,10 +2133,79 @@ impl ClusterManager {
             .last_known_workspaces
             .read()
             .expect("last workspaces lock");
+        let hub_states = self
+            .remote_hub_states
+            .read()
+            .expect("remote hub states lock");
+        let upstreams_cfg = self
+            .config
+            .read()
+            .expect("cluster config lock")
+            .cluster
+            .upstreams
+            .clone();
 
         let mut workers = Vec::with_capacity(trusted_map.len());
         for tw in trusted_map.values() {
+            let matched_hub = hub_states.get(&tw.node_id).or_else(|| {
+                hub_states.values().find(|h| {
+                    (!tw.pubkey_b64.is_empty() && h.hub_pubkey_b64 == tw.pubkey_b64)
+                        || (!tw.pubkey_fp.is_empty()
+                            && h.hub_pubkey_fp.eq_ignore_ascii_case(&tw.pubkey_fp))
+                })
+            });
+            let mut accept_workers = matched_hub.is_some_and(|h| h.accept_workers);
+            let mut tunnel_urls: Vec<String> = Vec::new();
+            let mut push_url = |raw: &str| {
+                if raw.trim().is_empty() {
+                    return;
+                }
+                let norm = normalize_tunnel_ws_url(raw);
+                if !tunnel_urls.iter().any(|u| u.eq_ignore_ascii_case(&norm)) {
+                    tunnel_urls.push(norm);
+                }
+            };
+            if let Some(hub) = matched_hub {
+                for u in &hub.hub_tunnel_urls {
+                    push_url(u);
+                }
+            }
+            for up in upstreams_cfg
+                .iter()
+                .filter(|u| !tw.pubkey_b64.is_empty() && u.gateway_pubkey_b64 == tw.pubkey_b64)
+            {
+                accept_workers = true;
+                push_url(&up.url);
+                for fb in &up.fallback_urls {
+                    push_url(fb);
+                }
+            }
+
             if let Some(conn) = connected_map.get(&tw.node_id) {
+                if accept_workers && let Ok(peer_sa) = conn.remote_addr.parse::<SocketAddr>() {
+                    let peer_ip = canonical_ip(peer_sa.ip());
+                    if !peer_ip.is_loopback() && !peer_ip.is_unspecified() {
+                        let non_loopback_ports: Vec<u16> = matched_hub
+                            .map(|h| {
+                                h.hub_tunnel_urls
+                                    .iter()
+                                    .filter(|u| !is_loopback_ws_url(u))
+                                    .filter_map(|u| Url::parse(u).ok())
+                                    .filter(|u| u.scheme() == "ws")
+                                    .filter_map(|u| u.port())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        for port in non_loopback_ports {
+                            let host_fmt = if peer_ip.is_ipv6() {
+                                format!("[{peer_ip}]")
+                            } else {
+                                peer_ip.to_string()
+                            };
+                            push_url(&format!("ws://{host_fmt}:{port}/cluster/tunnel"));
+                        }
+                    }
+                }
                 let ws_list = conn.workspaces.read().expect("worker ws lock").clone();
                 let raw_rtt = conn.rtt_ms.load(Ordering::Relaxed);
                 let rtt_opt = (raw_rtt != RTT_UNMEASURED).then_some(raw_rtt);
@@ -1873,10 +2217,13 @@ impl ClusterManager {
                     os: tw.os.clone(),
                     arch: tw.arch.clone(),
                     version: conn.version.clone(),
+                    pubkey_b64: tw.pubkey_b64.clone(),
                     pubkey_fp: tw.pubkey_fp.clone(),
                     rtt_ms: rtt_opt,
                     max_ceiling: tw.max_ceiling,
                     is_manager: tw.is_manager,
+                    accept_workers,
+                    tunnel_urls,
                     paired_at: tw.paired_at,
                     last_seen: Some(Utc::now()),
                     workspaces: ws_list,
@@ -1894,10 +2241,13 @@ impl ClusterManager {
                     os: tw.os.clone(),
                     arch: tw.arch.clone(),
                     version: "-".to_string(),
+                    pubkey_b64: tw.pubkey_b64.clone(),
                     pubkey_fp: tw.pubkey_fp.clone(),
                     rtt_ms: None,
                     max_ceiling: tw.max_ceiling,
                     is_manager: tw.is_manager,
+                    accept_workers,
+                    tunnel_urls,
                     paired_at: tw.paired_at,
                     last_seen,
                     workspaces: cached_ws,
@@ -1915,29 +2265,113 @@ impl ClusterManager {
     /// Workspaces reachable through direct tunnels and synchronized peer directories.
     pub fn mcp_workers_snapshot(&self) -> Vec<ManagedWorkerNodeSnapshot> {
         let mut workers = self.workers_snapshot();
-        let mut seen: HashSet<String> = workers.iter().map(|w| w.node_id.clone()).collect();
-        let (local_node_id, local_pubkey_fp, configured_ceilings) = {
+        let (local_node_id, local_pubkey_b64, local_pubkey_fp, configured_ceilings, upstreams_cfg) = {
             let cfg = self.config.read().expect("cluster config lock");
             (
                 cfg.cluster.node_id.clone(),
+                self.identity.pubkey_b64().to_string(),
                 self.identity.fingerprint().to_string(),
                 cfg.cluster.worker_ceilings.clone(),
+                cfg.cluster.upstreams.clone(),
             )
         };
+        let revoked = self
+            .revoked_peer_pubkeys
+            .read()
+            .expect("revoked peer pubkeys lock")
+            .clone();
+        let up_statuses = self
+            .upstream_statuses
+            .read()
+            .expect("upstream statuses lock")
+            .clone();
         let states = self
             .remote_hub_states
             .read()
             .expect("remote hub states lock");
-        for hub in states.values() {
-            if hub.hub_node_id != local_node_id
-                && hub.hub_pubkey_fp != local_pubkey_fp
-                && !seen.contains(&hub.hub_node_id)
-            {
-                let max_ceiling = configured_ceilings
-                    .get(&hub.hub_node_id)
-                    .copied()
-                    .unwrap_or(SecurityMode::Full);
-                seen.insert(hub.hub_node_id.clone());
+
+        let is_self = |nid: &str, pk_b64: &str, fp: &str| -> bool {
+            (!nid.is_empty() && nid.eq_ignore_ascii_case(&local_node_id))
+                || (!pk_b64.is_empty() && pk_b64 == local_pubkey_b64)
+                || (!fp.is_empty() && fp.eq_ignore_ascii_case(&local_pubkey_fp))
+        };
+
+        let mut sorted_routes: Vec<(&String, &RemoteHubManagementSnapshot)> =
+            states.iter().collect();
+        sorted_routes.sort_by_key(|(rid, _)| *rid);
+
+        // Pass 1: Direct outbound hubs in `remote_hub_states` (active 1-hop peer tunnels)
+        for (route_id, hub) in &sorted_routes {
+            let up_cfg = upstreams_cfg.iter().find(|u| u.id == **route_id);
+            let hub_pk_b64 = if !hub.hub_pubkey_b64.is_empty() {
+                hub.hub_pubkey_b64.clone()
+            } else {
+                up_cfg
+                    .map(|u| u.gateway_pubkey_b64.clone())
+                    .unwrap_or_default()
+            };
+            if is_self(&hub.hub_node_id, &hub_pk_b64, &hub.hub_pubkey_fp) {
+                continue;
+            }
+            if !hub_pk_b64.is_empty() && revoked.contains(&hub_pk_b64) {
+                continue;
+            }
+            let mut hub_urls = hub.hub_tunnel_urls.clone();
+            if let Some(up) = up_cfg {
+                let norm = normalize_tunnel_ws_url(&up.url);
+                if !up.url.trim().is_empty()
+                    && !hub_urls.iter().any(|u| u.eq_ignore_ascii_case(&norm))
+                {
+                    hub_urls.push(norm);
+                }
+                for fb in &up.fallback_urls {
+                    let fb_norm = normalize_tunnel_ws_url(fb);
+                    if !fb.trim().is_empty()
+                        && !hub_urls.iter().any(|u| u.eq_ignore_ascii_case(&fb_norm))
+                    {
+                        hub_urls.push(fb_norm);
+                    }
+                }
+            }
+            let route_rtt = up_statuses.get(*route_id).and_then(|(_, rtt)| *rtt);
+            let max_ceiling = configured_ceilings
+                .get(&hub.hub_node_id)
+                .copied()
+                .unwrap_or(SecurityMode::Full);
+
+            if let Some(existing) = workers.iter_mut().find(|w| {
+                (!hub_pk_b64.is_empty() && !w.pubkey_b64.is_empty() && w.pubkey_b64 == hub_pk_b64)
+                    || (!hub.hub_pubkey_fp.is_empty()
+                        && w.pubkey_fp.eq_ignore_ascii_case(&hub.hub_pubkey_fp))
+                    || w.node_id.eq_ignore_ascii_case(&hub.hub_node_id)
+            }) {
+                if existing.pubkey_b64.is_empty() && !hub_pk_b64.is_empty() {
+                    existing.pubkey_b64 = hub_pk_b64;
+                }
+                existing.accept_workers |= hub.accept_workers || up_cfg.is_some();
+                for u in hub_urls {
+                    if !existing
+                        .tunnel_urls
+                        .iter()
+                        .any(|x| x.eq_ignore_ascii_case(&u))
+                    {
+                        existing.tunnel_urls.push(u);
+                    }
+                }
+                if !existing.online {
+                    existing.online = true;
+                    existing.rtt_ms = route_rtt;
+                    existing.last_seen = Some(Utc::now());
+                    existing.workspaces = hub.local_workspaces.clone();
+                } else if existing.rtt_ms.is_none() {
+                    existing.rtt_ms = route_rtt;
+                }
+                if (existing.os.is_empty() || existing.os == "unknown")
+                    && let Some(ws0) = hub.local_workspaces.first()
+                {
+                    existing.os = ws0.os.clone();
+                }
+            } else {
                 workers.push(ManagedWorkerNodeSnapshot {
                     node_id: hub.hub_node_id.clone(),
                     alias: hub.hub_alias.clone(),
@@ -1950,20 +2384,27 @@ impl ClusterManager {
                         .unwrap_or_else(|| "unknown".to_string()),
                     arch: "unknown".to_string(),
                     version: "unknown".to_string(),
+                    pubkey_b64: hub_pk_b64,
                     pubkey_fp: hub.hub_pubkey_fp.clone(),
-                    rtt_ms: None,
+                    rtt_ms: route_rtt,
                     max_ceiling,
                     is_manager: false,
+                    accept_workers: hub.accept_workers || up_cfg.is_some(),
+                    tunnel_urls: hub_urls,
                     paired_at: Utc::now(),
                     last_seen: Some(Utc::now()),
                     workspaces: hub.local_workspaces.clone(),
                 });
             }
+        }
+
+        // Pass 2: Transitive peers advertised in connected hubs' Peer Directories (PEX)
+        for (_, hub) in &sorted_routes {
             for peer in &hub.peers {
-                if peer.node_id == local_node_id
-                    || peer.pubkey_fp == local_pubkey_fp
-                    || seen.contains(&peer.node_id)
-                {
+                if is_self(&peer.node_id, &peer.pubkey_b64, &peer.pubkey_fp) {
+                    continue;
+                }
+                if !peer.pubkey_b64.is_empty() && revoked.contains(&peer.pubkey_b64) {
                     continue;
                 }
                 let max_ceiling = configured_ceilings
@@ -1971,23 +2412,78 @@ impl ClusterManager {
                     .copied()
                     .map(|c| c.min(peer.max_ceiling))
                     .unwrap_or(peer.max_ceiling);
-                seen.insert(peer.node_id.clone());
-                workers.push(ManagedWorkerNodeSnapshot {
-                    node_id: peer.node_id.clone(),
-                    alias: peer.alias.clone(),
-                    online: peer.online,
-                    remote_addr: peer.remote_addr.clone(),
-                    os: peer.os.clone(),
-                    arch: peer.arch.clone(),
-                    version: peer.version.clone(),
-                    pubkey_fp: peer.pubkey_fp.clone(),
-                    rtt_ms: peer.rtt_ms,
-                    max_ceiling,
-                    is_manager: peer.is_manager,
-                    paired_at: Utc::now(),
-                    last_seen: peer.online.then(Utc::now),
-                    workspaces: peer.workspaces.clone(),
-                });
+
+                if let Some(existing) = workers.iter_mut().find(|w| {
+                    (!peer.pubkey_b64.is_empty()
+                        && !w.pubkey_b64.is_empty()
+                        && w.pubkey_b64 == peer.pubkey_b64)
+                        || (!peer.pubkey_fp.is_empty()
+                            && w.pubkey_fp.eq_ignore_ascii_case(&peer.pubkey_fp))
+                        || w.node_id.eq_ignore_ascii_case(&peer.node_id)
+                }) {
+                    if existing.pubkey_b64.is_empty() && !peer.pubkey_b64.is_empty() {
+                        existing.pubkey_b64 = peer.pubkey_b64.clone();
+                    }
+                    if (existing.os.is_empty() || existing.os == "unknown")
+                        && !peer.os.is_empty()
+                        && peer.os != "unknown"
+                    {
+                        existing.os = peer.os.clone();
+                    }
+                    if (existing.arch.is_empty() || existing.arch == "unknown")
+                        && !peer.arch.is_empty()
+                        && peer.arch != "unknown"
+                    {
+                        existing.arch = peer.arch.clone();
+                    }
+                    if (existing.version.is_empty()
+                        || existing.version == "unknown"
+                        || existing.version == "-")
+                        && !peer.version.is_empty()
+                        && peer.version != "unknown"
+                    {
+                        existing.version = peer.version.clone();
+                    }
+                    existing.accept_workers |= peer.accept_workers;
+                    for u in &peer.tunnel_urls {
+                        let norm = normalize_tunnel_ws_url(u);
+                        if !u.trim().is_empty()
+                            && !existing
+                                .tunnel_urls
+                                .iter()
+                                .any(|x| x.eq_ignore_ascii_case(&norm))
+                        {
+                            existing.tunnel_urls.push(norm);
+                        }
+                    }
+                    if !existing.online && peer.online {
+                        existing.online = true;
+                        existing.rtt_ms = peer.rtt_ms;
+                        existing.max_ceiling = existing.max_ceiling.min(max_ceiling);
+                        existing.last_seen = Some(Utc::now());
+                        existing.workspaces = peer.workspaces.clone();
+                    }
+                } else {
+                    workers.push(ManagedWorkerNodeSnapshot {
+                        node_id: peer.node_id.clone(),
+                        alias: peer.alias.clone(),
+                        online: peer.online,
+                        remote_addr: peer.remote_addr.clone(),
+                        os: peer.os.clone(),
+                        arch: peer.arch.clone(),
+                        version: peer.version.clone(),
+                        pubkey_b64: peer.pubkey_b64.clone(),
+                        pubkey_fp: peer.pubkey_fp.clone(),
+                        rtt_ms: peer.rtt_ms,
+                        max_ceiling,
+                        is_manager: peer.is_manager,
+                        accept_workers: peer.accept_workers,
+                        tunnel_urls: peer.tunnel_urls.clone(),
+                        paired_at: Utc::now(),
+                        last_seen: peer.online.then(Utc::now),
+                        workspaces: peer.workspaces.clone(),
+                    });
+                }
             }
         }
         workers.sort_by(|a, b| {
@@ -2091,6 +2587,7 @@ impl ClusterManager {
                     url: u.url.clone(),
                     gateway_pubkey_fp: fp,
                     expose_workspaces: u.expose_workspaces.clone(),
+                    auto_mesh: u.auto_mesh,
                     enabled: u.enabled,
                     phase,
                     rtt_ms,
@@ -2226,6 +2723,8 @@ impl ClusterManager {
             )
         };
         let active_invite = self.active_invite_snapshot(now_inst);
+        let hub_tunnel_urls = self.local_advertised_tunnel_urls(true);
+        let accept_workers = !hub_tunnel_urls.is_empty();
         let peers = self
             .mcp_workers_snapshot()
             .into_iter()
@@ -2237,10 +2736,13 @@ impl ClusterManager {
                 os: w.os,
                 arch: w.arch,
                 version: w.version,
+                pubkey_b64: w.pubkey_b64,
                 pubkey_fp: w.pubkey_fp,
                 rtt_ms: w.rtt_ms,
                 max_ceiling: w.max_ceiling,
                 is_manager: w.is_manager,
+                accept_workers: w.accept_workers,
+                tunnel_urls: w.tunnel_urls,
                 workspaces: w.workspaces,
             })
             .collect();
@@ -2319,7 +2821,10 @@ impl ClusterManager {
             upstream_id: String::new(),
             hub_node_id,
             hub_alias,
+            hub_pubkey_b64: self.identity.pubkey_b64().to_string(),
             hub_pubkey_fp: self.identity.fingerprint().to_string(),
+            accept_workers,
+            hub_tunnel_urls,
             mcp_enabled: mcp_http_enabled,
             mcp_http_enabled: Some(mcp_http_enabled),
             mcp_stdio_enabled: Some(mcp_stdio_enabled),
@@ -2871,6 +3376,15 @@ impl ClusterManager {
                     Err(err) => mk_resp(false, err.to_string(), None, None),
                 }
             }
+            RemoteAdminAction::SyncMeshPeerRevoke {
+                pubkey_b64,
+                node_id,
+                visited_nodes,
+            } => {
+                let msg = self.apply_local_mesh_peer_revoke(&pubkey_b64, &node_id);
+                self.forward_mesh_peer_revoke(manager_node_id, &visited_nodes, pubkey_b64, node_id);
+                mk_resp(true, msg, None, None)
+            }
         }
     }
 
@@ -3379,10 +3893,17 @@ impl ClusterManager {
             let guard = self.connected_workers.read().expect("connected lock");
             guard
                 .get(node_id)
-                .filter(|_| exclude_route != Some(node_id))
-                .map(|conn| {
+                .map(|conn| (node_id, conn))
+                .or_else(|| {
+                    guard
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(node_id))
+                        .map(|(k, conn)| (k.as_str(), conn))
+                })
+                .filter(|(matched_id, _)| exclude_route != Some(*matched_id))
+                .map(|(matched_id, conn)| {
                     (
-                        node_id.to_string(),
+                        matched_id.to_string(),
                         conn.frame_tx.clone(),
                         conn.in_flight.clone(),
                         conn.rtt_ms.load(Ordering::Relaxed),
@@ -3400,13 +3921,22 @@ impl ClusterManager {
                 .iter()
                 .filter(|(route_id, hub)| {
                     exclude_route != Some(route_id.as_str())
-                        && !visited_node_ids.iter().any(|id| id == &hub.hub_node_id)
+                        && !visited_node_ids
+                            .iter()
+                            .any(|id| id.eq_ignore_ascii_case(&hub.hub_node_id))
                         && (hub.hub_node_id.eq_ignore_ascii_case(node_id)
                             || hub.peers.iter().any(|peer| {
                                 peer.online && peer.node_id.eq_ignore_ascii_case(node_id)
                             }))
                 })
-                .min_by_key(|(route_id, _)| *route_id)
+                .min_by_key(|(route_id, hub)| {
+                    let hop_rank = if hub.hub_node_id.eq_ignore_ascii_case(node_id) {
+                        0u8
+                    } else {
+                        1u8
+                    };
+                    (hop_rank, *route_id)
+                })
                 .map(|(route_id, _)| route_id.clone())
                 .ok_or_else(|| {
                     anyhow!("NODE_OFFLINE: Peer node '{node_id}' has no reachable tunnel route")
@@ -4240,12 +4770,17 @@ impl ClusterManager {
                     paired_at: Utc::now(),
                     is_manager: approved_is_manager,
                 };
+                self.revoked_peer_pubkeys
+                    .write()
+                    .expect("revoked peer pubkeys lock")
+                    .remove(hello.worker_pubkey_b64.trim());
                 trusted_guard.insert(assigned_id.clone(), rec.clone());
                 drop(trusted_guard);
                 if let Ok(mut cfg) = self.config.write() {
                     cfg.cluster
                         .worker_ceilings
                         .insert(assigned_id, approved_ceiling);
+                    self.routing_config_dirty.store(true, Ordering::Release);
                 }
                 rec
             }
@@ -4338,6 +4873,7 @@ impl ClusterManager {
         hb_ticker.tick().await;
         let mut ping_seq = 2u64;
         let mut last_inbound_at = Instant::now();
+        let mut last_pushed_mgmt_snapshot: Option<RemoteHubManagementSnapshot> = None;
 
         loop {
             tokio::select! {
@@ -4357,9 +4893,15 @@ impl ClusterManager {
                 }
                 Ok(()) = mgmt_sync_rx.changed() => {
                     let latest_opt = mgmt_sync_rx.borrow_and_update().clone();
-                    if let Some(arc_state) = latest_opt {
+                    if let Some(arc_state) = latest_opt
+                        && last_pushed_mgmt_snapshot
+                            .as_ref()
+                            .is_none_or(|prev| !mgmt_snapshot_semantically_eq(prev, &arc_state))
+                    {
+                        let snap_clone = (*arc_state).clone();
+                        last_pushed_mgmt_snapshot = Some(snap_clone.clone());
                         let frame = TunnelFrame::ManagementStateSync {
-                            state: Box::new((*arc_state).clone()),
+                            state: Box::new(snap_clone),
                         };
                         let plain = serde_json::to_vec(&frame)?;
                         let sealed = send_cipher.seal(&plain)?;
@@ -4516,6 +5058,256 @@ impl ClusterManager {
         Ok(())
     }
 
+    fn has_active_inbound_tunnel_from_pubkey(&self, pubkey_b64: &str) -> bool {
+        let pk = pubkey_b64.trim();
+        if pk.is_empty() {
+            return false;
+        }
+        let matching_ids: Vec<String> = self
+            .trusted_workers
+            .read()
+            .expect("trusted workers lock")
+            .values()
+            .filter(|w| w.pubkey_b64 == pk)
+            .map(|w| w.node_id.clone())
+            .collect();
+        if matching_ids.is_empty() {
+            return false;
+        }
+        let connected = self.connected_workers.read().expect("connected lock");
+        matching_ids.iter().any(|nid| connected.contains_key(nid))
+    }
+
+    fn is_route_loopback(&self, route_id: &str) -> bool {
+        if let Some(conn) = self
+            .connected_workers
+            .read()
+            .expect("connected lock")
+            .get(route_id)
+            && let Ok(sa) = conn.remote_addr.parse::<SocketAddr>()
+        {
+            return canonical_ip(sa.ip()).is_loopback();
+        }
+        self.config
+            .read()
+            .expect("cluster config lock")
+            .cluster
+            .upstreams
+            .iter()
+            .find(|u| u.id == route_id)
+            .is_some_and(|u| is_loopback_ws_url(&u.url))
+    }
+
+    fn promote_working_upstream_url(&self, upstream_id: &str, working_url: &str) {
+        let norm = normalize_tunnel_ws_url(working_url);
+        let mut changed = false;
+        if let Ok(mut cfg) = self.config.write()
+            && let Some(u) = cfg
+                .cluster
+                .upstreams
+                .iter_mut()
+                .find(|u| u.id == upstream_id)
+            && !normalize_tunnel_ws_url(&u.url).eq_ignore_ascii_case(&norm)
+        {
+            let prev = normalize_tunnel_ws_url(&u.url);
+            u.url = norm.clone();
+            u.fallback_urls.retain(|fb| {
+                let n = normalize_tunnel_ws_url(fb);
+                !n.eq_ignore_ascii_case(&norm) && !n.eq_ignore_ascii_case(&prev)
+            });
+            if !prev.is_empty() {
+                u.fallback_urls.insert(0, prev);
+            }
+            changed = true;
+        }
+        if changed {
+            self.routing_config_dirty.store(true, Ordering::Release);
+            self.notify_changed();
+        }
+    }
+
+    fn evict_bad_upstream_candidate_url(&self, upstream_id: &str, bad_url: &str) {
+        let norm_bad = normalize_tunnel_ws_url(bad_url);
+        let mut changed = false;
+        if let Ok(mut cfg) = self.config.write()
+            && let Some(u) = cfg
+                .cluster
+                .upstreams
+                .iter_mut()
+                .find(|u| u.id == upstream_id)
+        {
+            let before = u.fallback_urls.len();
+            u.fallback_urls
+                .retain(|fb| !normalize_tunnel_ws_url(fb).eq_ignore_ascii_case(&norm_bad));
+            if u.fallback_urls.len() != before {
+                changed = true;
+            }
+            if normalize_tunnel_ws_url(&u.url).eq_ignore_ascii_case(&norm_bad)
+                && !u.fallback_urls.is_empty()
+            {
+                u.url = u.fallback_urls.remove(0);
+                changed = true;
+            }
+        }
+        if changed {
+            self.routing_config_dirty.store(true, Ordering::Release);
+            self.notify_changed();
+        }
+    }
+
+    fn apply_local_mesh_peer_revoke(&self, pubkey_b64: &str, node_id_hint: &str) -> String {
+        let pk = pubkey_b64.trim();
+        if !pk.is_empty() && pk != self.identity.pubkey_b64() {
+            self.revoked_peer_pubkeys
+                .write()
+                .expect("revoked peer pubkeys lock")
+                .insert(pk.to_string());
+        }
+        let worker_ids: Vec<String> = self
+            .trusted_workers
+            .read()
+            .expect("trusted workers lock")
+            .values()
+            .filter(|w| {
+                (!pk.is_empty() && w.pubkey_b64 == pk)
+                    || (!node_id_hint.is_empty() && w.node_id.eq_ignore_ascii_case(node_id_hint))
+            })
+            .map(|w| w.node_id.clone())
+            .collect();
+        let mut removed_any = false;
+        for wid in &worker_ids {
+            self.local_registry.clear_bindings_for_node(wid);
+            if self
+                .trusted_workers
+                .write()
+                .expect("trusted workers lock")
+                .remove(wid)
+                .is_some()
+            {
+                removed_any = true;
+            }
+            self.last_known_workspaces
+                .write()
+                .expect("last workspaces lock")
+                .remove(wid);
+            if let Some(conn) = self
+                .connected_workers
+                .write()
+                .expect("connected workers lock")
+                .remove(wid)
+            {
+                conn.in_flight.lock().expect("in_flight lock").clear();
+                let _ = conn.frame_tx.try_send(TunnelFrame::Revoke {
+                    reason: "Peer revoked across mesh".to_string(),
+                });
+                removed_any = true;
+            }
+        }
+
+        let mut removed_up_ids: Vec<String> = Vec::new();
+        if let Ok(mut cfg) = self.config.write() {
+            for wid in &worker_ids {
+                if cfg.cluster.worker_ceilings.remove(wid).is_some() {
+                    self.routing_config_dirty.store(true, Ordering::Release);
+                }
+            }
+            cfg.cluster.upstreams.retain(|u| {
+                let match_pk = !pk.is_empty() && u.gateway_pubkey_b64 == pk;
+                if match_pk {
+                    removed_up_ids.push(u.id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            if !removed_up_ids.is_empty() {
+                self.routing_config_dirty.store(true, Ordering::Release);
+                removed_any = true;
+            }
+        }
+        for uid in &removed_up_ids {
+            self.local_registry.clear_bindings_for_node(uid);
+            if let Ok(mut tasks) = self.upstream_tasks.lock()
+                && let Some(mut entry) = tasks.remove(uid)
+                && let Some(tx) = entry.abort_tx.take()
+            {
+                let _ = tx.send(());
+            }
+            if let Ok(mut st) = self.upstream_statuses.write() {
+                st.remove(uid);
+            }
+            self.clear_upstream_admin_state(uid);
+        }
+        if removed_any {
+            self.push_management_sync_to_managers();
+            self.notify_changed();
+        }
+        format!("Applied mesh revocation for peer '{node_id_hint}'")
+    }
+
+    fn forward_mesh_peer_revoke(
+        &self,
+        caller_route_id: &str,
+        visited_nodes: &[String],
+        pubkey_b64: String,
+        node_id: String,
+    ) {
+        if pubkey_b64.trim().is_empty() {
+            return;
+        }
+        let local_nid = self.local_node_identifiers().0;
+        let mut next_visited: Vec<String> = visited_nodes.to_vec();
+        if !next_visited
+            .iter()
+            .any(|v| v.eq_ignore_ascii_case(&local_nid))
+        {
+            next_visited.push(local_nid);
+        }
+        let targets: Vec<PeerAdminHandle> = {
+            let handles = self
+                .peer_admin_handles
+                .read()
+                .expect("peer admin handles lock");
+            let hubs = self
+                .remote_hub_states
+                .read()
+                .expect("remote hub states lock");
+            handles
+                .iter()
+                .filter(|(route_id, _)| {
+                    if !caller_route_id.is_empty() && route_id.eq_ignore_ascii_case(caller_route_id)
+                    {
+                        return false;
+                    }
+                    let hub_nid = hubs.get(*route_id).map(|h| h.hub_node_id.as_str());
+                    !next_visited.iter().any(|v| {
+                        v.eq_ignore_ascii_case(route_id)
+                            || hub_nid.is_some_and(|hn| v.eq_ignore_ascii_case(hn))
+                    })
+                })
+                .map(|(_, h)| h.clone())
+                .collect()
+        };
+        if targets.is_empty() {
+            return;
+        }
+        let Ok(rt_handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let identity = self.identity.clone();
+        let action = RemoteAdminAction::SyncMeshPeerRevoke {
+            pubkey_b64,
+            node_id,
+            visited_nodes: next_visited,
+        };
+        rt_handle.spawn(async move {
+            let futs = targets
+                .into_iter()
+                .map(|h| send_signed_admin_to_handle(identity.clone(), h, action.clone()));
+            let _ = futures_util::future::join_all(futs).await;
+        });
+    }
+
     // =========================================================================
     // Outbound Worker Tunnel Connectors (`Worker -> Upstream Gateway`)
     // =========================================================================
@@ -4555,7 +5347,7 @@ impl ClusterManager {
             }
             let needs_spawn = match tasks.get(&up.id) {
                 None => true,
-                Some(existing) if existing.halted => up.enrollment_token.is_some(),
+                Some(existing) if existing.halted => up.enrollment_token.is_some() || up.auto_mesh,
                 Some(_) => up.enrollment_token.is_some(),
             };
             if needs_spawn {
@@ -4590,6 +5382,9 @@ impl ClusterManager {
         mut abort_rx: oneshot::Receiver<()>,
     ) {
         let mut backoff_ms = 1_000u64;
+        let mut notify_rx = self.subscribe();
+        let mut first_auto_mesh_cycle = true;
+
         while let Some(upstream) = {
             let cfg = self.config.read().expect("cluster config lock");
             cfg.cluster
@@ -4598,53 +5393,143 @@ impl ClusterManager {
                 .find(|u| u.id == upstream_id && u.enabled)
                 .cloned()
         } {
-            self.set_upstream_status(&upstream_id, UpstreamPhase::Connecting, None);
-
-            let session_res = tokio::select! {
-                _ = &mut abort_rx => {
-                    self.clear_upstream_admin_state(&upstream_id);
-                    return;
+            if upstream.auto_mesh
+                && self.has_active_inbound_tunnel_from_pubkey(&upstream.gateway_pubkey_b64)
+            {
+                let had_status = self
+                    .upstream_statuses
+                    .write()
+                    .ok()
+                    .and_then(|mut g| g.remove(&upstream_id))
+                    .is_some();
+                if had_status {
+                    self.notify_changed();
                 }
-                res = self.run_single_upstream_session(&upstream) => res,
-            };
-            self.clear_upstream_admin_state(&upstream_id);
-
-            match session_res {
-                Ok(()) => {
-                    backoff_ms = 1_000;
-                }
-                Err(err) => {
-                    let msg = err.to_string();
-                    self.set_upstream_status(
-                        &upstream_id,
-                        UpstreamPhase::Disconnected { error: msg.clone() },
-                        None,
-                    );
-
-                    // Terminal security, trust, or invalid-ticket errors MUST NOT spin in an infinite
-                    // retry loop hammering the Gateway! Clear dead one-time tokens and halt cleanly.
-                    if is_terminal_upstream_error(&msg) {
-                        {
-                            let mut cfg = self.config.write().expect("cluster config lock");
-                            if let Some(u) = cfg
-                                .cluster
-                                .upstreams
-                                .iter_mut()
-                                .find(|u| u.id == upstream_id)
-                            {
-                                u.enrollment_token = None;
-                            }
-                        }
-                        if let Ok(mut tasks) = self.upstream_tasks.lock()
-                            && let Some(entry) = tasks.get_mut(&upstream_id)
-                            && entry.generation == generation
-                        {
-                            entry.halted = true;
-                            entry.abort_tx = None;
-                        }
-                        self.notify_changed();
+                tokio::select! {
+                    _ = &mut abort_rx => {
+                        self.clear_upstream_admin_state(&upstream_id);
                         return;
                     }
+                    _ = notify_rx.recv() => {}
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                }
+                continue;
+            }
+
+            let is_non_preferred_auto_dialer = upstream.auto_mesh
+                && self.identity.pubkey_b64() > upstream.gateway_pubkey_b64.as_str()
+                && !self
+                    .local_advertised_tunnel_urls(is_loopback_ws_url(&upstream.url))
+                    .is_empty();
+            if is_non_preferred_auto_dialer && first_auto_mesh_cycle {
+                first_auto_mesh_cycle = false;
+                tokio::select! {
+                    _ = &mut abort_rx => return,
+                    _ = tokio::time::sleep(Duration::from_millis(1_200)) => {}
+                }
+                if self.has_active_inbound_tunnel_from_pubkey(&upstream.gateway_pubkey_b64) {
+                    continue;
+                }
+            }
+            first_auto_mesh_cycle = false;
+
+            let mut candidate_urls: Vec<String> =
+                Vec::with_capacity(1 + upstream.fallback_urls.len());
+            if !upstream.url.trim().is_empty() {
+                candidate_urls.push(normalize_tunnel_ws_url(&upstream.url));
+            }
+            for fb in &upstream.fallback_urls {
+                if !fb.trim().is_empty() {
+                    let norm = normalize_tunnel_ws_url(fb);
+                    if !candidate_urls.iter().any(|u| u.eq_ignore_ascii_case(&norm)) {
+                        candidate_urls.push(norm);
+                    }
+                }
+            }
+            if candidate_urls.is_empty() {
+                break;
+            }
+
+            self.set_upstream_status(&upstream_id, UpstreamPhase::Connecting, None);
+
+            let mut connected_cleanly = false;
+            let mut last_err_msg: Option<String> = None;
+
+            for cand_url in &candidate_urls {
+                if upstream.auto_mesh
+                    && self.has_active_inbound_tunnel_from_pubkey(&upstream.gateway_pubkey_b64)
+                {
+                    connected_cleanly = true;
+                    break;
+                }
+
+                let session_res = tokio::select! {
+                    _ = &mut abort_rx => {
+                        self.clear_upstream_admin_state(&upstream_id);
+                        return;
+                    }
+                    res = self.run_single_upstream_session(&upstream, cand_url) => res,
+                };
+                self.clear_upstream_admin_state(&upstream_id);
+
+                match session_res {
+                    Ok(()) => {
+                        connected_cleanly = true;
+                        last_err_msg = None;
+                        break;
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        if candidate_urls.len() > 1
+                            && (msg.contains("pinning mismatch")
+                                || msg.contains("Cannot join this Waldo instance to itself"))
+                        {
+                            self.evict_bad_upstream_candidate_url(&upstream_id, cand_url);
+                            last_err_msg = Some(msg);
+                            continue;
+                        }
+                        let terminal = is_terminal_upstream_error(&msg, upstream.auto_mesh);
+                        last_err_msg = Some(msg);
+                        if terminal {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if connected_cleanly {
+                backoff_ms = 1_000;
+            } else if let Some(msg) = last_err_msg {
+                self.set_upstream_status(
+                    &upstream_id,
+                    UpstreamPhase::Disconnected { error: msg.clone() },
+                    None,
+                );
+
+                // Terminal security, trust, or invalid-ticket errors MUST NOT spin in an infinite
+                // retry loop hammering the Gateway! Clear dead one-time tokens and halt cleanly.
+                if is_terminal_upstream_error(&msg, upstream.auto_mesh) {
+                    {
+                        let mut cfg = self.config.write().expect("cluster config lock");
+                        if let Some(u) = cfg
+                            .cluster
+                            .upstreams
+                            .iter_mut()
+                            .find(|u| u.id == upstream_id)
+                            && u.enrollment_token.take().is_some()
+                        {
+                            self.routing_config_dirty.store(true, Ordering::Release);
+                        }
+                    }
+                    if let Ok(mut tasks) = self.upstream_tasks.lock()
+                        && let Some(entry) = tasks.get_mut(&upstream_id)
+                        && entry.generation == generation
+                    {
+                        entry.halted = true;
+                        entry.abort_tx = None;
+                    }
+                    self.notify_changed();
+                    return;
                 }
             }
 
@@ -4663,7 +5548,11 @@ impl ClusterManager {
         self.notify_changed();
     }
 
-    fn store_remote_hub_state(&self, route_id: &str, state: RemoteHubManagementSnapshot) {
+    fn store_remote_hub_state(
+        self: &Arc<Self>,
+        route_id: &str,
+        state: RemoteHubManagementSnapshot,
+    ) {
         let is_first_sync = self
             .reconciled_routes
             .lock()
@@ -4678,6 +5567,7 @@ impl ClusterManager {
         let next_hub_alias = state.hub_alias.trim().to_string();
         let hub_fp = state.hub_pubkey_fp.clone();
         let hub_nid = state.hub_node_id.clone();
+        let state_for_mesh = state.clone();
         let (changed, alias_live_updated) = {
             let mut states = self
                 .remote_hub_states
@@ -4717,12 +5607,319 @@ impl ClusterManager {
                             && up.gateway_pubkey_fp.eq_ignore_ascii_case(&hub_fp))
                     {
                         up.alias = next_hub_alias.clone();
+                        self.routing_config_dirty.store(true, Ordering::Release);
                     }
                 }
             }
-            self.push_management_sync_to_managers();
         }
-        if changed {
+        self.reconcile_mesh_peers_from_hub_state(route_id, &state_for_mesh);
+        if changed || alias_live_updated {
+            self.push_management_sync_to_managers();
+            self.notify_changed();
+        }
+    }
+
+    /// Auto-trust peers introduced by an already-paired mesh neighbor (`EffectiveCeiling =
+    /// min(IntroducerCeiling, PeerCeiling)`) and auto-register direct peer-to-peer outbound
+    /// tunnels to reachable mesh peers so the mesh survives any single node (such as a laptop
+    /// GUI manager) going offline.
+    fn reconcile_mesh_peers_from_hub_state(
+        self: &Arc<Self>,
+        route_id: &str,
+        state: &RemoteHubManagementSnapshot,
+    ) {
+        if !self
+            .config
+            .read()
+            .expect("cluster config lock")
+            .cluster
+            .enabled
+        {
+            return;
+        }
+        let introducer_ceiling = self.effective_ceiling_for_peer_route(route_id);
+        let route_is_loopback = self.is_route_loopback(route_id);
+        let local_urls_all = self.local_advertised_tunnel_urls(true);
+        let my_pubkey_b64 = self.identity.pubkey_b64();
+        let (local_nid, _) = self.local_node_identifiers();
+        let revoked = self
+            .revoked_peer_pubkeys
+            .read()
+            .expect("revoked peer pubkeys lock")
+            .clone();
+
+        let hub_pk_b64 = if !state.hub_pubkey_b64.trim().is_empty() {
+            state.hub_pubkey_b64.trim().to_string()
+        } else if let Some(tw) = self
+            .trusted_workers
+            .read()
+            .expect("trusted workers lock")
+            .get(route_id)
+        {
+            tw.pubkey_b64.clone()
+        } else {
+            self.config
+                .read()
+                .expect("cluster config lock")
+                .cluster
+                .upstreams
+                .iter()
+                .find(|u| u.id == route_id)
+                .map(|u| u.gateway_pubkey_b64.clone())
+                .unwrap_or_default()
+        };
+
+        struct DiscoveredMeshPeerCard {
+            node_id: String,
+            alias: String,
+            pubkey_b64: String,
+            pubkey_fp: String,
+            os: String,
+            arch: String,
+            max_ceiling: SecurityMode,
+            accept_workers: bool,
+            tunnel_urls: Vec<String>,
+            workspaces: Vec<RemoteWorkspaceInfo>,
+        }
+
+        let mut cards: Vec<DiscoveredMeshPeerCard> = Vec::with_capacity(1 + state.peers.len());
+        cards.push(DiscoveredMeshPeerCard {
+            node_id: state.hub_node_id.clone(),
+            alias: state.hub_alias.clone(),
+            pubkey_b64: hub_pk_b64,
+            pubkey_fp: state.hub_pubkey_fp.clone(),
+            os: state
+                .local_workspaces
+                .first()
+                .map(|w| w.os.clone())
+                .unwrap_or_else(|| "unknown".to_string()),
+            arch: "unknown".to_string(),
+            max_ceiling: introducer_ceiling,
+            accept_workers: state.accept_workers,
+            tunnel_urls: state.hub_tunnel_urls.clone(),
+            workspaces: state.local_workspaces.clone(),
+        });
+        for p in &state.peers {
+            cards.push(DiscoveredMeshPeerCard {
+                node_id: p.node_id.clone(),
+                alias: p.alias.clone(),
+                pubkey_b64: p.pubkey_b64.trim().to_string(),
+                pubkey_fp: p.pubkey_fp.clone(),
+                os: p.os.clone(),
+                arch: p.arch.clone(),
+                max_ceiling: introducer_ceiling.min(p.max_ceiling),
+                accept_workers: p.accept_workers,
+                tunnel_urls: p.tunnel_urls.clone(),
+                workspaces: p.workspaces.clone(),
+            });
+        }
+
+        let mut trusted_changed = false;
+        let mut upstreams_changed = false;
+
+        for card in cards {
+            if card.pubkey_b64.is_empty()
+                || card.pubkey_b64 == my_pubkey_b64
+                || revoked.contains(&card.pubkey_b64)
+            {
+                continue;
+            }
+            let Ok(pk_bytes) = crypto::decode_fixed_32_b64(&card.pubkey_b64, "mesh peer pubkey")
+            else {
+                continue;
+            };
+            let computed_fp = compute_pubkey_fingerprint(&pk_bytes);
+            if !card.pubkey_fp.trim().is_empty()
+                && !computed_fp.eq_ignore_ascii_case(card.pubkey_fp.trim())
+            {
+                continue;
+            }
+
+            // 1. Ensure symmetric inbound `Ed25519` trust in `trusted_workers`
+            let canonical_id = {
+                let mut trusted_guard = self.trusted_workers.write().expect("trusted workers lock");
+                if let Some(existing) = trusted_guard
+                    .values_mut()
+                    .find(|w| w.pubkey_b64 == card.pubkey_b64)
+                {
+                    if (existing.os.is_empty() || existing.os == "unknown")
+                        && !card.os.is_empty()
+                        && card.os != "unknown"
+                    {
+                        existing.os = card.os.clone();
+                        trusted_changed = true;
+                    }
+                    if (existing.arch.is_empty() || existing.arch == "unknown")
+                        && !card.arch.is_empty()
+                        && card.arch != "unknown"
+                    {
+                        existing.arch = card.arch.clone();
+                        trusted_changed = true;
+                    }
+                    existing.node_id.clone()
+                } else {
+                    let mut used_ids: HashSet<String> = trusted_guard.keys().cloned().collect();
+                    used_ids.insert("local".to_string());
+                    used_ids.insert("self".to_string());
+                    if !local_nid.is_empty() {
+                        used_ids.insert(local_nid.clone());
+                    }
+                    let seed = if !card.node_id.trim().is_empty()
+                        && !card.node_id.eq_ignore_ascii_case("local")
+                    {
+                        card.node_id.trim()
+                    } else {
+                        card.alias.trim()
+                    };
+                    let assigned_id = make_unique_workspace_id(seed, &mut used_ids);
+                    let alias = if card.alias.trim().is_empty() {
+                        assigned_id.clone()
+                    } else {
+                        card.alias.trim().to_string()
+                    };
+                    let ceiling = self
+                        .config
+                        .read()
+                        .expect("cluster config lock")
+                        .cluster
+                        .worker_ceilings
+                        .get(&assigned_id)
+                        .copied()
+                        .unwrap_or(card.max_ceiling);
+                    trusted_guard.insert(
+                        assigned_id.clone(),
+                        PersistedTrustedWorker {
+                            node_id: assigned_id.clone(),
+                            alias,
+                            pubkey_b64: card.pubkey_b64.clone(),
+                            pubkey_fp: computed_fp.clone(),
+                            os: card.os.clone(),
+                            arch: card.arch.clone(),
+                            max_ceiling: ceiling,
+                            paired_at: Utc::now(),
+                            is_manager: false,
+                        },
+                    );
+                    drop(trusted_guard);
+                    if let Ok(mut cfg) = self.config.write() {
+                        cfg.cluster
+                            .worker_ceilings
+                            .entry(assigned_id.clone())
+                            .or_insert(ceiling);
+                    }
+                    if !card.workspaces.is_empty() {
+                        self.last_known_workspaces
+                            .write()
+                            .expect("last workspaces lock")
+                            .entry(assigned_id.clone())
+                            .or_insert_with(|| (card.workspaces.clone(), Utc::now()));
+                    }
+                    trusted_changed = true;
+                    self.routing_config_dirty.store(true, Ordering::Release);
+                    assigned_id
+                }
+            };
+
+            // 2. Ensure direct outbound peer route in `cluster.upstreams` when reachable URLs exist
+            if !card.accept_workers || card.tunnel_urls.is_empty() {
+                continue;
+            }
+            let mut valid_urls: Vec<String> = Vec::new();
+            for raw_u in &card.tunnel_urls {
+                if raw_u.trim().is_empty() {
+                    continue;
+                }
+                let norm = normalize_tunnel_ws_url(raw_u);
+                let Ok(parsed) = Url::parse(&norm) else {
+                    continue;
+                };
+                if !matches!(parsed.scheme(), "ws" | "wss") || parsed.host_str().is_none() {
+                    continue;
+                }
+                if !route_is_loopback && is_loopback_ws_url(&norm) {
+                    continue;
+                }
+                if local_urls_all
+                    .iter()
+                    .any(|lu| lu.eq_ignore_ascii_case(&norm))
+                {
+                    continue;
+                }
+                if !valid_urls.iter().any(|x| x.eq_ignore_ascii_case(&norm)) {
+                    valid_urls.push(norm);
+                }
+            }
+            if valid_urls.is_empty() {
+                continue;
+            }
+
+            if let Ok(mut cfg) = self.config.write() {
+                if let Some(existing_up) = cfg
+                    .cluster
+                    .upstreams
+                    .iter_mut()
+                    .find(|u| u.gateway_pubkey_b64 == card.pubkey_b64)
+                {
+                    let primary_norm = normalize_tunnel_ws_url(&existing_up.url);
+                    for u in valid_urls {
+                        if existing_up.fallback_urls.len() >= 8 {
+                            break;
+                        }
+                        if !u.eq_ignore_ascii_case(&primary_norm)
+                            && !existing_up
+                                .fallback_urls
+                                .iter()
+                                .any(|fb| normalize_tunnel_ws_url(fb).eq_ignore_ascii_case(&u))
+                        {
+                            existing_up.fallback_urls.push(u);
+                            upstreams_changed = true;
+                            self.routing_config_dirty.store(true, Ordering::Release);
+                        }
+                    }
+                } else {
+                    let mut used_up_ids: HashSet<String> =
+                        cfg.cluster.upstreams.iter().map(|u| u.id.clone()).collect();
+                    let up_id = if used_up_ids.insert(canonical_id.clone()) {
+                        canonical_id.clone()
+                    } else {
+                        make_unique_workspace_id(&canonical_id, &mut used_up_ids)
+                    };
+                    let alias = if card.alias.trim().is_empty() {
+                        up_id.clone()
+                    } else {
+                        card.alias.trim().to_string()
+                    };
+                    let primary = valid_urls[0].clone();
+                    let fallbacks: Vec<String> = valid_urls.into_iter().skip(1).take(8).collect();
+                    cfg.cluster.upstreams.push(UpstreamGatewayConfig {
+                        id: up_id,
+                        alias,
+                        url: primary,
+                        fallback_urls: fallbacks,
+                        gateway_pubkey_b64: card.pubkey_b64,
+                        gateway_pubkey_fp: computed_fp,
+                        enrollment_token: None,
+                        expose_workspaces: Vec::new(),
+                        auto_mesh: true,
+                        enabled: true,
+                    });
+                    upstreams_changed = true;
+                    self.routing_config_dirty.store(true, Ordering::Release);
+                }
+            }
+        }
+
+        if upstreams_changed && tokio::runtime::Handle::try_current().is_ok() {
+            let cluster_cfg = self
+                .config
+                .read()
+                .expect("cluster config lock")
+                .cluster
+                .clone();
+            self.sync_upstream_connectors(&cluster_cfg);
+        }
+        if trusted_changed || upstreams_changed {
+            self.push_management_sync_to_managers();
             self.notify_changed();
         }
     }
@@ -4881,8 +6078,9 @@ impl ClusterManager {
     async fn run_single_upstream_session(
         self: &Arc<Self>,
         upstream: &UpstreamGatewayConfig,
+        candidate_url: &str,
     ) -> Result<()> {
-        let ws_url = normalize_tunnel_ws_url(&upstream.url);
+        let ws_url = normalize_tunnel_ws_url(candidate_url);
         let (mut ws_stream, _) = tokio::time::timeout(
             HANDSHAKE_IO_TIMEOUT,
             tokio_tungstenite::connect_async(&ws_url),
@@ -5032,10 +6230,12 @@ impl ClusterManager {
                 .upstreams
                 .iter_mut()
                 .find(|u| u.id == upstream.id)
+                && u.enrollment_token.take().is_some()
             {
-                u.enrollment_token = None;
+                self.routing_config_dirty.store(true, Ordering::Release);
             }
         }
+        self.promote_working_upstream_url(&upstream.id, &ws_url);
 
         let gw_pubkey_fixed =
             crypto::decode_fixed_32_b64(&upstream.gateway_pubkey_b64, "Gateway Ed25519 key")?;
@@ -5064,9 +6264,11 @@ impl ClusterManager {
                     tool_rpcs: pending_tool_rpcs.clone(),
                 },
             );
+        let initial_mgmt_snapshot = self.build_local_hub_management_snapshot();
         let _ = reply_tx.try_send(TunnelFrame::ManagementStateSync {
-            state: Box::new(self.build_local_hub_management_snapshot()),
+            state: Box::new(initial_mgmt_snapshot.clone()),
         });
+        let mut last_pushed_mgmt_snapshot = initial_mgmt_snapshot;
         let mut notify_rx = self.subscribe();
         let mut hb_ticker = tokio::time::interval(hb_interval);
         hb_ticker.tick().await;
@@ -5083,6 +6285,14 @@ impl ClusterManager {
         loop {
             tokio::select! {
                 _ = hb_ticker.tick() => {
+                    if upstream.auto_mesh
+                        && self.identity.pubkey_b64() > upstream.gateway_pubkey_b64.as_str()
+                        && self.has_active_inbound_tunnel_from_pubkey(&upstream.gateway_pubkey_b64)
+                        && pending_admin_rpcs.lock().expect("pending admin rpcs lock").is_empty()
+                        && pending_tool_rpcs.lock().expect("pending tool rpcs lock").is_empty()
+                    {
+                        return Ok(());
+                    }
                     let _ = reply_tx.try_send(TunnelFrame::Ping {
                         seq: ping_seq,
                         sent_epoch_ms: self.now_epoch_ms(),
@@ -5118,9 +6328,13 @@ impl ClusterManager {
                                 tool_rpcs: pending_tool_rpcs.clone(),
                             },
                         );
-                    let _ = reply_tx.try_send(TunnelFrame::ManagementStateSync {
-                        state: Box::new(self.build_local_hub_management_snapshot()),
-                    });
+                    let next_mgmt = self.build_local_hub_management_snapshot();
+                    if !mgmt_snapshot_semantically_eq(&last_pushed_mgmt_snapshot, &next_mgmt) {
+                        last_pushed_mgmt_snapshot = next_mgmt.clone();
+                        let _ = reply_tx.try_send(TunnelFrame::ManagementStateSync {
+                            state: Box::new(next_mgmt),
+                        });
+                    }
                 }
                 Some(out_frame) = reply_rx.recv() => {
                     let plain = serde_json::to_vec(&out_frame)?;
@@ -5783,7 +6997,7 @@ fn verify_local_admin_auth(
             "local_admin_requires_loopback_socket",
         ));
     };
-    if !canonical_ip(sock.ip()).is_loopback() {
+    if !crate::config::is_local_host_interface_ip(sock.ip()) {
         return Err((StatusCode::FORBIDDEN, "local_admin_loopback_only"));
     }
     let Some(auth_val) = headers.get("authorization").and_then(|v| v.to_str().ok()) else {
@@ -6332,34 +7546,44 @@ async fn send_signed_admin_to_handle_report(
     if ok {
         return (true, None);
     }
-    // Seamless mixed-version mesh fallback when talking to an older peer that predates `SyncMeshOAuth`.
-    if message.starts_with("Malformed RemoteAdminAction:")
-        && let RemoteAdminAction::SyncMeshOAuth { sync_op, .. } = action
-    {
-        let legacy = match sync_op {
-            MeshOAuthSync::UpsertClient {
-                client_id,
-                client_secret,
-            } => Some(RemoteAdminAction::RegisterOAuthClient {
-                client_id,
-                client_secret,
-            }),
-            MeshOAuthSync::RemoveClient { client_id } => {
-                Some(RemoteAdminAction::RemoveOAuthClient { client_id })
+    // Seamless mixed-version mesh fallback when talking to an older peer that predates `SyncMeshOAuth` / `SyncMeshPeerRevoke`.
+    if message.starts_with("Malformed RemoteAdminAction:") {
+        match action {
+            RemoteAdminAction::SyncMeshOAuth { sync_op, .. } => {
+                let legacy = match sync_op {
+                    MeshOAuthSync::UpsertClient {
+                        client_id,
+                        client_secret,
+                    } => Some(RemoteAdminAction::RegisterOAuthClient {
+                        client_id,
+                        client_secret,
+                    }),
+                    MeshOAuthSync::RemoveClient { client_id } => {
+                        Some(RemoteAdminAction::RemoveOAuthClient { client_id })
+                    }
+                    MeshOAuthSync::RevokeClientTokens { client_id } => {
+                        Some(RemoteAdminAction::RevokeOAuthClientTokens { client_id })
+                    }
+                    MeshOAuthSync::RevokeAllTokens | MeshOAuthSync::SetClientPolicy { .. } => None,
+                };
+                if let Some(legacy_action) = legacy {
+                    return match send_signed_admin_once(&identity, &handle, &legacy_action).await {
+                        Some((true, _)) => (true, None),
+                        Some((false, err_msg)) => (false, Some(err_msg)),
+                        None => (false, None),
+                    };
+                }
+                return (false, None);
             }
-            MeshOAuthSync::RevokeClientTokens { client_id } => {
-                Some(RemoteAdminAction::RevokeOAuthClientTokens { client_id })
+            RemoteAdminAction::SyncMeshPeerRevoke { node_id, .. } => {
+                if !node_id.trim().is_empty() {
+                    let legacy_action = RemoteAdminAction::RevokeWorker { node_id };
+                    let _ = send_signed_admin_once(&identity, &handle, &legacy_action).await;
+                }
+                return (true, None);
             }
-            MeshOAuthSync::RevokeAllTokens | MeshOAuthSync::SetClientPolicy { .. } => None,
-        };
-        if let Some(legacy_action) = legacy {
-            return match send_signed_admin_once(&identity, &handle, &legacy_action).await {
-                Some((true, _)) => (true, None),
-                Some((false, err_msg)) => (false, Some(err_msg)),
-                None => (false, None),
-            };
+            _ => {}
         }
-        return (false, None);
     }
     (false, Some(message))
 }
@@ -6432,11 +7656,22 @@ fn build_unified_peer_mesh(
                     sas_code: sas_code.clone(),
                 },
             ),
-            UpstreamPhase::Connecting => (false, PeerConnectionPhase::Connecting),
+            UpstreamPhase::Connecting => (
+                false,
+                if up.auto_mesh {
+                    PeerConnectionPhase::Offline
+                } else {
+                    PeerConnectionPhase::Connecting
+                },
+            ),
             UpstreamPhase::Disconnected { error } => (
                 false,
-                PeerConnectionPhase::Disconnected {
-                    error: error.clone(),
+                if up.auto_mesh {
+                    PeerConnectionPhase::Offline
+                } else {
+                    PeerConnectionPhase::Disconnected {
+                        error: error.clone(),
+                    }
                 },
             ),
             UpstreamPhase::Disabled => (false, PeerConnectionPhase::Disabled),
@@ -6583,6 +7818,17 @@ fn build_unified_peer_mesh(
                 {
                     existing.version = peer.version.clone();
                 }
+                if !existing.online && peer.online {
+                    existing.online = true;
+                    existing.phase = PeerConnectionPhase::Online;
+                    existing.is_relayed = true;
+                    if existing.rtt_ms.is_none() {
+                        existing.rtt_ms = peer.rtt_ms;
+                    }
+                    existing.workspaces = peer.workspaces.clone();
+                } else if existing.workspaces.is_empty() && !peer.workspaces.is_empty() {
+                    existing.workspaces = peer.workspaces.clone();
+                }
             } else {
                 let max_ceiling = worker_ceilings
                     .get(&peer.node_id)
@@ -6646,14 +7892,156 @@ pub fn is_workspace_profile_exposed(ws: &WorkspaceProfile, expose_filter: &[Stri
             .any(|f| f.eq_ignore_ascii_case(&ws.id) || f.eq_ignore_ascii_case(&ws.alias))
 }
 
-fn is_terminal_upstream_error(msg: &str) -> bool {
-    msg.contains("pinning mismatch")
-        || msg.contains("Pairing rejected by Gateway")
+fn is_terminal_upstream_error(msg: &str, auto_mesh: bool) -> bool {
+    msg.contains("Pairing rejected by Gateway")
         || msg.contains("Invalid, expired, or already-used enrollment ticket")
         || msg.contains("Trust revoked by upstream Gateway")
-        || msg.contains("Worker public key is not trusted by this Gateway")
         || msg.contains("Cryptographic SAS mismatch")
-        || msg.contains("Cannot join this Waldo instance to itself")
+        || (!auto_mesh
+            && (msg.contains("pinning mismatch")
+                || msg.contains("Worker public key is not trusted by this Gateway")
+                || msg.contains("Cannot join this Waldo instance to itself")))
+}
+
+fn mgmt_snapshot_semantically_eq(
+    a: &RemoteHubManagementSnapshot,
+    b: &RemoteHubManagementSnapshot,
+) -> bool {
+    if a.hub_node_id != b.hub_node_id
+        || a.hub_alias != b.hub_alias
+        || a.hub_pubkey_b64 != b.hub_pubkey_b64
+        || a.hub_pubkey_fp != b.hub_pubkey_fp
+        || a.accept_workers != b.accept_workers
+        || a.hub_tunnel_urls != b.hub_tunnel_urls
+        || a.mcp_enabled != b.mcp_enabled
+        || a.mcp_http_enabled != b.mcp_http_enabled
+        || a.mcp_stdio_enabled != b.mcp_stdio_enabled
+        || a.oauth_enabled != b.oauth_enabled
+        || a.expose_local_workspaces != b.expose_local_workspaces
+        || a.management_enabled != b.management_enabled
+        || a.lan_discovery != b.lan_discovery
+        || a.local_workspaces != b.local_workspaces
+        || a.active_invite_uri != b.active_invite_uri
+        || a.oauth_clients != b.oauth_clients
+        || a.client_workspaces != b.client_workspaces
+        || a.client_mcp_nodes != b.client_mcp_nodes
+        || a.peers.len() != b.peers.len()
+        || a.pending_airlocks.len() != b.pending_airlocks.len()
+        || a.pending_oauth_consents.len() != b.pending_oauth_consents.len()
+    {
+        return false;
+    }
+    for (pa, pb) in a.peers.iter().zip(b.peers.iter()) {
+        if pa.node_id != pb.node_id
+            || pa.alias != pb.alias
+            || pa.online != pb.online
+            || pa.os != pb.os
+            || pa.arch != pb.arch
+            || pa.version != pb.version
+            || pa.pubkey_b64 != pb.pubkey_b64
+            || pa.pubkey_fp != pb.pubkey_fp
+            || pa.max_ceiling != pb.max_ceiling
+            || pa.is_manager != pb.is_manager
+            || pa.accept_workers != pb.accept_workers
+            || pa.tunnel_urls != pb.tunnel_urls
+            || pa.workspaces != pb.workspaces
+        {
+            return false;
+        }
+    }
+    for (aa, ab) in a.pending_airlocks.iter().zip(b.pending_airlocks.iter()) {
+        if aa.pairing_id != ab.pairing_id
+            || aa.sas_code != ab.sas_code
+            || aa.pubkey_fp != ab.pubkey_fp
+            || aa.alias != ab.alias
+        {
+            return false;
+        }
+    }
+    for (oa, ob) in a
+        .pending_oauth_consents
+        .iter()
+        .zip(b.pending_oauth_consents.iter())
+    {
+        if oa.nonce != ob.nonce
+            || oa.pairing_code != ob.pairing_code
+            || oa.client_id != ob.client_id
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_loopback_ws_url(raw_url: &str) -> bool {
+    let norm = normalize_tunnel_ws_url(raw_url);
+    let Ok(parsed) = Url::parse(&norm) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let clean = host.trim_start_matches('[').trim_end_matches(']');
+    clean.eq_ignore_ascii_case("localhost")
+        || clean
+            .parse::<IpAddr>()
+            .map(canonical_ip)
+            .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
+}
+
+fn collect_bind_tunnel_urls(raw_bind: &str, include_loopback: bool) -> Vec<String> {
+    let trimmed = raw_bind.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let Some((raw_host, raw_port)) = trimmed.rsplit_once(':') else {
+        return Vec::new();
+    };
+    let Ok(port) = raw_port.trim().parse::<u16>() else {
+        return Vec::new();
+    };
+    if port == 0 {
+        return Vec::new();
+    }
+    let clean_host = raw_host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let mut out = Vec::new();
+    if let Ok(ip) = clean_host.parse::<IpAddr>() {
+        let canon = canonical_ip(ip);
+        if canon.is_unspecified() {
+            for host_v4 in crate::config::enumerate_host_unicast_ipv4_interfaces() {
+                out.push(format!("ws://{host_v4}:{port}/cluster/tunnel"));
+            }
+            if include_loopback {
+                out.push(format!("ws://127.0.0.1:{port}/cluster/tunnel"));
+            }
+        } else if canon.is_loopback() {
+            if include_loopback {
+                let fmt_host = if canon.is_ipv6() {
+                    format!("[{canon}]")
+                } else {
+                    canon.to_string()
+                };
+                out.push(format!("ws://{fmt_host}:{port}/cluster/tunnel"));
+            }
+        } else {
+            let fmt_host = if canon.is_ipv6() {
+                format!("[{canon}]")
+            } else {
+                canon.to_string()
+            };
+            out.push(format!("ws://{fmt_host}:{port}/cluster/tunnel"));
+        }
+    } else if clean_host.eq_ignore_ascii_case("localhost") {
+        if include_loopback {
+            out.push(format!("ws://127.0.0.1:{port}/cluster/tunnel"));
+        }
+    } else if !clean_host.is_empty() {
+        out.push(format!("ws://{clean_host}:{port}/cluster/tunnel"));
+    }
+    out
 }
 
 pub fn has_reverse_proxy_headers(headers: &HeaderMap) -> bool {

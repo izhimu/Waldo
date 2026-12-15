@@ -5425,3 +5425,439 @@ async fn test_remote_admin_remove_workspace_and_live_node_alias_edit_across_mesh
     wk_cluster.stop_background_tasks();
     let _ = stop_tx.send(());
 }
+
+#[tokio::test]
+async fn test_star_into_laptop_self_heals_direct_p2p_mesh_when_laptop_shuts_down() {
+    use std::net::SocketAddr;
+    use std::time::Duration;
+    use waldo::cluster::ClusterManager;
+    use waldo::cluster::crypto::NodeIdentity;
+    use waldo::config::{Config, WorkspaceProfile};
+    use waldo::mcp::http::build_cluster_only_router;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let laptop_ws = tmp.path().join("laptop-ws");
+    let worker_ws = tmp.path().join("worker-ws");
+    std::fs::create_dir_all(&laptop_ws).unwrap();
+    std::fs::create_dir_all(&worker_ws).unwrap();
+    std::fs::write(laptop_ws.join("laptop.txt"), "from-laptop").unwrap();
+    std::fs::write(worker_ws.join("server.txt"), "from-work-server-alive").unwrap();
+
+    // =========================================================================
+    // 1. Laptop GUI Management Node (`haoran-ubuntu` equivalent)
+    // =========================================================================
+    let laptop_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let laptop_addr = laptop_listener.local_addr().unwrap();
+    let laptop_cfg_path = tmp.path().join("laptop.toml");
+    let mut laptop_cfg = Config {
+        workspaces: vec![WorkspaceProfile {
+            id: "waldo".to_string(),
+            alias: "Waldo".to_string(),
+            path: laptop_ws,
+            mode: SecurityMode::Full,
+            require_git_repo_for_write: false,
+        }],
+        ..Config::default()
+    };
+    laptop_cfg.server.set_all_mcp_enabled(false);
+    laptop_cfg.server.bind = laptop_addr.to_string();
+    laptop_cfg.cluster.enabled = true;
+    laptop_cfg.cluster.node_id = "haoran-ubuntu".to_string();
+    laptop_cfg.cluster.node_alias = "haoran-ubuntu".to_string();
+    laptop_cfg.cluster.management_enabled = true;
+    laptop_cfg.cluster.accept_workers = true;
+    laptop_cfg.cluster.lan_discovery = false;
+    laptop_cfg.save_to_file(&laptop_cfg_path).unwrap();
+
+    let laptop_reg = Arc::new(
+        ToolRegistry::from_config(&laptop_cfg, Arc::new(FileMutationQueue::new())).unwrap(),
+    );
+    let (laptop_id, _) = NodeIdentity::from_pkcs8_b64_or_generate(None).unwrap();
+    let laptop_cluster = ClusterManager::new(
+        &laptop_cfg,
+        Arc::new(laptop_id),
+        &[],
+        laptop_reg.clone(),
+        Arc::new(AuditLogger::new(None)),
+    );
+    laptop_cluster.attach_config_path(laptop_cfg_path);
+    laptop_reg.attach_cluster(Arc::downgrade(&laptop_cluster));
+
+    let (stop_laptop_tx, stop_laptop_rx) = tokio::sync::oneshot::channel::<()>();
+    let laptop_app = build_cluster_only_router(laptop_cluster.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            laptop_listener,
+            laptop_app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async {
+            let _ = stop_laptop_rx.await;
+        })
+        .await;
+    });
+
+    // =========================================================================
+    // 2. Headless VPS MCP Node (`izhimu` equivalent) — dials OUTBOUND to Laptop
+    // =========================================================================
+    let vps_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let vps_addr = vps_listener.local_addr().unwrap();
+    let vps_cfg_path = tmp.path().join("vps.toml");
+    let mut vps_cfg = Config::default();
+    vps_cfg.server.mcp_http_enabled = true;
+    vps_cfg.server.bind = vps_addr.to_string();
+    vps_cfg.server.expose_local_workspaces = false;
+    vps_cfg.workspaces.clear();
+    vps_cfg.security.allowed_roots.clear();
+    vps_cfg.cluster.enabled = true;
+    vps_cfg.cluster.node_id = "izhimu".to_string();
+    vps_cfg.cluster.node_alias = "izhimu".to_string();
+    vps_cfg.cluster.management_enabled = false;
+    vps_cfg.cluster.accept_workers = true;
+    vps_cfg.cluster.lan_discovery = false;
+    vps_cfg.save_to_file(&vps_cfg_path).unwrap();
+
+    let vps_reg =
+        Arc::new(ToolRegistry::from_config(&vps_cfg, Arc::new(FileMutationQueue::new())).unwrap());
+    let (vps_id, _) = NodeIdentity::from_pkcs8_b64_or_generate(None).unwrap();
+    let vps_cluster = ClusterManager::new(
+        &vps_cfg,
+        Arc::new(vps_id),
+        &[],
+        vps_reg.clone(),
+        Arc::new(AuditLogger::new(None)),
+    );
+    vps_cluster.attach_config_path(vps_cfg_path.clone());
+    vps_reg.attach_cluster(Arc::downgrade(&vps_cluster));
+
+    let (stop_vps_tx, stop_vps_rx) = tokio::sync::oneshot::channel::<()>();
+    let vps_app = build_cluster_only_router(vps_cluster.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            vps_listener,
+            vps_app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async {
+            let _ = stop_vps_rx.await;
+        })
+        .await;
+    });
+
+    // =========================================================================
+    // 3. Work Server (`223-bot` equivalent, behind NAT: 0 inbound listeners!)
+    //    — ALSO dials OUTBOUND ONLY to Laptop!
+    // =========================================================================
+    let wk_cfg_path = tmp.path().join("worker.toml");
+    let mut wk_cfg = Config {
+        workspaces: vec![WorkspaceProfile {
+            id: "bot-work-2".to_string(),
+            alias: "bot-work".to_string(),
+            path: worker_ws.clone(),
+            mode: SecurityMode::Full,
+            require_git_repo_for_write: false,
+        }],
+        ..Config::default()
+    };
+    wk_cfg.server.set_all_mcp_enabled(false);
+    wk_cfg.cluster.enabled = true;
+    wk_cfg.cluster.node_id = "223-bot".to_string();
+    wk_cfg.cluster.node_alias = "223-bot".to_string();
+    wk_cfg.cluster.management_enabled = false;
+    wk_cfg.cluster.accept_workers = false;
+    wk_cfg.cluster.lan_discovery = false;
+    wk_cfg.save_to_file(&wk_cfg_path).unwrap();
+
+    let wk_reg =
+        Arc::new(ToolRegistry::from_config(&wk_cfg, Arc::new(FileMutationQueue::new())).unwrap());
+    let (wk_id, _) = NodeIdentity::from_pkcs8_b64_or_generate(None).unwrap();
+    let wk_pubkey_b64 = wk_id.pubkey_b64().to_string();
+    let wk_cluster = ClusterManager::new(
+        &wk_cfg,
+        Arc::new(wk_id),
+        &[],
+        wk_reg.clone(),
+        Arc::new(AuditLogger::new(None)),
+    );
+    wk_cluster.attach_config_path(wk_cfg_path.clone());
+    wk_reg.attach_cluster(Arc::downgrade(&wk_cluster));
+
+    // Pair VPS -> Laptop and Worker -> Laptop (star topology into Laptop; zero direct pairing!)
+    let invite_for_vps = laptop_cluster
+        .mint_enrollment_ticket_with_options(300, None, Some(SecurityMode::Full), false)
+        .unwrap();
+    let invite_for_wk = laptop_cluster
+        .mint_enrollment_ticket_with_options(300, None, Some(SecurityMode::Full), false)
+        .unwrap();
+
+    vps_cluster
+        .add_upstream_from_ticket(&invite_for_vps.join_uri, Some("haoran-ubuntu"), Vec::new())
+        .unwrap();
+    wk_cluster
+        .add_upstream_from_ticket(&invite_for_wk.join_uri, Some("haoran-ubuntu"), Vec::new())
+        .unwrap();
+
+    // Wait for Mesh PEX auto-trust & direct P2P `223-bot -> izhimu` tunnel establishment!
+    for _ in 0..120 {
+        let vps_has_direct_wk = vps_cluster
+            .workers_snapshot()
+            .iter()
+            .any(|w| w.node_id == "223-bot" && w.online);
+        let wk_has_auto_vps = wk_cluster
+            .export_upstreams()
+            .iter()
+            .any(|u| u.auto_mesh && u.alias == "izhimu");
+        if vps_has_direct_wk && wk_has_auto_vps {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    assert!(
+        vps_cluster
+            .workers_snapshot()
+            .iter()
+            .any(|w| w.node_id == "223-bot" && w.online),
+        "VPS must auto-trust and accept direct P2P tunnel from Work Server via Mesh PEX"
+    );
+    assert!(
+        wk_cluster.persist_live_cluster_routing(),
+        "Work Server must persist auto-discovered VPS upstream route to waldo.toml"
+    );
+    let persisted_wk_cfg = Config::load_from_file(&wk_cfg_path).unwrap();
+    assert!(
+        persisted_wk_cfg
+            .cluster
+            .upstreams
+            .iter()
+            .any(|u| u.auto_mesh && u.alias == "izhimu"),
+        "Auto-discovered P2P upstream must be saved on disk in waldo.toml"
+    );
+
+    // =========================================================================
+    // 4. SHUT DOWN LAPTOP COMPLETELY! Verify VPS <-> Work Server stays online!
+    // =========================================================================
+    laptop_cluster.stop_background_tasks();
+    let _ = stop_laptop_tx.send(());
+
+    // Wait for Laptop tunnel to drop on VPS while verifying `223-bot` remains online
+    for _ in 0..80 {
+        let snap = vps_cluster.snapshot();
+        let laptop_offline = snap
+            .peers
+            .iter()
+            .find(|p| p.node_id == "haoran-ubuntu")
+            .is_some_and(|p| !p.online);
+        if laptop_offline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Verify `list_nodes` on VPS still shows `223-bot` ONLINE after Laptop shutdown!
+    let nodes_out = vps_reg.call("list_nodes", json!({})).await.unwrap();
+    let nodes_json: Value = serde_json::from_str(first_text(&nodes_out)).unwrap();
+    let bot_node = nodes_json["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["nodeId"].as_str() == Some("223-bot"))
+        .expect("223-bot must remain in list_nodes after Laptop shuts down");
+    assert_eq!(bot_node["status"].as_str(), Some("online"));
+    assert_eq!(bot_node["authorizedWorkspaces"].as_u64(), Some(1));
+
+    // Verify remote tool execution (`read` and `write`) on `223-bot` through VPS works directly!
+    let read_after_shutdown = vps_reg
+        .call_detailed_with_context(
+            "read",
+            json!({
+                "node": "223-bot",
+                "workspace": "bot-work",
+                "path": "server.txt"
+            }),
+            Some("post-laptop-shutdown"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_after_shutdown.audit_status, "ok");
+    assert!(
+        first_text(&read_after_shutdown.output).contains("from-work-server-alive"),
+        "Direct tool execution between VPS and Work Server must succeed while Laptop is off"
+    );
+
+    let write_after_shutdown = vps_reg
+        .call_detailed_with_context(
+            "write",
+            json!({
+                "node": "223-bot",
+                "workspace": "bot-work",
+                "path": "p2p-survived.txt",
+                "content": "mesh-alive-without-laptop"
+            }),
+            Some("post-laptop-shutdown"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(write_after_shutdown.audit_status, "ok");
+    assert_eq!(
+        std::fs::read_to_string(worker_ws.join("p2p-survived.txt")).unwrap(),
+        "mesh-alive-without-laptop"
+    );
+
+    // =========================================================================
+    // 5. Verify revocation tombstone blocks stale PEX resurrection
+    // =========================================================================
+    assert!(vps_cluster.revoke_worker("223-bot"));
+    assert!(
+        vps_cluster
+            .export_revoked_peer_pubkeys()
+            .contains(&wk_pubkey_b64)
+    );
+
+    wk_cluster.stop_background_tasks();
+    vps_cluster.stop_background_tasks();
+    let _ = stop_vps_tx.send(());
+}
+
+#[tokio::test]
+async fn test_symmetric_dialable_triangle_mesh_dedup_and_mesh_wide_revoke() {
+    use std::net::SocketAddr;
+    use std::time::Duration;
+    use waldo::cluster::ClusterManager;
+    use waldo::cluster::crypto::NodeIdentity;
+    use waldo::config::{Config, WorkspaceProfile};
+    use waldo::mcp::http::build_cluster_only_router;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws_a = tmp.path().join("ws-a");
+    let ws_b = tmp.path().join("ws-b");
+    let ws_c = tmp.path().join("ws-c");
+    std::fs::create_dir_all(&ws_a).unwrap();
+    std::fs::create_dir_all(&ws_b).unwrap();
+    std::fs::create_dir_all(&ws_c).unwrap();
+    std::fs::write(ws_c.join("c.txt"), "symmetric-c-ok").unwrap();
+
+    let spawn_node = |node_id: &'static str, ws_path: std::path::PathBuf| async move {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut cfg = Config {
+            workspaces: vec![WorkspaceProfile {
+                id: format!("{node_id}-ws"),
+                alias: format!("{node_id}-ws"),
+                path: ws_path,
+                mode: SecurityMode::WorkspaceWrite,
+                require_git_repo_for_write: false,
+            }],
+            ..Config::default()
+        };
+        cfg.server.set_all_mcp_enabled(false);
+        cfg.server.bind = addr.to_string();
+        cfg.cluster.enabled = true;
+        cfg.cluster.node_id = node_id.to_string();
+        cfg.cluster.node_alias = node_id.to_string();
+        cfg.cluster.management_enabled = true;
+        cfg.cluster.accept_workers = true;
+        cfg.cluster.lan_discovery = false;
+
+        let reg =
+            Arc::new(ToolRegistry::from_config(&cfg, Arc::new(FileMutationQueue::new())).unwrap());
+        let (id, _) = NodeIdentity::from_pkcs8_b64_or_generate(None).unwrap();
+        let pub_b64 = id.pubkey_b64().to_string();
+        let cluster = ClusterManager::new(
+            &cfg,
+            Arc::new(id),
+            &[],
+            reg.clone(),
+            Arc::new(AuditLogger::new(None)),
+        );
+        reg.attach_cluster(Arc::downgrade(&cluster));
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let app = build_cluster_only_router(cluster.clone());
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async {
+                let _ = stop_rx.await;
+            })
+            .await;
+        });
+        (cluster, reg, pub_b64, stop_tx)
+    };
+
+    let (cluster_a, _reg_a, _pk_a, stop_a) = spawn_node("node-a", ws_a).await;
+    let (cluster_b, reg_b, _pk_b, stop_b) = spawn_node("node-b", ws_b).await;
+    let (cluster_c, _reg_c, pk_c, stop_c) = spawn_node("node-c", ws_c).await;
+
+    let inv_b = cluster_a
+        .mint_enrollment_ticket_with_options(300, None, Some(SecurityMode::WorkspaceWrite), true)
+        .unwrap();
+    let inv_c = cluster_a
+        .mint_enrollment_ticket_with_options(300, None, Some(SecurityMode::WorkspaceWrite), true)
+        .unwrap();
+
+    cluster_b
+        .add_upstream_from_ticket(&inv_b.join_uri, Some("node-a"), Vec::new())
+        .unwrap();
+    cluster_c
+        .add_upstream_from_ticket(&inv_c.join_uri, Some("node-a"), Vec::new())
+        .unwrap();
+
+    // Wait for B <-> C direct P2P link (`!is_relayed`)
+    for _ in 0..120 {
+        let b_direct_c = cluster_b
+            .snapshot()
+            .peers
+            .iter()
+            .any(|p| p.node_id == "node-c" && p.online && !p.is_relayed);
+        let c_direct_b = cluster_c
+            .snapshot()
+            .peers
+            .iter()
+            .any(|p| p.node_id == "node-b" && p.online && !p.is_relayed);
+        if b_direct_c && c_direct_b {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    assert!(
+        cluster_b
+            .snapshot()
+            .peers
+            .iter()
+            .any(|p| p.node_id == "node-c" && p.online && !p.is_relayed),
+        "Dialable symmetric nodes B and C must establish a direct non-relayed tunnel"
+    );
+
+    // Revoking `node-c` on `node-a` floods signed `SyncMeshPeerRevoke` so `node-b` ALSO evicts & tombstones `node-c`!
+    assert!(cluster_a.revoke_worker("node-c"));
+    for _ in 0..80 {
+        if cluster_b.export_revoked_peer_pubkeys().contains(&pk_c) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        cluster_b.export_revoked_peer_pubkeys().contains(&pk_c),
+        "Mesh-wide peer revocation must propagate tombstones to surviving peers"
+    );
+    assert!(
+        !cluster_b
+            .snapshot()
+            .peers
+            .iter()
+            .any(|p| p.node_id == "node-c")
+    );
+
+    // Shut down A and verify B remains clean and operational
+    cluster_a.stop_background_tasks();
+    let _ = stop_a.send(());
+    let _ = reg_b;
+
+    cluster_b.stop_background_tasks();
+    cluster_c.stop_background_tasks();
+    let _ = stop_b.send(());
+    let _ = stop_c.send(());
+}

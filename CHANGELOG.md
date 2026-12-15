@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.5 - 2026-12-15
+
+### Self-Healing P2P Mesh Auto-Peering & Transitive Trust
+- Added authenticated Peer Exchange (PEX) over E2EE `ManagementStateSync` (`RemotePeerNodeDto` & `RemoteHubManagementSnapshot` advertising each peer's `Ed25519` `pubkey_b64`, `accept_workers`, and reachable `tunnel_urls` discovered across `cluster.cluster_bind`, `oauth.public_url` / verified authenticated `/mcp` origins, non-loopback `server.bind`, and non-container unicast VPN/Tailscale/WireGuard/LAN interfaces via `enumerate_host_unicast_ipv4_interfaces`) with semantic snapshot deduplication (`mgmt_snapshot_semantically_eq`).
+- Added automatic transitive peer trust (`reconcile_mesh_peers_from_hub_state`, bounding `EffectiveCeiling = min(IntroducerCeiling, PeerCeiling)`) and direct P2P outbound tunnel formation (`UpstreamGatewayConfig { auto_mesh: true, fallback_urls }` with candidate URL rotation, working-URL promotion, asymmetric-NAT-safe tie-breaking, and single-link deduplication) so star-connected nodes (such as a VPS and a LAN/VPN worker paired through a laptop GUI node) establish direct E2EE tunnels and remain online when the introducing node powers off.
+- Prioritized live 1-hop direct tunnels over 2-hop relayed routes across `mcp_workers_snapshot`, `build_unified_peer_mesh`, and `call_remote_tool_routed`, while upgrading cached offline peer entries whenever a live route becomes available and persisting in-place upstream topology mutations reliably (`routing_config_dirty`).
+
+### Mesh-Wide Peer Revocation Tombstones & Local Admin Hardening
+- Added loop-free signed `RemoteAdminAction::SyncMeshPeerRevoke` flooding and persisted `revoked_peer_pubkeys` tombstones in `secrets.json`, terminating active tunnels across the mesh and preventing stale PEX snapshots from resurrecting revoked peers until explicitly re-paired.
+- Updated `local_admin` CLI & Stdio bridge authentication (`verify_local_admin_auth`, `is_local_host_interface_ip`, and `local_admin_endpoint_for_config`) to support daemons bound directly to non-loopback host interfaces (such as Tailscale or LAN IPs), and suppressed `accept_workers` advertisement on transient standalone `stdio` subprocesses.
+
 ## 0.2.4 - 2026-12-14
 
 ### Mesh Workspace Deletion & Live Peer Node Alias Editing

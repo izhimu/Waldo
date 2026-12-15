@@ -321,12 +321,18 @@ pub struct RemotePeerNodeDto {
     pub os: String,
     pub arch: String,
     pub version: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pubkey_b64: String,
     pub pubkey_fp: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rtt_ms: Option<u64>,
     pub max_ceiling: SecurityMode,
     #[serde(default)]
     pub is_manager: bool,
+    #[serde(default)]
+    pub accept_workers: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tunnel_urls: Vec<String>,
     #[serde(default)]
     pub workspaces: Vec<RemoteWorkspaceInfo>,
 }
@@ -383,7 +389,13 @@ pub struct RemoteHubManagementSnapshot {
     pub upstream_id: String,
     pub hub_node_id: String,
     pub hub_alias: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hub_pubkey_b64: String,
     pub hub_pubkey_fp: String,
+    #[serde(default)]
+    pub accept_workers: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hub_tunnel_urls: Vec<String>,
     /// Legacy single-boolean field retained on the wire for backwards compatibility with `v0.2.2` peers.
     #[serde(default)]
     pub mcp_enabled: bool,
@@ -514,6 +526,13 @@ pub enum RemoteAdminAction {
     },
     SetNodeAlias {
         alias: String,
+    },
+    SyncMeshPeerRevoke {
+        pubkey_b64: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        node_id: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        visited_nodes: Vec<String>,
     },
 }
 

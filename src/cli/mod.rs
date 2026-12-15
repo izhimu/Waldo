@@ -2,14 +2,6 @@ pub mod update_cmd;
 
 use self::update_cmd::run_cli_update;
 
-use anyhow::{Context, Result};
-#[cfg(any(not(feature = "gui"), target_os = "linux"))]
-use clap::CommandFactory;
-use clap::{Parser, Subcommand, ValueEnum};
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
-use tracing_subscriber::EnvFilter;
 use crate::audit::AuditLogger;
 use crate::cluster::{
     ActiveInviteInfo, ClusterManager, UpstreamPhase,
@@ -39,6 +31,14 @@ use crate::tools::ToolRegistry;
 use crate::update::EditionSwitch;
 #[cfg(not(feature = "gui"))]
 use crate::update::RELEASES_PAGE;
+use anyhow::{Context, Result};
+#[cfg(any(not(feature = "gui"), target_os = "linux"))]
+use clap::CommandFactory;
+use clap::{Parser, Subcommand, ValueEnum};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tracing_subscriber::EnvFilter;
 
 const EXAMPLE_CONFIG: &str = include_str!("../../waldo.example.toml");
 
@@ -831,6 +831,7 @@ async fn run_serve(
     let mut cluster_cfg = cfg.clone();
     if is_stdio_surface {
         cluster_cfg.cluster.lan_discovery = false;
+        cluster_cfg.cluster.accept_workers = false;
     }
     let cluster = ClusterManager::new(
         &cluster_cfg,
@@ -841,6 +842,7 @@ async fn run_serve(
     );
     cluster.attach_config_path(config_path.clone());
     cluster.set_fallback_oauth_clients(&secrets.oauth_clients);
+    cluster.set_revoked_peer_pubkeys(&secrets.revoked_peer_pubkeys);
     let secrets_io_lock = cluster.secrets_io_lock();
     registry.attach_cluster(Arc::downgrade(&cluster));
     let dispatcher = Arc::new(McpDispatcher::new(registry.clone(), audit));
@@ -921,6 +923,7 @@ async fn run_serve(
                             Ok(()) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
                         ) {}
                         let next_workers = cluster_bg.export_trusted_workers();
+                        let next_revoked = cluster_bg.export_revoked_peer_pubkeys();
                         let next_fb_clients = cluster_bg.export_fallback_oauth_clients();
                         let oauth_cfg_enabled = cfg.oauth.enabled;
                         let snap_secrets = {
@@ -928,6 +931,10 @@ async fn run_serve(
                             let mut dirty = false;
                             if g.trusted_workers != next_workers {
                                 g.trusted_workers = next_workers;
+                                dirty = true;
+                            }
+                            if g.revoked_peer_pubkeys != next_revoked {
+                                g.revoked_peer_pubkeys = next_revoked;
                                 dirty = true;
                             }
                             if !oauth_cfg_enabled && g.oauth_clients != next_fb_clients {
@@ -1545,6 +1552,7 @@ fn run_cli_node_command(action: NodeCommands) -> Result<()> {
 
             let (mut cfg, cfg_path, mut secrets) = resolve_cli_config_and_secrets(config)?;
             let mut revoked_ids_and_aliases: Vec<String> = Vec::new();
+            let mut newly_revoked_pks: Vec<String> = Vec::new();
             let before_w = secrets.trusted_workers.len();
             secrets.trusted_workers.retain(|w| {
                 let matched = w.node_id.eq_ignore_ascii_case(&target)
@@ -1553,6 +1561,9 @@ fn run_cli_node_command(action: NodeCommands) -> Result<()> {
                     revoked_ids_and_aliases.push(w.node_id.clone());
                     if !w.alias.is_empty() {
                         revoked_ids_and_aliases.push(w.alias.clone());
+                    }
+                    if !w.pubkey_b64.trim().is_empty() {
+                        newly_revoked_pks.push(w.pubkey_b64.trim().to_string());
                     }
                 }
                 !matched
@@ -1580,16 +1591,26 @@ fn run_cli_node_command(action: NodeCommands) -> Result<()> {
 
             let before_u = cfg.cluster.upstreams.len();
             cfg.cluster.upstreams.retain(|u| {
-                !(u.id.eq_ignore_ascii_case(&target) || u.alias.eq_ignore_ascii_case(&target))
+                let matched = u.id.eq_ignore_ascii_case(&target)
+                    || u.alias.eq_ignore_ascii_case(&target)
+                    || (!u.gateway_pubkey_b64.trim().is_empty()
+                        && newly_revoked_pks.contains(&u.gateway_pubkey_b64.trim().to_string()));
+                if matched && !u.gateway_pubkey_b64.trim().is_empty() {
+                    newly_revoked_pks.push(u.gateway_pubkey_b64.trim().to_string());
+                }
+                !matched
             });
             let removed_up = cfg.cluster.upstreams.len() != before_u;
 
             if !removed_worker && !removed_up {
                 anyhow::bail!("No trusted worker or upstream gateway matching '{target}'");
             }
-            if removed_worker {
-                secrets.save_to_file(&secrets_path_for_config(&cfg_path))?;
+            for pk in newly_revoked_pks {
+                if !secrets.revoked_peer_pubkeys.contains(&pk) {
+                    secrets.revoked_peer_pubkeys.push(pk);
+                }
             }
+            secrets.save_to_file(&secrets_path_for_config(&cfg_path))?;
             cfg.save_to_file(&cfg_path)?;
             println!("Revoked '{target}' and updated configuration.");
             Ok(())
@@ -1861,8 +1882,8 @@ fn local_admin_endpoint_for_config(cfg: &Config, identity: &NodeIdentity) -> (St
         .map(|(h, _)| h.trim().trim_start_matches('[').trim_end_matches(']'))
         .and_then(|h| h.parse::<std::net::IpAddr>().ok());
     let host = match parsed_host_ip {
-        Some(std::net::IpAddr::V4(v4)) if v4.is_loopback() => format!("{v4}:{port}"),
-        Some(std::net::IpAddr::V6(v6)) if v6.is_loopback() => format!("[{v6}]:{port}"),
+        Some(std::net::IpAddr::V4(v4)) if !v4.is_unspecified() => format!("{v4}:{port}"),
+        Some(std::net::IpAddr::V6(v6)) if !v6.is_unspecified() => format!("[{v6}]:{port}"),
         Some(std::net::IpAddr::V6(_)) => format!("[::1]:{port}"),
         _ if bind_addr.trim().starts_with('[') => format!("[::1]:{port}"),
         _ => format!("127.0.0.1:{port}"),

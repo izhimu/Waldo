@@ -119,6 +119,7 @@ struct OAuthInner {
     enrollment_open: AtomicBool,
     local_management_enabled: AtomicBool,
     policy: std::sync::RwLock<OAuthPolicy>,
+    inferred_public_url: std::sync::RwLock<Option<String>>,
     node_access_policy: std::sync::RwLock<(String, String, BTreeMap<String, Vec<String>>)>,
     posture: Mutex<(SecurityMode, Vec<String>)>,
     notify_tx: broadcast::Sender<()>,
@@ -247,6 +248,7 @@ impl OAuthService {
                 enrollment_open: AtomicBool::new(true),
                 local_management_enabled: AtomicBool::new(true),
                 policy: std::sync::RwLock::new(OAuthPolicy::from_config(config)),
+                inferred_public_url: std::sync::RwLock::new(None),
                 node_access_policy: std::sync::RwLock::new((
                     String::new(),
                     String::new(),
@@ -447,6 +449,14 @@ impl OAuthService {
             now_utc,
             now_inst,
         );
+        drop(guard);
+        for tok in tokens {
+            if let Some(ref res) = tok.resource
+                && self.record_authenticated_base_url(res)
+            {
+                break;
+            }
+        }
     }
 
     /// Export non-expired refresh tokens as irreversible SHA-256 digests for `secrets.json` (`0600`).
@@ -476,6 +486,14 @@ impl OAuthService {
             now_utc,
             now_inst,
         );
+        drop(guard);
+        for tok in tokens {
+            if let Some(ref res) = tok.resource
+                && self.record_authenticated_base_url(res)
+            {
+                break;
+            }
+        }
     }
 
     fn export_token_map(
@@ -1051,6 +1069,73 @@ impl OAuthService {
         drop(guard);
         self.notify_changed();
         Ok(())
+    }
+
+    /// Return the configured `oauth.public_url`, or the most recently authenticated external
+    /// reverse-proxy origin inferred from verified OAuth/MCP traffic.
+    pub fn effective_public_url(&self) -> Option<String> {
+        if let Some(ref configured) = self
+            .inner
+            .policy
+            .read()
+            .expect("oauth policy lock poisoned")
+            .public_url
+        {
+            return Some(configured.clone());
+        }
+        self.inner
+            .inferred_public_url
+            .read()
+            .expect("oauth inferred public url lock")
+            .clone()
+    }
+
+    /// Record a non-loopback external `http(s)://host[:port]` origin verified by an authenticated
+    /// OAuth 2.1 or MCP request. Returns `true` if the cached inferred URL changed.
+    pub fn record_authenticated_base_url(&self, raw_url: &str) -> bool {
+        let Ok(parsed) = Url::parse(raw_url.trim()) else {
+            return false;
+        };
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return false;
+        }
+        let Some(host) = parsed.host_str() else {
+            return false;
+        };
+        let clean_host = host.trim_start_matches('[').trim_end_matches(']');
+        if clean_host.is_empty()
+            || clean_host.eq_ignore_ascii_case("localhost")
+            || clean_host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
+        {
+            return false;
+        }
+        let authority = match parsed.port() {
+            Some(port) => format!("{}://{}:{}", parsed.scheme(), host, port),
+            None => format!("{}://{}", parsed.scheme(), host),
+        };
+        if self
+            .inner
+            .policy
+            .read()
+            .expect("oauth policy lock poisoned")
+            .public_url
+            .is_some()
+        {
+            return false;
+        }
+        let mut guard = self
+            .inner
+            .inferred_public_url
+            .write()
+            .expect("oauth inferred public url lock");
+        if guard.as_deref() == Some(authority.as_str()) {
+            false
+        } else {
+            *guard = Some(authority);
+            true
+        }
     }
 
     /// Resolve the external HTTPS base URL from config or strictly validated reverse-proxy headers.

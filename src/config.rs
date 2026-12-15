@@ -80,6 +80,9 @@ pub struct UpstreamGatewayConfig {
     pub alias: String,
     /// Outbound WebSocket tunnel URL (e.g. `"wss://waldo.example.com/cluster/tunnel"`).
     pub url: String,
+    /// Additional candidate WebSocket tunnel URLs discovered via Mesh PEX for automatic failover.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_urls: Vec<String>,
     /// Pinned Gateway Ed25519 public key (base64url no-pad, 32 bytes) verified during E2EE handshake.
     pub gateway_pubkey_b64: String,
     /// Human-readable public key fingerprint (`ed25519:xxxx:xxxx:xxxx:xxxx`).
@@ -91,6 +94,9 @@ pub struct UpstreamGatewayConfig {
     /// Optional subset of local `workspace.id`s exposed to this Gateway (empty = expose all local workspaces).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub expose_workspaces: Vec<String>,
+    /// Whether this outbound peer link was auto-discovered via Mesh PEX.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_mesh: bool,
     /// Whether this outbound worker tunnel is active.
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -102,10 +108,12 @@ impl Default for UpstreamGatewayConfig {
             id: String::new(),
             alias: String::new(),
             url: String::new(),
+            fallback_urls: Vec::new(),
             gateway_pubkey_b64: String::new(),
             gateway_pubkey_fp: String::new(),
             enrollment_token: None,
             expose_workspaces: Vec::new(),
+            auto_mesh: false,
             enabled: true,
         }
     }
@@ -466,18 +474,17 @@ pub fn default_denied_command_patterns() -> Vec<String> {
     ]
 }
 
-
+#[cfg(feature = "gui")]
+pub use crate::gui::state::{
+    DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MAX_WINDOW_HEIGHT, MAX_WINDOW_WIDTH,
+    MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, PersistedUiState,
+};
 pub use crate::platform::fs::{clean_canonicalize, write_private_file};
 pub use crate::platform::instance::{
     GuiWakeListener, InstanceLock, gui_wake_path_for_config, instance_lock_path_for_config,
     read_instance_lock_pid, try_wake_running_gui_instance,
 };
 pub use crate::platform::paths::{user_config_dir, user_data_dir, user_home_dir};
-#[cfg(feature = "gui")]
-pub use crate::gui::state::{
-    DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MAX_WINDOW_HEIGHT, MAX_WINDOW_WIDTH,
-    MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, PersistedUiState,
-};
 pub(crate) fn default_true() -> bool {
     true
 }
@@ -626,9 +633,13 @@ pub struct PersistedSecrets {
     /// Permanent Ed25519 device identity keypair (PKCS#8 v1v2, base64url no-pad) for E2EE node tunnels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_identity_pkcs8_b64: Option<String>,
-    /// Paired remote worker nodes trusted via 6-digit SAS Node Pairing Airlock.
+    /// Paired remote worker nodes trusted via 6-digit SAS Node Pairing Airlock or Mesh PEX.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trusted_workers: Vec<PersistedTrustedWorker>,
+    /// Tombstones of explicitly revoked peer Ed25519 public keys (`base64url`) so stale Mesh PEX
+    /// snapshots cannot silently re-trust an administrator-revoked peer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revoked_peer_pubkeys: Vec<String>,
 }
 
 impl PersistedSecrets {
@@ -846,6 +857,178 @@ pub fn enumerate_lan_ipv4_interfaces() -> Vec<std::net::Ipv4Addr> {
     }
 
     addrs
+}
+
+/// Enumerate active, non-loopback unicast IPv4 addresses on this host (including point-to-point VPN
+/// TUN interfaces like `tailscale0` / `wg0` that do not set `IFF_MULTICAST`, while excluding local
+/// container bridge interfaces like `docker0` / `br-*` / `veth*`), ordered by mesh reachability
+/// priority (Tailscale/CGNAT VPN -> public IPv4 -> RFC1918 LAN/VPN).
+pub fn enumerate_host_unicast_ipv4_interfaces() -> Vec<std::net::Ipv4Addr> {
+    let mut addrs = Vec::new();
+
+    #[cfg(unix)]
+    {
+        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+        // SAFETY: `getifaddrs` initializes `ifap` on return code 0 and is freed via `freeifaddrs`.
+        if unsafe { libc::getifaddrs(&mut ifap) } == 0 && !ifap.is_null() {
+            let mut cur = ifap;
+            while !cur.is_null() {
+                // SAFETY: `cur` is a valid linked-list node allocated by `getifaddrs`.
+                unsafe {
+                    let flags = (*cur).ifa_flags as u64;
+                    let is_up = (flags & (libc::IFF_UP as u64)) != 0;
+                    let is_loopback = (flags & (libc::IFF_LOOPBACK as u64)) != 0;
+                    let addr_ptr = (*cur).ifa_addr;
+                    let iface_name = if (*cur).ifa_name.is_null() {
+                        ""
+                    } else {
+                        std::ffi::CStr::from_ptr((*cur).ifa_name)
+                            .to_str()
+                            .unwrap_or("")
+                    };
+                    let is_container_bridge = iface_name.starts_with("docker")
+                        || iface_name.starts_with("br-")
+                        || iface_name.starts_with("veth")
+                        || iface_name.starts_with("virbr")
+                        || iface_name.starts_with("cni")
+                        || iface_name.starts_with("flannel")
+                        || iface_name.starts_with("podman");
+
+                    if is_up
+                        && !is_loopback
+                        && !is_container_bridge
+                        && !addr_ptr.is_null()
+                        && ((*addr_ptr).sa_family as i32) == libc::AF_INET
+                    {
+                        let sin = &*(addr_ptr as *const libc::sockaddr_in);
+                        let ipv4 = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                        if !ipv4.is_unspecified()
+                            && !ipv4.is_loopback()
+                            && !ipv4.is_link_local()
+                            && !addrs.contains(&ipv4)
+                        {
+                            addrs.push(ipv4);
+                        }
+                    }
+                    cur = (*cur).ifa_next;
+                }
+            }
+            // SAFETY: `ifap` was returned by a successful `getifaddrs` call above.
+            unsafe { libc::freeifaddrs(ifap) };
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        for probe_target in ["100.100.100.100:80", "1.1.1.1:80"] {
+            if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0")
+                && sock.connect(probe_target).is_ok()
+                && let Ok(std::net::SocketAddr::V4(local_v4)) = sock.local_addr()
+            {
+                let ip = *local_v4.ip();
+                if !ip.is_unspecified()
+                    && !ip.is_loopback()
+                    && !ip.is_link_local()
+                    && !addrs.contains(&ip)
+                {
+                    addrs.push(ip);
+                }
+            }
+        }
+    }
+
+    if addrs.is_empty() {
+        for ip in enumerate_lan_ipv4_interfaces() {
+            if !ip.is_link_local() && !addrs.contains(&ip) {
+                addrs.push(ip);
+            }
+        }
+    }
+
+    let rank = |ip: &std::net::Ipv4Addr| -> u8 {
+        let oct = ip.octets();
+        if oct[0] == 100 && (64..=127).contains(&oct[1]) {
+            0 // Tailscale / WireGuard CGNAT mesh IP
+        } else if !ip.is_private()
+            && !ip.is_loopback()
+            && !ip.is_link_local()
+            && !ip.is_broadcast()
+            && !ip.is_documentation()
+        {
+            1 // Public IPv4
+        } else {
+            2 // RFC1918 LAN / private VPN IPv4
+        }
+    };
+    addrs.sort_by_key(rank);
+    addrs
+}
+
+/// Returns `true` if `candidate` belongs to a loopback or active local network interface on this host.
+pub fn is_local_host_interface_ip(candidate: std::net::IpAddr) -> bool {
+    let canon = match candidate {
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => std::net::IpAddr::V4(v4),
+            None => std::net::IpAddr::V6(v6),
+        },
+        v4 @ std::net::IpAddr::V4(_) => v4,
+    };
+    if canon.is_loopback() {
+        return true;
+    }
+
+    #[cfg(unix)]
+    {
+        let mut matched = false;
+        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+        // SAFETY: `getifaddrs` initializes `ifap` on return code 0 and is freed via `freeifaddrs`.
+        if unsafe { libc::getifaddrs(&mut ifap) } == 0 && !ifap.is_null() {
+            let mut cur = ifap;
+            while !cur.is_null() {
+                // SAFETY: `cur` is a valid linked-list node allocated by `getifaddrs`.
+                unsafe {
+                    let flags = (*cur).ifa_flags as u64;
+                    let is_up = (flags & (libc::IFF_UP as u64)) != 0;
+                    let addr_ptr = (*cur).ifa_addr;
+                    if is_up && !addr_ptr.is_null() {
+                        let fam = (*addr_ptr).sa_family as i32;
+                        if fam == libc::AF_INET
+                            && let std::net::IpAddr::V4(target_v4) = canon
+                        {
+                            let sin = &*(addr_ptr as *const libc::sockaddr_in);
+                            let ipv4 = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                            if ipv4 == target_v4 {
+                                matched = true;
+                                break;
+                            }
+                        } else if fam == libc::AF_INET6
+                            && let std::net::IpAddr::V6(target_v6) = canon
+                        {
+                            let sin6 = &*(addr_ptr as *const libc::sockaddr_in6);
+                            let ipv6 = std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+                            if ipv6 == target_v6 {
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                    cur = (*cur).ifa_next;
+                }
+            }
+            // SAFETY: `ifap` was returned by a successful `getifaddrs` call above.
+            unsafe { libc::freeifaddrs(ifap) };
+        }
+        if matched {
+            return true;
+        }
+    }
+
+    #[cfg(not(unix))]
+    if !canon.is_unspecified() {
+        return std::net::UdpSocket::bind((canon, 0)).is_ok();
+    }
+
+    false
 }
 
 pub fn generate_random_secret(num_bytes: usize) -> String {

@@ -294,6 +294,7 @@ fn build_cluster_routes(
 ) -> Router {
     let mut router = Router::new();
     if include_public_tunnel {
+        cluster.set_inbound_tunnel_mounted(true);
         let cluster_limiter = EndpointRateLimiter::new(oauth_max_per_10s, RATE_LIMIT_WINDOW_MS);
         let cluster_public_routes = Router::new()
             .route(
@@ -1097,19 +1098,80 @@ fn authorize_request(
     if let Some(ref expected) = state.auth_token
         && constant_time_eq(provided.as_bytes(), expected.as_bytes())
     {
+        record_verified_external_origin(headers, state);
         return Ok(Some("bearer".to_string()));
     }
 
     if let Some(ref oauth_svc) = state.oauth {
-        let expected_resource = format!("{}/mcp", oauth_svc.resolve_base_url(headers));
+        let resolved_base = oauth_svc.resolve_base_url(headers);
+        let expected_resource = format!("{resolved_base}/mcp");
         if let Some(client_id) =
             oauth_svc.verify_access_token_for_resource(provided, Some(&expected_resource))
         {
+            if oauth_svc.record_authenticated_base_url(&resolved_base)
+                && let Some(cluster) = state.dispatcher.cluster()
+            {
+                cluster.record_verified_public_url(&resolved_base);
+            }
             return Ok(Some(client_id));
         }
     }
 
     Err(AuthFailure::InvalidToken)
+}
+
+fn record_verified_external_origin(headers: &HeaderMap, state: &HttpState) {
+    let Some(cluster) = state.dispatcher.cluster() else {
+        return;
+    };
+    if let Some(ref oauth_svc) = state.oauth {
+        let base = oauth_svc.resolve_base_url(headers);
+        let _ = oauth_svc.record_authenticated_base_url(&base);
+        cluster.record_verified_public_url(&base);
+        return;
+    }
+    let direct_host = headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let is_loopback_direct = direct_host.is_none_or(|h| {
+        let host_only = h
+            .rsplit_once(':')
+            .map(|(lhs, _)| lhs)
+            .unwrap_or(h)
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        host_only.eq_ignore_ascii_case("localhost")
+            || host_only
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    });
+    let proto = if is_loopback_direct {
+        headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .map(str::trim)
+            .filter(|p| p.eq_ignore_ascii_case("http") || p.eq_ignore_ascii_case("https"))
+            .unwrap_or("http")
+    } else {
+        "https"
+    };
+    let host = if is_loopback_direct {
+        headers
+            .get("x-forwarded-host")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(direct_host)
+    } else {
+        direct_host
+    };
+    if let Some(h) = host {
+        cluster.record_verified_public_url(&format!("{proto}://{h}"));
+    }
 }
 
 fn unauthorized_response(headers: &HeaderMap, state: &HttpState, failure: AuthFailure) -> Response {

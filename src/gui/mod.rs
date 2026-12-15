@@ -674,6 +674,7 @@ impl WaldoGuiApp {
             cluster.attach_config_path(path.clone());
         }
         cluster.set_fallback_oauth_clients(&secrets.oauth_clients);
+        cluster.set_revoked_peer_pubkeys(&secrets.revoked_peer_pubkeys);
         let secrets_io_lock = cluster.secrets_io_lock();
         registry.attach_cluster(Arc::downgrade(&cluster));
         let cluster_snapshot = Arc::new(cluster.snapshot());
@@ -1844,6 +1845,7 @@ impl WaldoGuiApp {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
+        self.cluster.set_inbound_tunnel_mounted(false);
         self.server_error_is_auth_unready = false;
         self.server_status = ServerStatus::Stopped;
     }
@@ -2459,8 +2461,12 @@ impl WaldoGuiApp {
         }
 
         let next_trusted = self.cluster.export_trusted_workers();
-        if self.secrets.trusted_workers != next_trusted {
+        let next_revoked = self.cluster.export_revoked_peer_pubkeys();
+        if self.secrets.trusted_workers != next_trusted
+            || self.secrets.revoked_peer_pubkeys != next_revoked
+        {
             self.secrets.trusted_workers = next_trusted;
+            self.secrets.revoked_peer_pubkeys = next_revoked;
             self.schedule_secrets_persist();
         }
         if self.oauth.is_none() {
