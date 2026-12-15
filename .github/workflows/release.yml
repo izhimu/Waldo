@@ -127,7 +127,19 @@ jobs:
           cp -R target/macos/Waldo.app "$stage/Waldo.app"
           ln -s /Applications "$stage/Applications"
           dmg="target/dist/waldo-${version}-macos-${RELEASE_ARCH}.dmg"
-          hdiutil create -quiet -format UDZO -volname Waldo -srcfolder "$stage" "$dmg"
+          sudo mdutil -i off "$stage" >/dev/null 2>&1 || true
+          sync
+          dmg_ok=0
+          for attempt in 1 2 3 4 5; do
+            rm -f "$dmg"
+            if hdiutil create -format UDZO -volname Waldo -srcfolder "$stage" "$dmg"; then
+              dmg_ok=1
+              break
+            fi
+            echo "hdiutil create failed on attempt ${attempt}/5 (macOS diskimages-helper / Spotlight race); retrying in $((attempt * 3))s..." >&2
+            sleep $((attempt * 3))
+          done
+          test "$dmg_ok" -eq 1
           hdiutil verify "$dmg"
           ./packaging/macos/package-macos-headless.sh "$RELEASE_TAG"
       - name: Test mounted application and headless archive
@@ -137,8 +149,16 @@ jobs:
           version="${RELEASE_TAG#v}"
           dmg="target/dist/waldo-${version}-macos-${RELEASE_ARCH}.dmg"
           volume="$RUNNER_TEMP/waldo-volume"
-          hdiutil attach -readonly -nobrowse -mountpoint "$volume" "$dmg"
-          trap 'hdiutil detach "$volume"' EXIT
+          attach_ok=0
+          for attempt in 1 2 3; do
+            if hdiutil attach -readonly -nobrowse -mountpoint "$volume" "$dmg"; then
+              attach_ok=1
+              break
+            fi
+            sleep $((attempt * 2))
+          done
+          test "$attach_ok" -eq 1
+          trap 'hdiutil detach "$volume" || hdiutil detach -force "$volume" || true' EXIT
           app="$volume/Waldo.app"
           plutil -lint "$app/Contents/Info.plist"
           codesign --verify --strict "$app"

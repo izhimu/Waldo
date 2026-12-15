@@ -1,12 +1,14 @@
 //! Unified frameless window chrome, Wayland/GNOME Gaussian blur capability detection & fallback,
 //! and Win32 DWM / macOS AppKit window appearance synchronization.
 
-use crate::gui::{APP_ID, MACOS_TRAFFIC_LIGHT_POS, Theme};
+#[cfg(any(target_os = "linux", test))]
+use crate::gui::APP_ID;
+use crate::gui::{MACOS_TRAFFIC_LIGHT_POS, Theme};
 #[cfg(target_os = "linux")]
 use crate::platform::paths::user_home_dir;
-#[cfg(any(unix, test))]
+#[cfg(any(target_os = "linux", test))]
 use std::path::PathBuf;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 use gpui::{TitlebarOptions, WindowBackgroundAppearance, point, px};
 use std::sync::OnceLock;

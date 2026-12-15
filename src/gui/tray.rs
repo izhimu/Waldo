@@ -53,6 +53,7 @@ pub(crate) fn pump_windows_tray_messages_if_needed() {
 }
 
 #[cfg(not(windows))]
+#[allow(dead_code)]
 pub(crate) fn pump_windows_tray_messages_if_needed() {}
 
 pub(crate) fn build_tray_menu(lang: Language) -> Option<tray_icon::menu::Menu> {

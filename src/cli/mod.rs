@@ -19,6 +19,7 @@ use crate::config::{
     secrets_path_for_config, user_data_dir, write_private_file,
 };
 use crate::file_queue::FileMutationQueue;
+#[cfg(any(not(feature = "gui"), target_os = "linux"))]
 use crate::i18n::Language;
 use crate::mcp::McpDispatcher;
 use crate::mcp::http::{
