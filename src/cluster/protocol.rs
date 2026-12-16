@@ -214,6 +214,8 @@ pub enum TunnelFrame {
         invite_uri: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         invite_gw_url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audit_entries_json: Option<String>,
     },
     /// Remote MCP tool execution request forwarded from Gateway to Worker.
     ToolCallRequest {
@@ -390,6 +392,12 @@ pub struct RemoteHubManagementSnapshot {
     pub hub_node_id: String,
     pub hub_alias: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hub_os: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hub_arch: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hub_version: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub hub_pubkey_b64: String,
     pub hub_pubkey_fp: String,
     #[serde(default)]
@@ -534,6 +542,18 @@ pub enum RemoteAdminAction {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         visited_nodes: Vec<String>,
     },
+    UpdateNode {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_version: Option<String>,
+    },
+    FetchAuditLogs {
+        #[serde(default = "default_remote_audit_limit")]
+        limit: usize,
+    },
+}
+
+fn default_remote_audit_limit() -> usize {
+    200
 }
 
 /// Mesh-wide idempotent OAuth client registry, token revocation, and scope policy operations.

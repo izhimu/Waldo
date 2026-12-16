@@ -2,6 +2,13 @@ use super::*;
 use crate::i18n::Language;
 use std::sync::{Arc, Mutex};
 
+#[cfg(target_os = "linux")]
+type PlatformInstallation = linux::Installation;
+#[cfg(target_os = "macos")]
+type PlatformInstallation = macos::Installation;
+#[cfg(windows)]
+type PlatformInstallation = windows::Installation;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UpdatePhase {
     Idle,
@@ -69,42 +76,36 @@ struct State {
     snapshot: UpdateSnapshot,
     release: Option<Release>,
     cancel: bool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     restarting: bool,
 }
 
 #[derive(Clone)]
 pub struct Updater {
     state: Arc<Mutex<State>>,
-    #[cfg(target_os = "linux")]
-    installation: Option<Arc<linux::Installation>>,
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    installation: Option<Arc<PlatformInstallation>>,
 }
 
 impl Default for Updater {
     fn default() -> Self {
-        #[cfg(target_os = "linux")]
-        let (installation, install_format, note) = match linux::Installation::detect() {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        let (installation, install_format, note) = match PlatformInstallation::detect() {
             Ok(value) => {
                 let fmt = value.install_format();
                 (Some(Arc::new(value)), Some(fmt), None)
             }
-            Err(linux::DetectError::SourceBuild) => {
+            Err(DetectError::SourceBuild) => {
                 (None, None, Some(UpdateStatusNote::SourceBuildManualHint))
             }
-            Err(linux::DetectError::Invalid(error)) => (
+            Err(DetectError::Invalid(error)) => (
                 None,
                 None,
                 Some(UpdateStatusNote::Custom(format!("{error:#}"))),
             ),
         };
-        #[cfg(not(target_os = "linux"))]
-        let install_format = None;
-        #[cfg(windows)]
-        let note = Some(UpdateStatusNote::WindowsManualHint);
-        #[cfg(target_os = "macos")]
-        let note = Some(UpdateStatusNote::MacOsManualHint);
-        #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
-        let note = Some(UpdateStatusNote::ManualUpgradeRequired);
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        let (install_format, note) = (None, Some(UpdateStatusNote::ManualUpgradeRequired));
 
         Self {
             state: Arc::new(Mutex::new(State {
@@ -121,10 +122,10 @@ impl Default for Updater {
                 },
                 release: None,
                 cancel: false,
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 restarting: false,
             })),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             installation,
         }
     }
@@ -149,16 +150,27 @@ impl Updater {
         self.state.lock().unwrap().snapshot.clone()
     }
 
+    fn effective_raw_build(&self) -> Option<&'static str> {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if let Some(ref inst) = self.installation {
+            return inst.default_build_tag();
+        }
+        option_env!("WALDO_RELEASE_BUILD")
+    }
+
     pub fn check(&self) -> Result<()> {
-        self.check_with(super::check)
+        let raw_build = self.effective_raw_build();
+        self.check_with(|| super::check_for_build_and_edition(raw_build, None))
     }
 
     pub fn check_edition(&self, edition: Option<EditionSwitch>) -> Result<()> {
-        self.check_with(|| super::check_for_edition(edition))
+        let raw_build = self.effective_raw_build();
+        self.check_with(|| super::check_for_build_and_edition(raw_build, edition))
     }
 
     pub fn check_auto(&self) -> Result<()> {
-        self.check_auto_with(super::check)
+        let raw_build = self.effective_raw_build();
+        self.check_auto_with(|| super::check_for_build_and_edition(raw_build, None))
     }
 
     pub(super) fn check_with(&self, fetch: impl FnOnce() -> Result<Check>) -> Result<()> {
@@ -233,27 +245,69 @@ impl Updater {
         Ok(())
     }
 
-    pub fn install(&self) -> Result<()> {
-        self.install_with_progress(|_, _, _| {})
-    }
-
-    pub fn install_with_progress(
-        &self,
-        mut on_progress: impl FnMut(UpdatePhase, u64, u64),
-    ) -> Result<()> {
-        #[cfg(not(target_os = "linux"))]
+    /// Verifies that this installation can be upgraded completely unattended without
+    /// any interactive local privilege prompt (`pkexec`, `osascript`, or Windows UAC).
+    pub fn ensure_unattended_supported(&self) -> Result<()> {
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
-            let _ = &mut on_progress;
-            bail!(
-                "Automatic in-app installation is only supported on Linux packages; please download the update from GitHub Releases"
-            );
+            bail!("Remote self-update is not supported on this operating system");
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
             let installation = self
                 .installation
                 .as_ref()
                 .context("Current installation requires a manual upgrade from GitHub Releases")?;
+            if !installation
+                .install_format()
+                .supports_unattended_remote_update()
+            {
+                bail!(
+                    "Remote unattended upgrade is not supported for {} installations (requires local privilege prompt)",
+                    installation.install_format().label()
+                );
+            }
+            installation.can_install_unattended()
+        }
+    }
+
+    pub fn install(&self) -> Result<()> {
+        self.install_with_progress(|_, _, _| {})
+    }
+
+    pub fn install_unattended(&self) -> Result<()> {
+        self.ensure_unattended_supported()?;
+        self.install_internal(false, |_, _, _| {})
+    }
+
+    pub fn install_with_progress(
+        &self,
+        on_progress: impl FnMut(UpdatePhase, u64, u64),
+    ) -> Result<()> {
+        self.install_internal(true, on_progress)
+    }
+
+    fn install_internal(
+        &self,
+        allow_interactive_elevation: bool,
+        mut on_progress: impl FnMut(UpdatePhase, u64, u64),
+    ) -> Result<()> {
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        {
+            let _ = (allow_interactive_elevation, &mut on_progress);
+            bail!(
+                "Automatic in-app installation is not supported on this OS; please download the update from GitHub Releases"
+            );
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        {
+            let installation = self
+                .installation
+                .as_ref()
+                .context("Current installation requires a manual upgrade from GitHub Releases")?;
+            if !allow_interactive_elevation {
+                installation.can_install_unattended()?;
+            }
             let release = {
                 let mut state = self.state.lock().unwrap();
                 ensure!(
@@ -272,7 +326,12 @@ impl Updater {
                 release
             };
             on_progress(UpdatePhase::Downloading, 0, release.size);
-            let result = installation.install(&release, self, &mut on_progress);
+            let result = installation.install(
+                &release,
+                self,
+                allow_interactive_elevation,
+                &mut on_progress,
+            );
             let mut state = self.state.lock().unwrap();
             if state.cancel {
                 state.cancel = false;
@@ -290,6 +349,24 @@ impl Updater {
         }
     }
 
+    /// Finalizes staged CLI installers (such as launching `msiexec.exe` on Windows MSI installations
+    /// during `waldo update --yes`). No-op for formats whose `install()` already swapped files on disk.
+    pub fn apply_cli_post_install(&self) -> Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if let Some(ref inst) = self.installation {
+            let target = self
+                .state
+                .lock()
+                .unwrap()
+                .snapshot
+                .target_version
+                .clone()
+                .context("Missing target release version")?;
+            inst.apply_cli_post_install(&target)?;
+        }
+        Ok(())
+    }
+
     pub fn cancel(&self) -> bool {
         let mut state = self.state.lock().unwrap();
         if state.snapshot.phase != UpdatePhase::Downloading || state.cancel {
@@ -300,7 +377,6 @@ impl Updater {
         true
     }
 
-    #[cfg(target_os = "linux")]
     pub(super) fn progress(&self, phase: UpdatePhase, bytes: u64) -> Result<()> {
         let mut state = self.state.lock().unwrap();
         ensure!(!state.cancel, "Download cancelled");
@@ -310,9 +386,9 @@ impl Updater {
     }
 
     pub fn restart(&self) -> Result<()> {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         bail!("Please finish upgrading manually and re-open Waldo");
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
             let installation = self
                 .installation

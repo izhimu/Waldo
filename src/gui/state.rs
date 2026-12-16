@@ -24,9 +24,13 @@ pub struct PersistedUiState {
     pub window_width: u32,
     pub window_height: u32,
     pub is_dark: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
     pub language: crate::i18n::Language,
     #[serde(default = "default_true")]
     pub window_blur: bool,
+    #[serde(default)]
+    pub reduce_motion: bool,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -39,8 +43,10 @@ impl Default for PersistedUiState {
             window_width: DEFAULT_WINDOW_WIDTH,
             window_height: DEFAULT_WINDOW_HEIGHT,
             is_dark: true,
+            theme: None,
             language: crate::i18n::Language::default(),
             window_blur: true,
+            reduce_motion: false,
             auto_check_updates: true,
             skipped_update_version: None,
         }
@@ -53,6 +59,10 @@ impl PersistedUiState {
         self.window_height = self
             .window_height
             .clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT);
+        self.theme = self.theme.and_then(|v| {
+            let trimmed = v.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
         self.skipped_update_version = self.skipped_update_version.and_then(|v| {
             let trimmed = v.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_owned())

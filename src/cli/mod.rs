@@ -55,9 +55,14 @@ struct Cli {
     has_gui: bool,
 
     /// Internal restart handoff flag waiting for the previous desktop process to exit
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[arg(long, hide = true)]
     after_update: bool,
+
+    /// Internal Windows restart handoff flag waiting for the previous process PID to exit
+    #[cfg(windows)]
+    #[arg(long, hide = true)]
+    after_update_pid: Option<u32>,
 
     /// Install the Linux XDG application menu entry, icon theme files, and desktop shortcut
     #[cfg(all(target_os = "linux", feature = "gui"))]
@@ -370,6 +375,14 @@ enum NodeCommands {
         #[arg(short, long)]
         config: Option<PathBuf>,
     },
+    /// Remotely upgrade a paired peer node to the latest SHA-256-verified Waldo release and restart its daemon
+    Update {
+        /// Paired peer `node_id` or alias to upgrade over the E2EE management tunnel
+        target: String,
+        /// Path to TOML configuration file
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
 }
 
 fn resolve_cli_config_and_secrets_readonly(
@@ -416,9 +429,14 @@ fn try_main() -> Result<()> {
         return crate::platform::desktop_entry::install();
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     if cli.after_update {
         crate::update::wait_for_old_desktop()?;
+    }
+
+    #[cfg(windows)]
+    if let Some(old_pid) = cli.after_update_pid {
+        crate::update::wait_for_old_process_pid(old_pid);
     }
 
     #[cfg(all(feature = "gui", target_os = "linux"))]
@@ -1616,6 +1634,31 @@ fn run_cli_node_command(action: NodeCommands) -> Result<()> {
             println!("Revoked '{target}' and updated configuration.");
             Ok(())
         }
+        NodeCommands::Update { target, config } => {
+            let (base_url, admin_token) = resolve_local_admin_endpoint(config)?;
+            println!(
+                "Triggering SHA-256 verified remote self-update on peer '{target}' over E2EE tunnel…"
+            );
+            let resp = call_local_admin_json_with_timeout(
+                reqwest::Method::POST,
+                &format!("{base_url}/cluster/local-admin/remote-hub"),
+                &admin_token,
+                Some(&serde_json::to_vec(&LocalAdminRemoteHubCommandRequest {
+                    upstream_id: target.clone(),
+                    action: RemoteAdminAction::UpdateNode {
+                        expected_version: None,
+                    },
+                })?),
+                Duration::from_secs(220),
+            )?;
+            println!(
+                "{}",
+                resp["message"]
+                    .as_str()
+                    .unwrap_or("Remote node upgrade completed.")
+            );
+            Ok(())
+        }
     }
 }
 
@@ -1913,6 +1956,16 @@ fn call_local_admin_json(
     admin_token: &str,
     body: Option<&[u8]>,
 ) -> Result<serde_json::Value> {
+    call_local_admin_json_with_timeout(method, url, admin_token, body, Duration::from_secs(5))
+}
+
+fn call_local_admin_json_with_timeout(
+    method: reqwest::Method,
+    url: &str,
+    admin_token: &str,
+    body: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<serde_json::Value> {
     static LOCAL_CLIENT: std::sync::OnceLock<Option<reqwest::blocking::Client>> =
         std::sync::OnceLock::new();
     let client = LOCAL_CLIENT
@@ -1927,6 +1980,7 @@ fn call_local_admin_json(
         .context("Failed to initialize local HTTP client")?;
     let mut req = client
         .request(method, url)
+        .timeout(timeout)
         .header("authorization", format!("Bearer {admin_token}"));
     if let Some(payload) = body {
         req = req

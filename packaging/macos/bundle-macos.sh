@@ -11,10 +11,10 @@ fi
 
 TARGET="${1:-}"
 if [[ -n "$TARGET" ]]; then
-  cargo build --release --target "$TARGET"
+  WALDO_RELEASE_BUILD="${WALDO_RELEASE_BUILD:-1}" cargo build --release --target "$TARGET"
   BIN_PATH="target/$TARGET/release/waldo"
 else
-  cargo build --release
+  WALDO_RELEASE_BUILD="${WALDO_RELEASE_BUILD:-1}" cargo build --release
   BIN_PATH="target/release/waldo"
 fi
 

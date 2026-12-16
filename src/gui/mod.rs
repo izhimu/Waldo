@@ -7,6 +7,36 @@ pub use assets as icons;
 pub mod components;
 pub mod shell;
 pub mod state;
+pub mod theme;
+pub use theme::{SettingsThemeFilter, WaldoTheme};
+
+/// Category tabs for the unified `920x640px` Master-Detail Settings Workbench Modal.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum SettingsTab {
+    #[default]
+    Appearance,
+    ServerAuth,
+    Diagnostics,
+    Updates,
+}
+
+impl SettingsTab {
+    pub const ALL: [Self; 4] = [
+        Self::Appearance,
+        Self::ServerAuth,
+        Self::Diagnostics,
+        Self::Updates,
+    ];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Appearance => 0,
+            Self::ServerAuth => 1,
+            Self::Diagnostics => 2,
+            Self::Updates => 3,
+        }
+    }
+}
 pub mod tray;
 pub mod views;
 pub use views::{nodes, tabs};
@@ -36,7 +66,7 @@ use crate::mcp::http::{
 };
 use crate::oauth::{OAuthPendingInfo, OAuthService, OAuthSnapshot};
 pub type Theme = perch_ui::ThemePalette;
-use perch_ui::ThemeId;
+use perch_ui::ThemeDescriptor;
 pub(crate) use perch_ui::motion::COPY_FEEDBACK_HOLD;
 use perch_ui::motion::{
     DURATION_FAST, DURATION_STANDARD, KeyedEntrance, PageTransition, ease_out_cubic,
@@ -63,7 +93,7 @@ use gpui::{
     size,
 };
 use similar::{ChangeTag, TextDiff};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -72,16 +102,17 @@ use tokio::sync::oneshot;
 
 const MAX_IN_MEMORY_LOGS: usize = 1000;
 const MAX_VISIBLE_LOG_ROWS: usize = 150;
-pub(crate) const CONTENT_MAX_WIDTH: i32 = 1040;
+pub(crate) const CONTENT_MAX_WIDTH: i32 = perch_ui::shell::CONTENT_MAX_WIDTH as i32;
 pub(crate) const COMPACT_MAX_WIDTH: i32 = 540;
-pub(crate) const WIDE_LAYOUT_BREAKPOINT: f32 = 860.0;
-pub(crate) const SIDEBAR_WIDTH: i32 = 216;
-pub(crate) const WINDOW_CORNER_RADIUS: f32 = 14.0;
+pub(crate) const WIDE_LAYOUT_BREAKPOINT: f32 = perch_ui::shell::WIDE_LAYOUT_BREAKPOINT;
+pub(crate) const SIDEBAR_WIDTH: i32 = perch_ui::shell::SIDEBAR_WIDTH as i32;
+pub(crate) const WINDOW_CORNER_RADIUS: f32 = perch_ui::shell::WINDOW_CORNER_RADIUS;
 /// macOS traffic-light origin `(x, y)` inside `44px` unified headers (`y = 15 + 14/2 = 22px` optical center).
-pub(crate) const MACOS_TRAFFIC_LIGHT_POS: (f32, f32) = (16.0, 15.0);
+pub(crate) const MACOS_TRAFFIC_LIGHT_POS: (f32, f32) = perch_ui::shell::MACOS_TRAFFIC_LIGHT_POS;
 /// Horizontal inset (`px`) reserving clear breathing room to the right of macOS traffic lights (`16..70px`).
-pub(crate) const MACOS_TRAFFIC_LIGHT_CLEARANCE_X: f32 = 82.0;
-pub(crate) const UNIFIED_HEADER_HEIGHT: f32 = 44.0;
+pub(crate) const MACOS_TRAFFIC_LIGHT_CLEARANCE_X: f32 =
+    perch_ui::shell::MACOS_TRAFFIC_LIGHT_CLEARANCE_X;
+pub(crate) const UNIFIED_HEADER_HEIGHT: f32 = perch_ui::shell::UNIFIED_HEADER_HEIGHT;
 pub(crate) const APP_ID: &str = "io.waldo.mcp";
 pub(crate) use shell::*;
 pub(crate) use tray::*;
@@ -114,11 +145,11 @@ pub(crate) enum NavTab {
     Nodes,
     Logs,
     OAuth,
-    Settings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ActiveDialog {
+    Settings,
     LogDetail,
     CommandPalette,
     OAuthNewClient,
@@ -174,11 +205,67 @@ impl WakeSignal {
     }
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum AuditNodeScope {
+    #[default]
+    All,
+    Local,
+    Peer(String),
+}
+
+impl AuditNodeScope {
+    pub(crate) fn matches(&self, effective_node_id: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Local => effective_node_id.eq_ignore_ascii_case("local"),
+            Self::Peer(nid) => effective_node_id.eq_ignore_ascii_case(nid),
+        }
+    }
+}
+
+struct CachedFilteredLogs {
+    revision: u64,
+    filter: LogFilter,
+    node_scope: AuditNodeScope,
+    query: String,
+    indices: Arc<[usize]>,
+}
+
+struct CandidateAuditRecord {
+    entry: AuditEntry,
+    effective_node_id: String,
+    node_alias: Option<String>,
+    parsed_utc: Option<DateTime<Utc>>,
+}
+
+struct NonPeerAuditOrigin {
+    node_id_lower: String,
+    session_id: String,
+    tool: String,
+    status: String,
+    action_fp: String,
+    parsed_utc: Option<DateTime<Utc>>,
+    consumed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PeerUpgradePhase {
+    Upgrading,
+    Restarting { started_at: Instant },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PeerUpgradeTracker {
+    pub target_version: String,
+    pub phase: PeerUpgradePhase,
+}
+
 /// Pre-computed UI row metadata for an `AuditEntry`, wrapped in `Arc` inside `logs`
 /// and using `SharedString` display fields for zero-heap-allocation row rendering.
 #[derive(Clone)]
 pub(crate) struct CachedLogItem {
     pub entry: AuditEntry,
+    pub effective_node_id: String,
     pub tool_label: gpui::SharedString,
     pub target: gpui::SharedString,
     pub table_target: gpui::SharedString,
@@ -190,9 +277,13 @@ pub(crate) struct CachedLogItem {
 }
 
 impl CachedLogItem {
-    fn from_entry(entry: AuditEntry) -> Self {
-        let target_raw = extract_log_target(&entry);
-        let table_target_raw = extract_table_log_target(&entry);
+    fn from_entry_with_node(
+        entry: AuditEntry,
+        effective_node_id: String,
+        node_display_alias: Option<&str>,
+    ) -> Self {
+        let target_raw = extract_log_target_with_alias(&entry, node_display_alias);
+        let table_target_raw = extract_table_log_target_with_alias(&entry, node_display_alias);
         let parsed_utc = DateTime::parse_from_rfc3339(&entry.timestamp)
             .ok()
             .map(|dt| dt.with_timezone(&Utc));
@@ -202,11 +293,22 @@ impl CachedLogItem {
         let err_str = entry.error.as_deref().unwrap_or("");
         let client_str = entry.client_id.as_deref().unwrap_or("");
         let mut search_haystack = String::with_capacity(
-            entry.tool.len() + target_raw.len() + err_str.len() + client_str.len() + 4,
+            entry.tool.len()
+                + target_raw.len()
+                + err_str.len()
+                + client_str.len()
+                + effective_node_id.len()
+                + 8,
         );
         search_haystack.push_str(&entry.tool.to_lowercase());
         search_haystack.push('\n');
         search_haystack.push_str(&target_raw.to_lowercase());
+        search_haystack.push('\n');
+        search_haystack.push_str(&effective_node_id.to_lowercase());
+        if let Some(alias) = node_display_alias {
+            search_haystack.push('\n');
+            search_haystack.push_str(&alias.to_lowercase());
+        }
         if !client_str.is_empty() {
             search_haystack.push('\n');
             search_haystack.push_str(&client_str.to_lowercase());
@@ -219,6 +321,7 @@ impl CachedLogItem {
 
         Self {
             entry,
+            effective_node_id,
             tool_label,
             target: target_raw.into(),
             table_target: table_target_raw.into(),
@@ -246,9 +349,13 @@ pub(crate) struct InspectedLogCache {
 }
 
 impl InspectedLogCache {
-    fn from_entry(entry: AuditEntry, lang: Language) -> Self {
+    fn from_entry_with_node(
+        entry: AuditEntry,
+        node_display_alias: Option<&str>,
+        lang: Language,
+    ) -> Self {
         let tr = lang.tr();
-        let target = extract_log_target(&entry);
+        let target = extract_log_target_with_alias(&entry, node_display_alias);
         let is_blocked = entry.status != "ok";
         let error_reason = entry
             .error
@@ -260,8 +367,10 @@ impl InspectedLogCache {
         let json_lines = pretty_args.lines().count().max(1) as i32;
         let title = format!("{} · {}", entry.tool, format_clock_time(&entry.timestamp));
         let client_display = entry.client_id.as_deref().map(format_client_display_name);
-        let description = lang.fmt_log_detail_description(
+        let node_label = node_display_alias.unwrap_or(tr.logs_scope_local_node);
+        let description = lang.fmt_log_detail_node_description(
             entry.duration_ms,
+            Some(node_label),
             client_display.as_deref(),
             entry.session_id.as_deref().unwrap_or("-"),
         );
@@ -299,11 +408,22 @@ pub(crate) enum ServerStatus {
 
 enum RuntimeEvent {
     AuditEntry(Box<AuditEntry>),
-    LogsReloaded(Vec<AuditEntry>),
+    CrossNodeLogsReloaded {
+        local_entries: Option<Vec<AuditEntry>>,
+        remote_entries: Vec<AuditEntry>,
+        legacy_peers: HashSet<String>,
+        manual: bool,
+    },
     OAuthChanged,
     ClusterChanged,
     LanKnockFinished(Result<(), String>),
     RemoteAdminFinished(Result<(String, Option<String>), String>),
+    PeerUpgradeFinished {
+        node_id: String,
+        node_alias: String,
+        from_version: String,
+        result: Result<String, String>,
+    },
     MeshOAuthSyncErrors(Vec<String>),
     ServerStatusChanged {
         generation: u64,
@@ -547,6 +667,7 @@ pub struct WaldoGuiApp {
     pub(crate) pending_revoke_node_id: Option<String>,
     pub(crate) join_upstream_form: JoinUpstreamForm,
     pub(crate) expanded_worker_nodes: HashSet<String>,
+    pub(crate) peer_upgrades: HashMap<String, PeerUpgradeTracker>,
     pub(crate) dispatcher: Arc<McpDispatcher>,
     pub(crate) sessions: SessionStore,
 
@@ -574,6 +695,9 @@ pub struct WaldoGuiApp {
     pub(crate) active_tab: NavTab,
     pub(crate) nodes_subtab: NodesSubTab,
     pub(crate) active_dialog: Option<ActiveDialog>,
+    pub(crate) settings_tab: SettingsTab,
+    pub(crate) theme_filter: SettingsThemeFilter,
+    pub(crate) theme: WaldoTheme,
     pub(crate) is_dark: bool,
     pub(crate) language: Language,
     pub(crate) oauth_snapshot: Option<Arc<OAuthSnapshot>>,
@@ -585,9 +709,15 @@ pub struct WaldoGuiApp {
     pub(crate) ipc_window_wakeup: Arc<AtomicBool>,
     pub(crate) pending_clipboard_text: Option<String>,
     pub(crate) last_alerted_remote_pending_key: Option<String>,
+    local_raw_logs: VecDeque<AuditEntry>,
+    remote_raw_logs: Vec<AuditEntry>,
+    pub(crate) legacy_audit_peers: HashSet<String>,
+    pub(crate) remote_logs_syncing: bool,
+    last_remote_logs_sync_at: Option<Instant>,
+    pub(crate) log_node_scope: AuditNodeScope,
     pub(crate) logs: VecDeque<Arc<CachedLogItem>>,
     pub(crate) logs_revision: u64,
-    cached_filtered_logs: Option<(u64, LogFilter, String, Arc<[usize]>)>,
+    cached_filtered_logs: Option<CachedFilteredLogs>,
     pub(crate) blocked_log_count: usize,
     pub(crate) log_search: String,
     pub(crate) log_filter: LogFilter,
@@ -630,11 +760,14 @@ impl WaldoGuiApp {
             None => PersistedSecrets::default(),
         };
         let ui_state_path = config_path.as_deref().map(ui_state_path_for_config);
-        let ui_state = match &ui_state_path {
+        let mut ui_state = match &ui_state_path {
             Some(path) => PersistedUiState::load_or_default(path),
             None => PersistedUiState::default(),
         };
-        let initial_is_dark = ui_state.is_dark;
+        let initial_theme =
+            WaldoTheme::from_id_or_is_dark(ui_state.theme.as_deref(), ui_state.is_dark);
+        let initial_is_dark = initial_theme.is_dark();
+        ui_state.is_dark = initial_is_dark;
         let initial_language = ui_state.language;
 
         let security = Arc::new(SecurityGuard::from_config(&config.security)?);
@@ -722,10 +855,22 @@ impl WaldoGuiApp {
             .as_deref()
             .map(|p| load_recent_audit_entries(p, MAX_IN_MEMORY_LOGS))
             .unwrap_or_default();
+        let mut local_raw_logs = VecDeque::with_capacity(initial_entries.len().max(64));
         let mut initial_logs = VecDeque::with_capacity(initial_entries.len().max(64));
         let mut blocked_log_count = 0usize;
         for entry in initial_entries {
-            let item = Arc::new(CachedLogItem::from_entry(entry));
+            let (eff_nid, alias_opt) = resolve_entry_node_identity_against(
+                &entry,
+                &config.cluster.node_id,
+                &config.cluster.node_alias,
+                &cluster_snapshot.peers,
+            );
+            local_raw_logs.push_back(entry.clone());
+            let item = Arc::new(CachedLogItem::from_entry_with_node(
+                entry,
+                eff_nid,
+                alias_opt.as_deref(),
+            ));
             if item.is_blocked {
                 blocked_log_count += 1;
             }
@@ -733,6 +878,15 @@ impl WaldoGuiApp {
         }
 
         let (event_tx, event_rx) = std::sync::mpsc::channel();
+        let wake_signal = WakeSignal::default();
+        {
+            let restart_tx = event_tx.clone();
+            let restart_wake = wake_signal.clone();
+            cluster.set_gui_restart_handler(Arc::new(move || {
+                let _ = restart_tx.send(RuntimeEvent::UpdateRestartFinished { ok: true });
+                restart_wake.wake();
+            }));
+        }
         let runtime = if auto_start {
             Some(build_gui_tokio_runtime()?)
         } else {
@@ -771,6 +925,7 @@ impl WaldoGuiApp {
             pending_revoke_node_id: None,
             join_upstream_form,
             expanded_worker_nodes,
+            peer_upgrades: HashMap::new(),
             dispatcher,
             sessions,
             runtime,
@@ -780,7 +935,7 @@ impl WaldoGuiApp {
             server_error_is_auth_unready: false,
             event_tx,
             event_rx,
-            wake_signal: WakeSignal::default(),
+            wake_signal,
             listeners_spawned: false,
             auto_start_server: auto_start,
             tray_init_attempted: false,
@@ -794,6 +949,9 @@ impl WaldoGuiApp {
             active_tab: NavTab::Status,
             nodes_subtab: NodesSubTab::Peers,
             active_dialog: None,
+            settings_tab: SettingsTab::Appearance,
+            theme_filter: SettingsThemeFilter::All,
+            theme: initial_theme,
             is_dark: initial_is_dark,
             language: initial_language,
             oauth_snapshot,
@@ -805,6 +963,12 @@ impl WaldoGuiApp {
             ipc_window_wakeup: Arc::new(AtomicBool::new(false)),
             pending_clipboard_text: None,
             last_alerted_remote_pending_key: None,
+            local_raw_logs,
+            remote_raw_logs: Vec::new(),
+            legacy_audit_peers: HashSet::new(),
+            remote_logs_syncing: false,
+            last_remote_logs_sync_at: None,
+            log_node_scope: AuditNodeScope::All,
             logs: initial_logs,
             logs_revision: 1,
             cached_filtered_logs: None,
@@ -850,6 +1014,26 @@ impl WaldoGuiApp {
 
     pub(crate) fn open_dialog(&mut self, dlg: ActiveDialog) {
         self.active_dialog = Some(dlg);
+    }
+
+    pub(crate) fn open_settings_dialog(&mut self) {
+        self.sync_settings_draft();
+        self.active_dialog = Some(ActiveDialog::Settings);
+    }
+
+    pub(crate) fn open_settings_tab(&mut self, tab: SettingsTab) {
+        self.settings_tab = tab;
+        self.open_settings_dialog();
+    }
+
+    pub(crate) fn toggle_settings_dialog(&mut self) -> bool {
+        if self.active_dialog == Some(ActiveDialog::Settings) {
+            self.close_dialog(ActiveDialog::Settings);
+            false
+        } else {
+            self.open_settings_dialog();
+            true
+        }
     }
 
     pub(crate) fn close_dialog(&mut self, dlg: ActiveDialog) {
@@ -1062,7 +1246,7 @@ impl WaldoGuiApp {
             let _ = tray.set_tooltip(Some(lang.tr().tray_tooltip));
         }
         if let Some(prev) = self.inspected_log.take() {
-            self.inspected_log = Some(InspectedLogCache::from_entry(prev.entry, lang));
+            self.inspect_log_entry(&prev.entry);
         }
         if self.server_error_is_auth_unready && matches!(self.server_status, ServerStatus::Error(_))
         {
@@ -1076,9 +1260,21 @@ impl WaldoGuiApp {
         self.show_toast(lang.tr().toast_language_switched);
     }
 
-    pub(crate) fn toggle_appearance_internal(&mut self) {
-        self.is_dark = !self.is_dark;
+    pub(crate) fn set_theme_internal(&mut self, next_theme: WaldoTheme) {
+        self.theme = next_theme;
+        self.is_dark = next_theme.is_dark();
         self.ui_state.is_dark = self.is_dark;
+        self.ui_state.theme = Some(next_theme.as_str().to_string());
+        self.flush_ui_state();
+    }
+
+    pub(crate) fn toggle_appearance_internal(&mut self) {
+        let next = self.theme.toggled_mode_pair();
+        self.set_theme_internal(next);
+    }
+
+    pub(crate) fn set_reduce_motion(&mut self, enabled: bool) {
+        self.ui_state.reduce_motion = enabled;
         self.flush_ui_state();
     }
 
@@ -1598,7 +1794,7 @@ impl WaldoGuiApp {
         }
         if self.update_ui.prompted_version.as_deref() != Some(version.as_str()) {
             self.update_ui.prompted_version = Some(version);
-            if self.active_tab != NavTab::Settings {
+            if self.active_dialog != Some(ActiveDialog::Settings) {
                 self.update_ui.prompt_open = true;
             }
         }
@@ -1617,11 +1813,11 @@ impl WaldoGuiApp {
                     self.update_ui.pending_toast =
                         Some(self.language.fmt_toast_update_ready(version));
                 }
-                if self.active_tab != NavTab::Settings {
+                if self.active_dialog != Some(ActiveDialog::Settings) {
                     self.update_ui.prompt_open = true;
                 }
             }
-            UpdatePhase::Failed if self.active_tab != NavTab::Settings => {
+            UpdatePhase::Failed if self.active_dialog != Some(ActiveDialog::Settings) => {
                 let msg = snap
                     .localized_message(self.language)
                     .unwrap_or_else(|| self.language.tr().update_failed_fallback.to_string());
@@ -2229,27 +2425,181 @@ impl WaldoGuiApp {
         Ok(next_alias)
     }
 
-    pub(crate) fn push_log_entry(&mut self, entry: AuditEntry) {
-        let item = Arc::new(CachedLogItem::from_entry(entry));
-        if item.is_blocked {
-            self.blocked_log_count += 1;
-        }
-        self.logs.push_front(item);
-        while self.logs.len() > MAX_IN_MEMORY_LOGS {
-            if let Some(evicted) = self.logs.pop_back()
-                && evicted.is_blocked
-            {
-                self.blocked_log_count = self.blocked_log_count.saturating_sub(1);
-            }
-        }
-        self.logs_revision = self.logs_revision.wrapping_add(1);
+    fn resolve_entry_node_identity(&self, entry: &AuditEntry) -> (String, Option<String>) {
+        resolve_entry_node_identity_against(
+            entry,
+            &self.config.cluster.node_id,
+            &self.config.cluster.node_alias,
+            &self.cluster_snapshot.peers,
+        )
     }
 
-    fn replace_logs(&mut self, entries: Vec<AuditEntry>) {
+    pub(crate) fn push_log_entry(&mut self, entry: AuditEntry) {
+        self.local_raw_logs.push_front(entry.clone());
+        while self.local_raw_logs.len() > MAX_IN_MEMORY_LOGS {
+            self.local_raw_logs.pop_back();
+        }
+        if self.remote_raw_logs.is_empty() {
+            let (eff_nid, alias_opt) = self.resolve_entry_node_identity(&entry);
+            let item = Arc::new(CachedLogItem::from_entry_with_node(
+                entry,
+                eff_nid,
+                alias_opt.as_deref(),
+            ));
+            if item.is_blocked {
+                self.blocked_log_count += 1;
+            }
+            self.logs.push_front(item);
+            while self.logs.len() > MAX_IN_MEMORY_LOGS {
+                if let Some(evicted) = self.logs.pop_back()
+                    && evicted.is_blocked
+                {
+                    self.blocked_log_count = self.blocked_log_count.saturating_sub(1);
+                }
+            }
+            self.logs_revision = self.logs_revision.wrapping_add(1);
+        } else {
+            self.rebuild_merged_logs();
+        }
+    }
+
+    fn rebuild_merged_logs(&mut self) {
+        let cap = MAX_IN_MEMORY_LOGS * 2;
+        let mut combined: Vec<CandidateAuditRecord> =
+            Vec::with_capacity(self.local_raw_logs.len() + self.remote_raw_logs.len());
+
+        for entry in &self.local_raw_logs {
+            let (eff_nid, alias_opt) = self.resolve_entry_node_identity(entry);
+            let ts = DateTime::parse_from_rfc3339(&entry.timestamp)
+                .ok()
+                .map(|dt| dt.with_timezone(&Utc));
+            combined.push(CandidateAuditRecord {
+                entry: entry.clone(),
+                effective_node_id: eff_nid,
+                node_alias: alias_opt,
+                parsed_utc: ts,
+            });
+        }
+        for entry in &self.remote_raw_logs {
+            let (eff_nid, alias_opt) = self.resolve_entry_node_identity(entry);
+            let ts = DateTime::parse_from_rfc3339(&entry.timestamp)
+                .ok()
+                .map(|dt| dt.with_timezone(&Utc));
+            combined.push(CandidateAuditRecord {
+                entry: entry.clone(),
+                effective_node_id: eff_nid,
+                node_alias: alias_opt,
+                parsed_utc: ts,
+            });
+        }
+
+        // Sort newest-first; tie-break non-hop originating client records ahead of relayed worker-hop copies.
+        combined.sort_by(|a, b| {
+            let ts_cmp = match (&b.parsed_utc, &a.parsed_utc) {
+                (Some(tb), Some(ta)) => tb.cmp(ta),
+                _ => b.entry.timestamp.cmp(&a.entry.timestamp),
+            };
+            ts_cmp.then_with(|| {
+                let a_is_hop = a
+                    .entry
+                    .client_id
+                    .as_deref()
+                    .is_some_and(is_relayed_hop_client_id);
+                let b_is_hop = b
+                    .entry
+                    .client_id
+                    .as_deref()
+                    .is_some_and(is_relayed_hop_client_id);
+                a_is_hop.cmp(&b_is_hop)
+            })
+        });
+
+        let mut non_peer_origins: Vec<NonPeerAuditOrigin> = combined
+            .iter()
+            .filter(|rec| {
+                !rec.entry
+                    .client_id
+                    .as_deref()
+                    .is_some_and(is_relayed_hop_client_id)
+            })
+            .filter_map(|rec| {
+                let sess = rec.entry.session_id.as_deref()?.trim();
+                if sess.is_empty() {
+                    return None;
+                }
+                Some(NonPeerAuditOrigin {
+                    node_id_lower: rec.effective_node_id.to_ascii_lowercase(),
+                    session_id: sess.to_string(),
+                    tool: rec.entry.tool.clone(),
+                    status: rec.entry.status.clone(),
+                    action_fp: audit_action_target_fingerprint(&rec.entry),
+                    parsed_utc: rec.parsed_utc,
+                    consumed: false,
+                })
+            })
+            .collect();
+
+        let mut deduped: Vec<Arc<CachedLogItem>> = Vec::with_capacity(combined.len().min(cap));
+        let mut exact_seen: HashSet<(String, String, String, String, String, String)> =
+            HashSet::new();
+
+        for rec in combined {
+            let entry = rec.entry;
+            let eff_nid = rec.effective_node_id;
+            let alias_opt = rec.node_alias;
+            let parsed_ts = rec.parsed_utc;
+            let client_str = entry.client_id.as_deref().unwrap_or("");
+            let sess_str = entry.session_id.as_deref().unwrap_or("").trim();
+            let eff_nid_lower = eff_nid.to_ascii_lowercase();
+            let action_fp = audit_action_target_fingerprint(&entry);
+
+            // 1. Exact duplicate guard across local & remote reloads
+            let exact_key = (
+                entry.timestamp.clone(),
+                sess_str.to_string(),
+                client_str.to_string(),
+                eff_nid_lower.clone(),
+                entry.tool.clone(),
+                action_fp.clone(),
+            );
+            if !exact_seen.insert(exact_key) {
+                continue;
+            }
+
+            // 2. Order-independent 1-to-1 relayed worker-hop deduplication (resilient to +-5s NTP clock skew):
+            // covers `peer:<alias>`, `<cid>@peer:<alias>`, `gw:<alias>`, and `<cid>@gw:<alias>` worker records.
+            if is_relayed_hop_client_id(client_str)
+                && !sess_str.is_empty()
+                && let Some(orig) = non_peer_origins.iter_mut().find(|orig| {
+                    !orig.consumed
+                        && orig.node_id_lower == eff_nid_lower
+                        && orig.session_id == sess_str
+                        && orig.tool == entry.tool
+                        && orig.status == entry.status
+                        && orig.action_fp == action_fp
+                        && match (orig.parsed_utc, parsed_ts) {
+                            (Some(t1), Some(t2)) => (t1 - t2).num_seconds().abs() <= 5,
+                            _ => true,
+                        }
+                })
+            {
+                orig.consumed = true;
+                continue;
+            }
+
+            deduped.push(Arc::new(CachedLogItem::from_entry_with_node(
+                entry,
+                eff_nid,
+                alias_opt.as_deref(),
+            )));
+            if deduped.len() >= cap {
+                break;
+            }
+        }
+
         self.logs.clear();
         self.blocked_log_count = 0;
-        for entry in entries.into_iter().take(MAX_IN_MEMORY_LOGS) {
-            let item = Arc::new(CachedLogItem::from_entry(entry));
+        for item in deduped {
             if item.is_blocked {
                 self.blocked_log_count += 1;
             }
@@ -2258,8 +2608,60 @@ impl WaldoGuiApp {
         self.logs_revision = self.logs_revision.wrapping_add(1);
     }
 
+    pub(crate) fn merge_cross_node_logs(
+        &mut self,
+        local_entries: Option<Vec<AuditEntry>>,
+        remote_entries: Vec<AuditEntry>,
+        legacy_peers: HashSet<String>,
+    ) {
+        if let Some(disk_entries) = local_entries {
+            // Retain any live in-memory `AuditEntry` events that arrived while the background disk/network
+            // reload was in flight and were not yet present in the disk snapshot.
+            let disk_keys: HashSet<(String, String, String)> = disk_entries
+                .iter()
+                .map(|e| {
+                    (
+                        e.timestamp.clone(),
+                        e.session_id.clone().unwrap_or_default(),
+                        e.tool.clone(),
+                    )
+                })
+                .collect();
+            let newest_disk_ts = disk_entries.first().map(|e| e.timestamp.as_str());
+            let mut merged_local: VecDeque<AuditEntry> =
+                VecDeque::with_capacity(disk_entries.len().min(MAX_IN_MEMORY_LOGS) + 8);
+            for live in &self.local_raw_logs {
+                let key = (
+                    live.timestamp.clone(),
+                    live.session_id.clone().unwrap_or_default(),
+                    live.tool.clone(),
+                );
+                if !disk_keys.contains(&key)
+                    && newest_disk_ts.is_none_or(|ts| live.timestamp.as_str() >= ts)
+                {
+                    merged_local.push_back(live.clone());
+                }
+            }
+            for entry in disk_entries {
+                if merged_local.len() >= MAX_IN_MEMORY_LOGS {
+                    break;
+                }
+                merged_local.push_back(entry);
+            }
+            self.local_raw_logs = merged_local;
+        }
+        self.remote_raw_logs = remote_entries;
+        self.legacy_audit_peers = legacy_peers;
+        self.rebuild_merged_logs();
+    }
+
     pub(crate) fn inspect_log_entry(&mut self, entry: &AuditEntry) {
-        self.inspected_log = Some(InspectedLogCache::from_entry(entry.clone(), self.language));
+        let (_, alias_opt) = self.resolve_entry_node_identity(entry);
+        self.inspected_log = Some(InspectedLogCache::from_entry_with_node(
+            entry.clone(),
+            alias_opt.as_deref(),
+            self.language,
+        ));
     }
 
     pub(crate) fn drain_events(&mut self) -> bool {
@@ -2270,8 +2672,19 @@ impl WaldoGuiApp {
                 RuntimeEvent::AuditEntry(entry) => {
                     self.push_log_entry(*entry);
                 }
-                RuntimeEvent::LogsReloaded(entries) => {
-                    self.replace_logs(entries);
+                RuntimeEvent::CrossNodeLogsReloaded {
+                    local_entries,
+                    remote_entries,
+                    legacy_peers,
+                    manual,
+                } => {
+                    self.remote_logs_syncing = false;
+                    self.last_remote_logs_sync_at = Some(Instant::now());
+                    self.merge_cross_node_logs(local_entries, remote_entries, legacy_peers);
+                    if manual {
+                        let (scoped_total, _) = self.scoped_log_counts();
+                        self.show_toast(self.language.fmt_synced_logs_toast(scoped_total));
+                    }
                 }
                 RuntimeEvent::OAuthChanged => {
                     self.refresh_oauth_snapshot();
@@ -2308,6 +2721,45 @@ impl WaldoGuiApp {
                         }
                     }
                 },
+                RuntimeEvent::PeerUpgradeFinished {
+                    node_id,
+                    node_alias,
+                    from_version,
+                    result,
+                } => {
+                    let key = node_id.to_ascii_lowercase();
+                    match result {
+                        Ok(msg) => {
+                            if msg.contains("restarting") {
+                                if let Some(entry) = self.peer_upgrades.get_mut(&key) {
+                                    if let Some(actual_ver) = parse_upgraded_target_version(&msg) {
+                                        entry.target_version = actual_ver;
+                                    }
+                                    entry.phase = PeerUpgradePhase::Restarting {
+                                        started_at: Instant::now(),
+                                    };
+                                }
+                            } else {
+                                self.peer_upgrades.remove(&key);
+                            }
+                            self.show_toast(
+                                self.language.fmt_toast_node_upgraded(&node_alias, &msg),
+                            );
+                        }
+                        Err(err) => {
+                            self.peer_upgrades.remove(&key);
+                            let is_legacy = err.contains("Malformed RemoteAdminAction")
+                                && err.contains("update_node");
+                            let toast = if is_legacy {
+                                self.language
+                                    .fmt_toast_node_upgrade_legacy(&node_alias, &from_version)
+                            } else {
+                                self.language.fmt_toast_node_upgraded(&node_alias, &err)
+                            };
+                            self.show_toast(toast);
+                        }
+                    }
+                }
                 RuntimeEvent::MeshOAuthSyncErrors(errs) => {
                     if let Some(first) = errs.first() {
                         self.show_toast(first.clone());
@@ -2502,6 +2954,17 @@ impl WaldoGuiApp {
         }
 
         self.cluster_snapshot = snap;
+        self.reconcile_peer_upgrade_trackers();
+        if !self.cluster_snapshot.peers.is_empty()
+            && let AuditNodeScope::Peer(ref selected_nid) = self.log_node_scope
+            && !self
+                .cluster_snapshot
+                .peers
+                .iter()
+                .any(|p| p.node_id.eq_ignore_ascii_case(selected_nid))
+        {
+            self.log_node_scope = AuditNodeScope::All;
+        }
         if mcp_http_changed {
             if matches!(self.server_status, ServerStatus::Running { .. }) {
                 self.restart_server();
@@ -2621,6 +3084,126 @@ impl WaldoGuiApp {
                 self.show_toast(err.to_string());
             }
         }
+    }
+
+    pub(crate) fn latest_known_release_version(&self) -> semver::Version {
+        let local_ver = semver::Version::parse(env!("CARGO_PKG_VERSION"))
+            .unwrap_or_else(|_| semver::Version::new(0, 2, 5));
+        if let Some(target_raw) = self
+            .update_ui
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.target_version.as_deref())
+            && let Ok(remote_ver) =
+                semver::Version::parse(target_raw.trim().trim_start_matches('v'))
+            && remote_ver > local_ver
+        {
+            return remote_ver;
+        }
+        local_ver
+    }
+
+    /// Returns `Some((peer_ver, latest_ver))` when `peer_version_raw` is a valid SemVer strictly
+    /// older than `self.latest_known_release_version()`.
+    #[cfg(test)]
+    pub(crate) fn peer_upgrade_available(
+        &self,
+        peer_version_raw: &str,
+    ) -> Option<(semver::Version, semver::Version)> {
+        let latest = self.latest_known_release_version();
+        let peer_ver = parse_peer_semver(peer_version_raw)?;
+        (peer_ver < latest).then_some((peer_ver, latest))
+    }
+
+    fn reconcile_peer_upgrade_trackers(&mut self) {
+        if self.peer_upgrades.is_empty() {
+            return;
+        }
+        let peers = &self.cluster_snapshot.peers;
+        self.peer_upgrades.retain(|nid_lower, tracker| {
+            if let PeerUpgradePhase::Restarting { started_at } = tracker.phase
+                && started_at.elapsed() >= Duration::from_secs(75)
+            {
+                return false;
+            }
+            if let Some(peer) = peers
+                .iter()
+                .find(|p| p.node_id.eq_ignore_ascii_case(nid_lower) && p.online)
+                && let (Ok(cur_v), Ok(tgt_v)) = (
+                    semver::Version::parse(peer.version.trim().trim_start_matches('v')),
+                    semver::Version::parse(tracker.target_version.trim().trim_start_matches('v')),
+                )
+                && cur_v >= tgt_v
+            {
+                return false;
+            }
+            true
+        });
+    }
+
+    pub(crate) fn dispatch_peer_node_upgrade(
+        &mut self,
+        admin_route_id: String,
+        node_id: String,
+        node_alias: String,
+        current_version: String,
+    ) {
+        let key = node_id.to_ascii_lowercase();
+        if self.peer_upgrades.contains_key(&key) {
+            return;
+        }
+        if let Err(err) = self.ensure_runtime() {
+            self.show_toast(err.to_string());
+            return;
+        }
+        if self.runtime.is_none() {
+            return;
+        }
+        let target_version = self.latest_known_release_version().to_string();
+        let confirmed_github_version = self
+            .update_ui
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.target_version.as_deref())
+            .and_then(parse_peer_semver)
+            .map(|v| v.to_string());
+        self.peer_upgrades.insert(
+            key,
+            PeerUpgradeTracker {
+                target_version: target_version.clone(),
+                phase: PeerUpgradePhase::Upgrading,
+            },
+        );
+        self.show_toast(
+            self.language
+                .fmt_toast_node_upgrading(&node_alias, &target_version),
+        );
+        let Some(ref rt) = self.runtime else {
+            return;
+        };
+
+        let cluster = self.cluster.clone();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_signal.clone();
+        rt.spawn(async move {
+            let res = cluster
+                .send_remote_admin_action(
+                    &admin_route_id,
+                    RemoteAdminAction::UpdateNode {
+                        expected_version: confirmed_github_version,
+                    },
+                )
+                .await
+                .map(|(msg, _, _)| msg)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(RuntimeEvent::PeerUpgradeFinished {
+                node_id,
+                node_alias,
+                from_version: current_version,
+                result: res,
+            });
+            wake.wake();
+        });
     }
 
     pub(crate) fn dispatch_remote_hub_action(
@@ -3436,41 +4019,99 @@ impl WaldoGuiApp {
         None
     }
 
+    pub(crate) fn scoped_log_counts(&self) -> (usize, usize) {
+        if self.log_node_scope == AuditNodeScope::All {
+            return (self.logs.len(), self.blocked_log_count);
+        }
+        let mut total = 0usize;
+        let mut blocked = 0usize;
+        for item in &self.logs {
+            if self.log_node_scope.matches(&item.effective_node_id) {
+                total += 1;
+                if item.is_blocked {
+                    blocked += 1;
+                }
+            }
+        }
+        (total, blocked)
+    }
+
+    pub(crate) fn maybe_auto_sync_remote_logs(&mut self) {
+        if self.remote_logs_syncing || self.runtime.is_none() {
+            return;
+        }
+        let has_online_managed_peer = self.config.cluster.management_enabled
+            && self
+                .cluster_snapshot
+                .peers
+                .iter()
+                .any(|p| p.online && p.admin_route_id.is_some());
+        if !has_online_managed_peer {
+            return;
+        }
+        let stale = self
+            .last_remote_logs_sync_at
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(12));
+        if stale {
+            self.trigger_log_reload_internal(false);
+        }
+    }
+
     pub(crate) fn request_log_reload(&mut self) -> Option<usize> {
-        let Some(path) = self.audit.log_file() else {
-            self.logs.clear();
-            self.blocked_log_count = 0;
-            self.logs_revision = self.logs_revision.wrapping_add(1);
-            return Some(0);
-        };
+        self.trigger_log_reload_internal(true)
+    }
+
+    fn trigger_log_reload_internal(&mut self, manual: bool) -> Option<usize> {
+        let local_path = self.audit.log_file();
         if let Some(ref rt) = self.runtime {
+            if self.remote_logs_syncing {
+                return None;
+            }
+            self.remote_logs_syncing = true;
+            let cluster = self.cluster.clone();
             let tx = self.event_tx.clone();
             let wake = self.wake_signal.clone();
-            rt.spawn_blocking(move || {
-                let entries = load_recent_audit_entries(&path, MAX_IN_MEMORY_LOGS);
-                let _ = tx.send(RuntimeEvent::LogsReloaded(entries));
+            rt.spawn(async move {
+                let local_fut = tokio::task::spawn_blocking(move || {
+                    local_path.map(|p| load_recent_audit_entries(&p, MAX_IN_MEMORY_LOGS))
+                });
+                let remote_fut = cluster.fetch_all_peers_audit_logs(250);
+                let (local_res, (remote_entries, legacy_peers)) =
+                    tokio::join!(local_fut, remote_fut);
+                let local_entries = local_res.ok().flatten();
+                let _ = tx.send(RuntimeEvent::CrossNodeLogsReloaded {
+                    local_entries,
+                    remote_entries,
+                    legacy_peers,
+                    manual,
+                });
                 wake.wake();
             });
             None
         } else {
-            let entries = load_recent_audit_entries(&path, MAX_IN_MEMORY_LOGS);
-            let count = entries.len();
-            self.replace_logs(entries);
-            Some(count)
+            let entries = local_path.map(|p| load_recent_audit_entries(&p, MAX_IN_MEMORY_LOGS));
+            let remote = self.remote_raw_logs.clone();
+            let legacy = self.legacy_audit_peers.clone();
+            self.merge_cross_node_logs(entries, remote, legacy);
+            Some(self.scoped_log_counts().0)
         }
     }
 
     pub(crate) fn filtered_log_indices(&mut self) -> Arc<[usize]> {
         let q = self.log_search.trim().to_lowercase();
-        if let Some((rev, flt, ref cached_q, ref cached_indices)) = self.cached_filtered_logs
-            && rev == self.logs_revision
-            && flt == self.log_filter
-            && cached_q == &q
+        if let Some(ref cached) = self.cached_filtered_logs
+            && cached.revision == self.logs_revision
+            && cached.filter == self.log_filter
+            && cached.node_scope == self.log_node_scope
+            && cached.query == q
         {
-            return cached_indices.clone();
+            return cached.indices.clone();
         }
         let mut indices = Vec::with_capacity(MAX_VISIBLE_LOG_ROWS.min(self.logs.len()));
         for (idx, item) in self.logs.iter().enumerate() {
+            if !self.log_node_scope.matches(&item.effective_node_id) {
+                continue;
+            }
             if !self.log_filter.matches(item) {
                 continue;
             }
@@ -3483,8 +4124,13 @@ impl WaldoGuiApp {
             }
         }
         let arc_indices: Arc<[usize]> = Arc::from(indices);
-        self.cached_filtered_logs =
-            Some((self.logs_revision, self.log_filter, q, arc_indices.clone()));
+        self.cached_filtered_logs = Some(CachedFilteredLogs {
+            revision: self.logs_revision,
+            filter: self.log_filter,
+            node_scope: self.log_node_scope.clone(),
+            query: q,
+            indices: arc_indices.clone(),
+        });
         arc_indices
     }
 
@@ -3634,14 +4280,14 @@ impl Drop for WaldoGuiApp {
 }
 
 pub fn waldo_dark_theme() -> Theme {
-    ThemeId::WaldoDark.palette()
+    WaldoTheme::Dark.palette()
 }
 
 pub fn waldo_light_theme() -> Theme {
-    ThemeId::WaldoLight.palette()
+    WaldoTheme::Light.palette()
 }
 
-fn bind_waldo_global_keys(cx: &mut App, initial_theme: ThemeId) {
+fn bind_waldo_global_keys(cx: &mut App, initial_theme: WaldoTheme) {
     perch_ui::init(cx, initial_theme);
     cx.bind_keys([
         KeyBinding::new("secondary-1", TabStatus, None),
@@ -3685,6 +4331,7 @@ fn open_waldo_main_window(
             cfg!(target_os = "windows"),
             cfg!(target_os = "macos"),
         )),
+        #[cfg(target_os = "linux")]
         window_decorations: Some(gpui::WindowDecorations::Client),
         window_background: platform_window_background(cfg!(target_os = "linux"), blur_enabled),
         app_id: Some(APP_ID.into()),
@@ -3882,20 +4529,18 @@ pub fn run_gui(config: Config, config_path: Option<PathBuf>) -> Result<()> {
             }
         });
         gpui_app.run(move |cx: &mut App| {
-            let (tray_available, initial_theme) = {
+            let (tray_available, initial_theme, initial_reduce_motion) = {
                 let mut g = app_for_run.lock().expect("app lock");
                 g.start_background_services();
                 let tray_ok = g.ensure_tray_initialized();
-                let theme_id = if g.is_dark {
-                    ThemeId::WaldoDark
-                } else {
-                    ThemeId::WaldoLight
-                };
-                (tray_ok, theme_id)
+                (tray_ok, g.theme, g.ui_state.reduce_motion)
             };
             tray_available_state.store(tray_available, Ordering::SeqCst);
 
             bind_waldo_global_keys(cx, initial_theme);
+            if initial_reduce_motion {
+                perch_ui::motion::set_reduced(cx, true);
+            }
             if let Err(err) = open_waldo_main_window(
                 cx,
                 app_for_run.clone(),
@@ -3976,19 +4621,17 @@ pub fn run_gui(config: Config, config_path: Option<PathBuf>) -> Result<()> {
             Application::new()
                 .with_assets(waldo_assets())
                 .run(move |cx: &mut App| {
-                    let (tray_ok, initial_theme) = {
+                    let (tray_ok, initial_theme, initial_reduce_motion) = {
                         let mut g = app_for_run.lock().expect("app lock");
                         g.start_background_services();
                         let tray_ok = g.ensure_tray_initialized();
-                        let theme_id = if g.is_dark {
-                            ThemeId::WaldoDark
-                        } else {
-                            ThemeId::WaldoLight
-                        };
-                        (tray_ok, theme_id)
+                        (tray_ok, g.theme, g.ui_state.reduce_motion)
                     };
                     tray_state_for_run.store(tray_ok, Ordering::SeqCst);
                     bind_waldo_global_keys(cx, initial_theme);
+                    if initial_reduce_motion {
+                        perch_ui::motion::set_reduced(cx, true);
+                    }
                     if let Err(err) = open_waldo_main_window(cx, app_for_run, quit_for_run, tray_ok)
                     {
                         *open_err_for_run.lock().expect("err lock") = Some(err);
@@ -4105,7 +4748,15 @@ pub(crate) const fn mod_shortcut_prefix() -> &'static str {
 }
 
 pub(crate) fn format_client_display_name(raw_client_id: &str) -> String {
-    let lower = raw_client_id.trim().to_lowercase();
+    let trimmed = raw_client_id.trim();
+    let base = trimmed
+        .split_once("@peer:")
+        .or_else(|| trimmed.split_once("@gw:"))
+        .map(|(lhs, _)| lhs.trim())
+        .or_else(|| trimmed.strip_prefix("peer:"))
+        .or_else(|| trimmed.strip_prefix("gw:"))
+        .unwrap_or(trimmed);
+    let lower = base.to_lowercase();
     if lower.contains("gemini") {
         "Gemini".to_string()
     } else if lower.contains("chatgpt") || lower.contains("openai") {
@@ -4117,10 +4768,7 @@ pub(crate) fn format_client_display_name(raw_client_id: &str) -> String {
     } else if lower == "stdio" {
         "Stdio".to_string()
     } else {
-        let stripped = raw_client_id
-            .trim()
-            .strip_prefix("waldo-")
-            .unwrap_or(raw_client_id.trim());
+        let stripped = base.strip_prefix("waldo-").unwrap_or(base);
         let mut chars = stripped.chars();
         match chars.next() {
             Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
@@ -4175,14 +4823,82 @@ pub(crate) fn format_enabled_tools_two_lines(
     )
 }
 
-fn format_audit_scope_prefix(entry: &AuditEntry) -> String {
+fn is_relayed_hop_client_id(client_id: &str) -> bool {
+    let c = client_id.trim();
+    c.starts_with("peer:") || c.starts_with("gw:") || c.contains("@peer:") || c.contains("@gw:")
+}
+
+fn audit_action_target_fingerprint(entry: &AuditEntry) -> String {
     let args = &entry.arguments;
-    let node_opt = entry
+    for key in ["path", "command", "pattern", "workspace", "target"] {
+        if let Some(val) = args.get(key).and_then(|v| v.as_str()) {
+            return format!("{key}={}", val.trim());
+        }
+    }
+    String::new()
+}
+
+fn resolve_entry_node_identity_against(
+    entry: &AuditEntry,
+    local_node_id: &str,
+    local_node_alias: &str,
+    peers: &[crate::cluster::PeerMeshNodeSnapshot],
+) -> (String, Option<String>) {
+    let local_nid = local_node_id.trim();
+    let local_alias = local_node_alias.trim();
+    let raw_node = entry
         .node_id
         .as_deref()
-        .or_else(|| args.get("node").and_then(|v| v.as_str()))
+        .or_else(|| entry.arguments.get("node").and_then(|v| v.as_str()))
         .map(str::trim)
-        .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("local"));
+        .filter(|s| !s.is_empty());
+
+    let Some(raw) = raw_node else {
+        return ("local".to_string(), None);
+    };
+    if raw.eq_ignore_ascii_case("local")
+        || raw.eq_ignore_ascii_case("self")
+        || (!local_nid.is_empty() && raw.eq_ignore_ascii_case(local_nid))
+        || (!local_alias.is_empty() && raw.eq_ignore_ascii_case(local_alias))
+    {
+        return ("local".to_string(), None);
+    }
+    if let Some(peer) = peers
+        .iter()
+        .find(|p| p.node_id.eq_ignore_ascii_case(raw) || p.alias.eq_ignore_ascii_case(raw))
+    {
+        return (peer.node_id.clone(), Some(peer.alias.clone()));
+    }
+    (raw.to_string(), Some(raw.to_string()))
+}
+
+fn parse_upgraded_target_version(msg: &str) -> Option<String> {
+    let (_, after_arrow) = msg.split_once("->")?;
+    let token = after_arrow
+        .trim_start()
+        .split(|c: char| c.is_whitespace() || c == ';' || c == ',')
+        .next()?;
+    parse_peer_semver(token).map(|v| v.to_string())
+}
+
+pub(crate) fn parse_peer_semver(raw: &str) -> Option<semver::Version> {
+    let trimmed = raw.trim().trim_start_matches('v');
+    if trimmed.is_empty() || trimmed == "unknown" || trimmed == "-" {
+        return None;
+    }
+    semver::Version::parse(trimmed).ok()
+}
+
+fn format_audit_scope_prefix_with_alias(entry: &AuditEntry, node_alias: Option<&str>) -> String {
+    let args = &entry.arguments;
+    let node_opt = node_alias.filter(|s| !s.trim().is_empty()).or_else(|| {
+        entry
+            .node_id
+            .as_deref()
+            .or_else(|| args.get("node").and_then(|v| v.as_str()))
+            .map(str::trim)
+            .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("local"))
+    });
     let ws_opt = args
         .get("workspace")
         .and_then(|v| v.as_str())
@@ -4197,9 +4913,9 @@ fn format_audit_scope_prefix(entry: &AuditEntry) -> String {
     }
 }
 
-fn extract_log_target(entry: &AuditEntry) -> String {
+fn extract_log_target_with_alias(entry: &AuditEntry, node_alias: Option<&str>) -> String {
     let args = &entry.arguments;
-    let ws_prefix = format_audit_scope_prefix(entry);
+    let ws_prefix = format_audit_scope_prefix_with_alias(entry, node_alias);
 
     if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
         return format!("{ws_prefix}$ {}", truncate_chars(cmd, 68));
@@ -4224,9 +4940,9 @@ fn extract_log_target(entry: &AuditEntry) -> String {
     format!("{ws_prefix}{base}")
 }
 
-fn extract_table_log_target(entry: &AuditEntry) -> String {
+fn extract_table_log_target_with_alias(entry: &AuditEntry, node_alias: Option<&str>) -> String {
     let args = &entry.arguments;
-    let ws_prefix = format_audit_scope_prefix(entry);
+    let ws_prefix = format_audit_scope_prefix_with_alias(entry, node_alias);
 
     if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
         return format!("{ws_prefix}$ {}", truncate_chars(cmd, 68));
@@ -4439,7 +5155,8 @@ mod tests {
         cfg.audit.log_file = None;
         cfg.server.allow_unauthenticated = true;
         let mut app = WaldoGuiApp::new(cfg, None, false).expect("gui app init");
-        app.active_tab = NavTab::Settings;
+        app.active_tab = NavTab::Workspaces;
+        app.open_settings_dialog();
         app.settings_draft.bind = "127.0.0.1:9999".to_string();
         app.oauth_snapshot = Some(Arc::new(OAuthSnapshot {
             public_url: Some("https://waldo.example.com".to_string()),
@@ -4472,7 +5189,8 @@ mod tests {
         app.inspecting_consent_nonce = None;
         app.dismissed_consent_nonce = Some("nonce-focused-test".to_string());
         assert!(app.should_show_focused_consent(false).is_none());
-        assert_eq!(app.active_tab, NavTab::Settings);
+        assert_eq!(app.active_tab, NavTab::Workspaces);
+        assert_eq!(app.active_dialog, Some(ActiveDialog::Settings));
         assert_eq!(app.settings_draft.bind, "127.0.0.1:9999");
     }
 
@@ -4986,6 +5704,163 @@ mod tests {
             app.remove_workspace_and_persist("ws-one").is_none(),
             "Last remaining workspace on a node must be preserved"
         );
+
+        app.shutdown_all();
+    }
+
+    #[test]
+    fn gui_peer_version_comparison_and_cross_node_audit_log_merge_dedup_and_scoping() {
+        let mut cfg = Config::default();
+        cfg.audit.log_file = None;
+        cfg.server.allow_unauthenticated = true;
+        cfg.cluster.node_id = "laptop-node".to_string();
+        cfg.cluster.node_alias = "Laptop".to_string();
+
+        let mut app = WaldoGuiApp::new(cfg, None, false).expect("init app");
+
+        // 1. Peer version comparison against local binary version and newer GitHub release snapshot
+        let cur_ver = env!("CARGO_PKG_VERSION");
+        assert!(app.peer_upgrade_available("0.1.0").is_some());
+        assert!(app.peer_upgrade_available("v0.2.2").is_some());
+        assert!(app.peer_upgrade_available(cur_ver).is_none());
+        assert!(app.peer_upgrade_available("unknown").is_none());
+
+        app.update_ui.snapshot = Some(UpdateSnapshot {
+            current_version: cur_ver.to_string(),
+            target_version: Some("9.9.0".to_string()),
+            install_format: None,
+            supported: false,
+            phase: UpdatePhase::Available,
+            downloaded_bytes: None,
+            total_bytes: None,
+            note: None,
+            retryable: false,
+        });
+        let (from_v, to_v) = app
+            .peer_upgrade_available(cur_ver)
+            .expect("peer on current version is outdated when 9.9.0 is published");
+        assert_eq!(from_v.to_string(), cur_ver);
+        assert_eq!(to_v.to_string(), "9.9.0");
+
+        // 2. Cross-node audit log merge, hop-shadow deduplication, and AuditNodeScope filtering
+        let t_local = "2026-12-15T10:00:01Z".to_string();
+        let t_routed = "2026-12-15T10:00:05Z".to_string();
+        let t_routed_worker = "2026-12-15T10:00:06Z".to_string();
+        let t_direct_remote = "2026-12-15T10:00:10Z".to_string();
+
+        let local_entries = vec![
+            // Gateway-side record of a call routed to 223-bot
+            AuditEntry {
+                timestamp: t_routed,
+                session_id: Some("sess-routed-1".to_string()),
+                client_id: Some("claude-desktop".to_string()),
+                node_id: Some("223-bot".to_string()),
+                tunnel_rtt_ms: Some(42),
+                tool: "read".to_string(),
+                arguments: json!({ "workspace": "bot-work", "path": "Cargo.toml" }),
+                status: "ok".to_string(),
+                duration_ms: 55,
+                error: None,
+            },
+            // Purely local tool execution
+            AuditEntry {
+                timestamp: t_local,
+                session_id: Some("sess-local-1".to_string()),
+                client_id: Some("claude-desktop".to_string()),
+                node_id: Some("local".to_string()),
+                tunnel_rtt_ms: None,
+                tool: "ls".to_string(),
+                arguments: json!({ "workspace": "perch-rs", "path": "." }),
+                status: "ok".to_string(),
+                duration_ms: 3,
+                error: None,
+            },
+        ];
+
+        let remote_entries = vec![
+            // Direct cloud MCP call handled on 223-bot without passing through Laptop
+            AuditEntry {
+                timestamp: t_direct_remote,
+                session_id: Some("sess-cloud-9".to_string()),
+                client_id: Some("gemini-cloud".to_string()),
+                node_id: Some("223-bot".to_string()),
+                tunnel_rtt_ms: None,
+                tool: "bash".to_string(),
+                arguments: json!({ "workspace": "bot-work", "command": "cargo check" }),
+                status: "denied".to_string(),
+                duration_ms: 0,
+                error: Some("Blocked command".to_string()),
+            },
+            // Worker-side hop-shadow record of `sess-routed-1` (`<client>@gw:<alias>` format on outbound worker!)
+            AuditEntry {
+                timestamp: t_routed_worker.clone(),
+                session_id: Some("sess-routed-1".to_string()),
+                client_id: Some("claude-desktop@gw:Laptop".to_string()),
+                node_id: Some("223-bot".to_string()),
+                tunnel_rtt_ms: None,
+                tool: "read".to_string(),
+                arguments: json!({ "workspace": "bot-work", "path": "Cargo.toml" }),
+                status: "ok".to_string(),
+                duration_ms: 11,
+                error: None,
+            },
+            // Distinct parallel file read in the same session within 1s whose origin record evicted:
+            // must NOT be swallowed by `Cargo.toml`'s origin record!
+            AuditEntry {
+                timestamp: t_routed_worker,
+                session_id: Some("sess-routed-1".to_string()),
+                client_id: Some("claude-desktop@peer:Laptop".to_string()),
+                node_id: Some("223-bot".to_string()),
+                tunnel_rtt_ms: None,
+                tool: "read".to_string(),
+                arguments: json!({ "workspace": "bot-work", "path": "README.md" }),
+                status: "ok".to_string(),
+                duration_ms: 8,
+                error: None,
+            },
+        ];
+
+        let mut legacy = HashSet::new();
+        legacy.insert("old-node".to_string());
+        app.merge_cross_node_logs(Some(local_entries), remote_entries.clone(), legacy.clone());
+
+        // 5 raw records -> 4 deduplicated records sorted newest-first (`Cargo.toml` deduplicated, `README.md` kept!)
+        assert_eq!(app.logs.len(), 4);
+        assert_eq!(app.logs[0].entry.tool, "bash");
+        assert_eq!(app.logs[1].entry.arguments["path"], "README.md");
+        assert_eq!(app.logs[2].entry.arguments["path"], "Cargo.toml");
+        assert_eq!(
+            app.logs[2].entry.client_id.as_deref(),
+            Some("claude-desktop"),
+            "Originating client record must win over @gw:/@peer: shadow record"
+        );
+        assert_eq!(app.logs[3].entry.tool, "ls");
+
+        // Memory-only reload (`local_entries = None` when `audit.log_file = None`) must preserve `local_raw_logs`!
+        app.merge_cross_node_logs(None, remote_entries, legacy);
+        assert_eq!(app.logs.len(), 4);
+
+        // Scope: All Nodes (4 total, 1 blocked)
+        app.log_node_scope = AuditNodeScope::All;
+        assert_eq!(app.scoped_log_counts(), (4, 1));
+        assert_eq!(app.filtered_log_indices().len(), 4);
+
+        // Scope: Local (1 total, 0 blocked)
+        app.log_node_scope = AuditNodeScope::Local;
+        assert_eq!(app.scoped_log_counts(), (1, 0));
+        assert_eq!(app.filtered_log_indices().len(), 1);
+
+        // Scope: 223-bot (3 total, 1 blocked)
+        app.log_node_scope = AuditNodeScope::Peer("223-bot".to_string());
+        assert_eq!(app.scoped_log_counts(), (3, 1));
+        assert_eq!(app.filtered_log_indices().len(), 3);
+
+        // Inspecting remote entry includes node attribution in modal description
+        let remote_entry = app.logs[0].entry.clone();
+        app.inspect_log_entry(&remote_entry);
+        let modal = app.inspected_log.as_ref().expect("inspected log");
+        assert!(modal.description.contains("223-bot"));
+        assert!(modal.target.starts_with("[223-bot/bot-work] "));
 
         app.shutdown_all();
     }

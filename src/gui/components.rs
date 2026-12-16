@@ -18,17 +18,20 @@ use perch_ui::{
 use std::rc::Rc;
 
 pub use perch_ui::components::{
-    ButtonSize, ButtonVariant, ToggleBadgeTone, WindowChromeTone, active_window_resize_edges,
+    ButtonSize, ButtonVariant, ClickCallback, SettingsWorkbenchFooter, ToggleBadgeTone,
+    WindowChromeTone, active_window_resize_edges,
     alert_dialog_overlay as render_alert_dialog_overlay,
     animated_progress_bar as render_animated_progress_bar, apply_corners, apply_stateful_corners,
     button as waldo_button, button_with_spinner as waldo_button_with_spinner,
-    hero_card_with_glow as render_hero_surface_with_glow, inline_link as render_inline_link,
-    inner_window_corner_radii, modal_overlay as render_modal_overlay,
-    progress_bar as render_progress_bar, radio_option_card as render_permission_radio_card,
-    resize_edge_cursor, status_dot as render_status_dot, surface_card, surface_card_stretch,
-    text_tooltip, toast_overlay as render_toast_overlay, toggle_chip as render_access_toggle_chip,
-    window_corner_radii, window_corner_radii_from_state,
-    window_resize_handles as render_window_resize_handles,
+    ergonomic_switch_tile, hero_card_with_glow as render_hero_surface_with_glow, inline_kpi_strip,
+    inline_link as render_inline_link, inner_window_corner_radii, key_hint,
+    modal_overlay as render_modal_overlay, progress_bar as render_progress_bar,
+    radio_option_card as render_permission_radio_card, resize_edge_cursor, settings_kv_row,
+    settings_nav_item, settings_page_header, settings_section_card, settings_trigger_button,
+    settings_workbench_modal, sidebar_footer_bar, status_dot as render_status_dot, surface_card,
+    surface_card_stretch, text_tooltip, theme_swatch_card, toast_overlay as render_toast_overlay,
+    toggle_chip as render_access_toggle_chip, unified_topbar, window_corner_radii,
+    window_corner_radii_from_state, window_resize_handles as render_window_resize_handles,
 };
 
 /// Renders the embedded high-resolution Waldo 3D Airlock emblem (`assets/icon.png`).

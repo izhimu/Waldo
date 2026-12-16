@@ -3,12 +3,13 @@
 
 use crate::cluster::{PeerConnectionPhase, protocol::RemoteAdminAction};
 use crate::config::{SecurityMode, WorkspaceProfile};
+use crate::gui::assets::{IconName, svg_icon};
 use crate::gui::components::{
     ButtonSize, ButtonVariant, render_access_toggle_chip, render_alert_dialog_overlay,
     render_hero_surface_with_glow, render_modal_overlay, render_pill_item,
     render_sliding_pill_group, render_status_dot, surface_card, text_tooltip, waldo_button,
+    waldo_button_with_spinner,
 };
-use crate::gui::assets::{IconName, svg_icon};
 use crate::gui::views::WaldoGuiView;
 use crate::gui::{
     ActiveDialog, JoinUpstreamForm, NodesSubTab, PendingRemoteWorkspaceRemoval, RemoteHubTarget,
@@ -38,10 +39,21 @@ impl WaldoGuiView {
         wide: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (lang, subtab, server_status, snap, local_workspaces, registered_clients, expanded_set) = {
+        let (
+            lang,
+            subtab,
+            server_status,
+            snap,
+            local_workspaces,
+            registered_clients,
+            expanded_set,
+            latest_version,
+            peer_upgrades,
+        ) = {
             let mut g = self.app.lock().expect("app lock");
             g.config.ensure_workspaces_populated();
             let clients = g.unified_registered_client_ids();
+            let latest_ver = g.latest_known_release_version();
             (
                 g.language,
                 g.nodes_subtab,
@@ -50,6 +62,8 @@ impl WaldoGuiView {
                 g.config.workspaces.clone(),
                 clients,
                 g.expanded_worker_nodes.clone(),
+                latest_ver,
+                g.peer_upgrades.clone(),
             )
         };
 
@@ -1109,6 +1123,8 @@ impl WaldoGuiView {
                 &local_workspaces,
                 &registered_clients,
                 &expanded_set,
+                &latest_version,
+                &peer_upgrades,
                 cx,
             ),
             NodesSubTab::Lan => self.render_nodes_lan_tab(t, lang, radius, &snap, cx),
@@ -1138,6 +1154,8 @@ impl WaldoGuiView {
         local_workspaces: &[WorkspaceProfile],
         registered_clients: &[String],
         expanded_set: &std::collections::HashSet<String>,
+        latest_version: &semver::Version,
+        peer_upgrades: &std::collections::HashMap<String, crate::gui::PeerUpgradeTracker>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tr = lang.tr();
@@ -1253,6 +1271,20 @@ impl WaldoGuiView {
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(t.accent.to_hsla())
                                                         .child(tr.nodes_local_badge),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .px(px(6.5))
+                                                        .py(px(1.5))
+                                                        .rounded(px(6.0))
+                                                        .bg(t.secondary)
+                                                        .font_family("monospace")
+                                                        .text_size(px(10.5))
+                                                        .text_color(t.muted.to_hsla())
+                                                        .child(format!(
+                                                            "v{}",
+                                                            env!("CARGO_PKG_VERSION")
+                                                        )),
                                                 )
                                                 .child(render_status_dot(t.success, None, true)),
                                         )
@@ -1721,6 +1753,132 @@ impl WaldoGuiView {
             let edit_current_alias = peer.alias.clone();
             let edit_pubkey_fp = peer.pubkey_fp.clone();
 
+            let raw_peer_ver = peer.version.trim().trim_start_matches('v');
+            let parsed_peer_ver = crate::gui::parse_peer_semver(&peer.version);
+            let peer_is_outdated = parsed_peer_ver
+                .as_ref()
+                .is_some_and(|pv| pv < latest_version);
+            let latest_ver_str = latest_version.to_string();
+            let peer_ver_badge_el: Option<AnyElement> = if is_pending_handshake {
+                None
+            } else if let Some(ref pv) = parsed_peer_ver {
+                if pv < latest_version {
+                    let badge_bg = theme_color(t, Color::hex(0xf6ead3), Color::hex(0x312618));
+                    let badge_bd = theme_color(t, Color::hex(0xe2c499), Color::hex(0x523b1e));
+                    let badge_fg = theme_color(t, Color::hex(0x895313), Color::hex(0xebb057));
+                    let tip = tr.nodes_tip_upgrade_available;
+                    Some(
+                        div()
+                            .id(("peer-outdated-ver-badge", p_idx))
+                            .px(px(7.0))
+                            .py(px(1.5))
+                            .rounded(px(6.0))
+                            .bg(badge_bg)
+                            .border_1()
+                            .border_color(badge_bd.to_hsla())
+                            .tooltip(text_tooltip(tip))
+                            .font_family("monospace")
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(badge_fg.to_hsla())
+                            .child(lang.fmt_node_upgrade_badge(&pv.to_string(), &latest_ver_str))
+                            .into_any_element(),
+                    )
+                } else {
+                    Some(
+                        div()
+                            .px(px(6.5))
+                            .py(px(1.5))
+                            .rounded(px(6.0))
+                            .bg(t.secondary)
+                            .font_family("monospace")
+                            .text_size(px(10.5))
+                            .text_color(t.muted.to_hsla())
+                            .child(format!("v{pv}"))
+                            .into_any_element(),
+                    )
+                }
+            } else if !raw_peer_ver.is_empty() && raw_peer_ver != "unknown" && raw_peer_ver != "-" {
+                Some(
+                    div()
+                        .px(px(6.5))
+                        .py(px(1.5))
+                        .rounded(px(6.0))
+                        .bg(t.secondary)
+                        .font_family("monospace")
+                        .text_size(px(10.5))
+                        .text_color(t.muted.to_hsla())
+                        .child(format!("v{raw_peer_ver}"))
+                        .into_any_element(),
+                )
+            } else {
+                None
+            };
+
+            let active_upgrade_phase = peer_upgrades
+                .get(&peer.node_id.to_ascii_lowercase())
+                .map(|tr_entry| tr_entry.phase.clone());
+            let peer_upgrade_btn_el: Option<AnyElement> = if let Some(phase) = active_upgrade_phase
+            {
+                let label = match phase {
+                    crate::gui::PeerUpgradePhase::Upgrading => tr.nodes_btn_upgrading,
+                    crate::gui::PeerUpgradePhase::Restarting { .. } => tr.nodes_btn_restarting,
+                };
+                Some(
+                    waldo_button_with_spinner(
+                        ("peer-upgrading-btn", p_idx),
+                        t,
+                        label,
+                        ButtonVariant::Outline,
+                        ButtonSize::Small,
+                        Some(IconName::Refresh),
+                        true,
+                        false,
+                        true,
+                        None,
+                        |_, _, _| {},
+                    )
+                    .into_any_element(),
+                )
+            } else if peer_is_outdated
+                && snap.management_enabled
+                && peer.online
+                && let Some(ref route_id) = peer.admin_route_id
+            {
+                let up_route = route_id.clone();
+                let up_nid = peer.node_id.clone();
+                let up_alias = peer.alias.clone();
+                let up_from_ver = peer.version.clone();
+                Some(
+                    waldo_button(
+                        ("peer-upgrade-btn", p_idx),
+                        t,
+                        tr.nodes_btn_upgrade,
+                        ButtonVariant::Primary,
+                        ButtonSize::Small,
+                        Some(IconName::Download),
+                        false,
+                        false,
+                        Some(tr.nodes_tip_upgrade_available.into()),
+                        cx.listener(move |this, _, _, cx| {
+                            this.app
+                                .lock()
+                                .expect("app lock")
+                                .dispatch_peer_node_upgrade(
+                                    up_route.clone(),
+                                    up_nid.clone(),
+                                    up_alias.clone(),
+                                    up_from_ver.clone(),
+                                );
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element(),
+                )
+            } else {
+                None
+            };
+
             cards.push(
                 surface_card(
                     t,
@@ -1822,6 +1980,9 @@ impl WaldoGuiView {
                                                                 ),
                                                             ))
                                                         })
+                                                        .when_some(peer_ver_badge_el, |row, el| {
+                                                            row.child(el)
+                                                        })
                                                         .when(peer.is_relayed, |row| {
                                                             row.child(
                                                                 div()
@@ -1904,6 +2065,7 @@ impl WaldoGuiView {
                                         .items_center()
                                         .justify_end()
                                         .gap(px(6.0))
+                                        .when_some(peer_upgrade_btn_el, |row, btn| row.child(btn))
                                         .children(ceiling_chips)
                                         .when(can_expand, |row| {
                                             row.child(waldo_button(
@@ -2373,7 +2535,7 @@ impl WaldoGuiView {
             SecurityMode::Full => t.warning,
         };
 
-        let mut right_actions: Vec<AnyElement> = registered_clients
+        let client_chips: Vec<AnyElement> = registered_clients
             .iter()
             .enumerate()
             .map(|(c_idx, cid)| {
@@ -2412,7 +2574,7 @@ impl WaldoGuiView {
             })
             .collect();
 
-        if let Some(spec) = delete_spec {
+        let delete_btn: Option<AnyElement> = delete_spec.map(|spec| {
             let (can_delete, remote_target) = match spec {
                 WorkspaceSubrowDeleteSpec::Local { can_delete } => (can_delete, None),
                 WorkspaceSubrowDeleteSpec::Remote {
@@ -2436,42 +2598,38 @@ impl WaldoGuiView {
             } else {
                 tr.tip_keep_last_workspace
             };
-            right_actions.push(
-                waldo_button(
-                    (base_id.0, base_id.1 * 64 + 63),
-                    t,
-                    tip,
-                    ButtonVariant::Ghost,
-                    ButtonSize::Small,
-                    Some(IconName::Trash),
-                    true,
-                    !can_delete,
-                    Some(tip.into()),
-                    cx.listener(move |this, _, _, cx| {
-                        let mut g = this.app.lock().expect("app lock");
-                        if let Some((route_id, nid, n_alias, wid, w_alias)) = remote_target.clone()
-                        {
-                            g.pending_remove_workspace = None;
-                            g.pending_remove_workspace_remote =
-                                Some(PendingRemoteWorkspaceRemoval {
-                                    admin_route_id: route_id,
-                                    node_id: nid,
-                                    node_alias: n_alias,
-                                    ws_id: wid,
-                                    ws_alias: w_alias,
-                                });
-                        } else {
-                            g.pending_remove_workspace_remote = None;
-                            g.pending_remove_workspace = Some(local_ws_id.clone());
-                        }
-                        g.open_dialog(ActiveDialog::WorkspaceRemoveConfirm);
-                        drop(g);
-                        cx.notify();
-                    }),
-                )
-                .into_any_element(),
-            );
-        }
+            waldo_button(
+                (base_id.0, base_id.1 * 64 + 63),
+                t,
+                tip,
+                ButtonVariant::Ghost,
+                ButtonSize::Small,
+                Some(IconName::Trash),
+                true,
+                !can_delete,
+                Some(tip.into()),
+                cx.listener(move |this, _, _, cx| {
+                    let mut g = this.app.lock().expect("app lock");
+                    if let Some((route_id, nid, n_alias, wid, w_alias)) = remote_target.clone() {
+                        g.pending_remove_workspace = None;
+                        g.pending_remove_workspace_remote = Some(PendingRemoteWorkspaceRemoval {
+                            admin_route_id: route_id,
+                            node_id: nid,
+                            node_alias: n_alias,
+                            ws_id: wid,
+                            ws_alias: w_alias,
+                        });
+                    } else {
+                        g.pending_remove_workspace_remote = None;
+                        g.pending_remove_workspace = Some(local_ws_id.clone());
+                    }
+                    g.open_dialog(ActiveDialog::WorkspaceRemoveConfirm);
+                    drop(g);
+                    cx.notify();
+                }),
+            )
+            .into_any_element()
+        });
 
         div()
             .w_full()
@@ -2482,14 +2640,13 @@ impl WaldoGuiView {
             .border_1()
             .border_color(t.border_subtle.to_hsla())
             .flex()
-            .flex_wrap()
             .justify_between()
             .items_center()
             .gap(px(10.0))
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(200.0))
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
@@ -2498,9 +2655,11 @@ impl WaldoGuiView {
                             .flex()
                             .items_center()
                             .gap(px(7.0))
-                            .flex_wrap()
+                            .min_w_0()
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(px(13.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.text.to_hsla())
@@ -2508,6 +2667,7 @@ impl WaldoGuiView {
                             )
                             .child(
                                 div()
+                                    .flex_none()
                                     .px(px(6.5))
                                     .py(px(1.0))
                                     .rounded(px(5.0))
@@ -2520,21 +2680,39 @@ impl WaldoGuiView {
                     )
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
+                            .truncate()
                             .font_family("monospace")
                             .text_size(px(11.0))
                             .text_color(t.muted.to_hsla())
                             .child(display_path.to_string()),
                     ),
             )
-            .when(!right_actions.is_empty(), |row| {
+            .when(!client_chips.is_empty() || delete_btn.is_some(), |row| {
                 row.child(
                     div()
+                        .flex_shrink_0()
                         .flex()
                         .items_center()
                         .justify_end()
-                        .gap(px(5.0))
-                        .flex_wrap()
-                        .children(right_actions),
+                        .gap(px(6.0))
+                        .when(!client_chips.is_empty(), |actions| {
+                            actions.child(
+                                div()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap(px(5.0))
+                                    .max_w(px(360.0))
+                                    .flex_wrap()
+                                    .children(client_chips),
+                            )
+                        })
+                        .when_some(delete_btn, |actions, btn| {
+                            actions.child(div().flex_none().child(btn))
+                        }),
                 )
             })
             .into_any_element()
@@ -3215,12 +3393,11 @@ impl WaldoGuiView {
                         .border_color(t.danger.alpha(0.28).to_hsla())
                         .flex()
                         .items_start()
-                        .child(
-                            div()
-                                .flex_none()
-                                .pt(px(1.5))
-                                .child(svg_icon(IconName::Warning, 14.0, t.danger)),
-                        )
+                        .child(div().flex_none().pt(px(1.5)).child(svg_icon(
+                            IconName::Warning,
+                            14.0,
+                            t.danger,
+                        )))
                         .child(
                             div()
                                 .flex_1()

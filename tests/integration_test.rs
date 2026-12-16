@@ -5861,3 +5861,196 @@ async fn test_symmetric_dialable_triangle_mesh_dedup_and_mesh_wide_revoke() {
     let _ = stop_b.send(());
     let _ = stop_c.send(());
 }
+
+#[tokio::test]
+async fn test_remote_admin_fetch_audit_logs_outbound_hub_version_and_update_node_preflight() {
+    use std::net::SocketAddr;
+    use std::time::Duration;
+    use waldo::cluster::ClusterManager;
+    use waldo::cluster::crypto::NodeIdentity;
+    use waldo::cluster::protocol::RemoteAdminAction;
+    use waldo::config::{Config, WorkspaceProfile};
+    use waldo::mcp::http::build_cluster_only_router;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let hub_ws = tmp.path().join("hub-ws");
+    let wk_ws = tmp.path().join("wk-ws");
+    std::fs::create_dir_all(&hub_ws).unwrap();
+    std::fs::create_dir_all(&wk_ws).unwrap();
+
+    let hub_audit_path = tmp.path().join("hub-audit.jsonl");
+    let wk_audit_path = tmp.path().join("wk-audit.jsonl");
+    let hub_audit = Arc::new(AuditLogger::new(Some(hub_audit_path)));
+    let wk_audit = Arc::new(AuditLogger::new(Some(wk_audit_path)));
+
+    hub_audit
+        .record_compacted_with_node(
+            Some("sess-hub-1"),
+            Some("gemini"),
+            Some("local"),
+            None,
+            "read",
+            json!({ "workspace": "HubWS", "path": "README.md" }),
+            "ok",
+            9,
+            None,
+        )
+        .await;
+    wk_audit
+        .record_compacted_with_node(
+            Some("sess-wk-1"),
+            Some("claude"),
+            None,
+            None,
+            "bash",
+            json!({ "workspace": "WorkerWS", "command": "git status" }),
+            "denied",
+            0,
+            Some("Read-only guard"),
+        )
+        .await;
+
+    let hub_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hub_addr = hub_listener.local_addr().unwrap();
+    let mut hub_cfg = Config {
+        workspaces: vec![WorkspaceProfile {
+            id: "hub-ws".to_string(),
+            alias: "HubWS".to_string(),
+            path: hub_ws,
+            mode: SecurityMode::WorkspaceWrite,
+            require_git_repo_for_write: false,
+        }],
+        ..Config::default()
+    };
+    hub_cfg.ensure_workspaces_populated();
+    hub_cfg.cluster.node_id = "vps-hub".to_string();
+    hub_cfg.cluster.node_alias = "VPS-Gateway".to_string();
+    hub_cfg.cluster.management_enabled = true;
+    hub_cfg.cluster.lan_discovery = false;
+    hub_cfg.cluster.cluster_bind = Some(hub_addr.to_string());
+
+    let hub_reg =
+        Arc::new(ToolRegistry::from_config(&hub_cfg, Arc::new(FileMutationQueue::new())).unwrap());
+    let (hub_id, _) = NodeIdentity::from_pkcs8_b64_or_generate(None).unwrap();
+    let hub_cluster = ClusterManager::new(
+        &hub_cfg,
+        Arc::new(hub_id),
+        &[],
+        hub_reg.clone(),
+        hub_audit.clone(),
+    );
+    hub_reg.attach_cluster(Arc::downgrade(&hub_cluster));
+
+    let invite = hub_cluster
+        .mint_enrollment_ticket_with_options(300, None, Some(SecurityMode::Full), true)
+        .unwrap();
+
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let hub_app = build_cluster_only_router(hub_cluster.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            hub_listener,
+            hub_app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async {
+            let _ = stop_rx.await;
+        })
+        .await;
+    });
+
+    let mut wk_cfg = Config {
+        workspaces: vec![WorkspaceProfile {
+            id: "wk-ws".to_string(),
+            alias: "WorkerWS".to_string(),
+            path: wk_ws,
+            mode: SecurityMode::WorkspaceWrite,
+            require_git_repo_for_write: false,
+        }],
+        ..Config::default()
+    };
+    wk_cfg.ensure_workspaces_populated();
+    wk_cfg.cluster.node_id = "223-bot".to_string();
+    wk_cfg.cluster.node_alias = "223-bot".to_string();
+    wk_cfg.cluster.management_enabled = true;
+    wk_cfg.cluster.lan_discovery = false;
+
+    let wk_reg =
+        Arc::new(ToolRegistry::from_config(&wk_cfg, Arc::new(FileMutationQueue::new())).unwrap());
+    let (wk_id, _) = NodeIdentity::from_pkcs8_b64_or_generate(None).unwrap();
+    let wk_cluster = ClusterManager::new(
+        &wk_cfg,
+        Arc::new(wk_id),
+        &[],
+        wk_reg.clone(),
+        wk_audit.clone(),
+    );
+    wk_reg.attach_cluster(Arc::downgrade(&wk_cluster));
+    wk_cluster
+        .add_upstream_from_ticket(&invite.join_uri, Some("VPS-Gateway"), Vec::new())
+        .unwrap();
+
+    for _ in 0..80 {
+        let hub_has_peer = hub_cluster
+            .snapshot()
+            .peers
+            .iter()
+            .any(|p| p.online && p.admin_route_id.is_some());
+        let wk_has_peer = wk_cluster.snapshot().peers.iter().any(|p| {
+            p.online && p.admin_route_id.is_some() && p.version == env!("CARGO_PKG_VERSION")
+        });
+        if hub_has_peer && wk_has_peer {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 1. Outbound Worker must learn Hub's exact `version`, `os`, and `arch` from `ManagementStateSync`
+    let wk_snap = wk_cluster.snapshot();
+    let hub_peer = wk_snap
+        .peers
+        .iter()
+        .find(|p| p.node_id == "vps-hub")
+        .expect("vps-hub in worker peer mesh");
+    assert_eq!(hub_peer.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(hub_peer.os, std::env::consts::OS);
+    assert_eq!(hub_peer.arch, std::env::consts::ARCH);
+
+    // 2. Cross-node `fetch_all_peers_audit_logs` works in both directions and tags remote `node_id`
+    let (pulled_from_worker, legacy_on_hub) = hub_cluster.fetch_all_peers_audit_logs(50).await;
+    assert!(legacy_on_hub.is_empty());
+    assert_eq!(pulled_from_worker.len(), 1);
+    assert_eq!(pulled_from_worker[0].tool, "bash");
+    assert_eq!(pulled_from_worker[0].node_id.as_deref(), Some("223-bot"));
+
+    let (pulled_from_hub, legacy_on_wk) = wk_cluster.fetch_all_peers_audit_logs(50).await;
+    assert!(legacy_on_wk.is_empty());
+    assert_eq!(pulled_from_hub.len(), 1);
+    assert_eq!(pulled_from_hub[0].tool, "read");
+    assert_eq!(pulled_from_hub[0].node_id.as_deref(), Some("vps-hub"));
+
+    // 3. `RemoteAdminAction::UpdateNode` executes asynchronously over E2EE tunnel and cleanly rejects
+    // local Cargo test source builds without dropping or stalling the tunnel
+    let update_err = hub_cluster
+        .send_remote_admin_action(
+            "223-bot",
+            RemoteAdminAction::UpdateNode {
+                expected_version: None,
+            },
+        )
+        .await
+        .expect_err("source build test binary should decline automatic remote upgrade");
+    assert!(
+        update_err
+            .to_string()
+            .contains("Remote self-update is not available on this node"),
+        "unexpected UpdateNode message: {update_err}"
+    );
+
+    // Tunnel remains healthy right after rejected UpdateNode pre-flight
+    let (pulled_again, _) = hub_cluster.fetch_all_peers_audit_logs(50).await;
+    assert_eq!(pulled_again.len(), 1);
+
+    wk_cluster.stop_background_tasks();
+    hub_cluster.stop_background_tasks();
+    let _ = stop_tx.send(());
+}

@@ -1,4 +1,5 @@
 fn main() {
+    println!("cargo:rerun-if-env-changed=WALDO_RELEASE_BUILD");
     println!("cargo:rerun-if-changed=packaging/windows/waldo.rc");
     println!("cargo:rerun-if-changed=assets/icon.ico");
 

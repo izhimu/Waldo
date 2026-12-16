@@ -30,7 +30,12 @@ pub fn attach_windows_parent_console_if_cli() {
     if args.len() <= 1 {
         return;
     }
-    if args.iter().any(|a| a.eq_ignore_ascii_case("stdio")) {
+    if args.iter().any(|a| {
+        a.eq_ignore_ascii_case("stdio")
+            || a == "--after-update"
+            || a == "--after-update-pid"
+            || a.starts_with("--after-update-pid=")
+    }) {
         return;
     }
     const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
@@ -91,8 +96,17 @@ fn is_windows_gui_invocation_without_console() -> bool {
     if has_console {
         return false;
     }
-    let mut args = std::env::args();
-    let _ = args.next();
+    let mut args = std::env::args().skip(1).peekable();
+    while let Some(arg) = args.peek() {
+        if arg == "--after-update" || arg.starts_with("--after-update-pid=") {
+            let _ = args.next();
+        } else if arg == "--after-update-pid" {
+            let _ = args.next();
+            let _ = args.next();
+        } else {
+            break;
+        }
+    }
     match args.next() {
         None => true,
         Some(first) => first.eq_ignore_ascii_case("gui"),

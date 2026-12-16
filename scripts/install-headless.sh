@@ -15,15 +15,21 @@ GITHUB_BASE="${WALDO_GITHUB_URL:-https://github.com}"
 GITHUB_API_BASE="${WALDO_GITHUB_API_URL:-https://api.github.com}"
 REQUESTED_VERSION="${WALDO_VERSION:-}"
 INSTALL_DIR="${WALDO_INSTALL_DIR:-}"
+EXPLICIT_INSTALL_DIR=0
+if [ -n "$INSTALL_DIR" ]; then
+    EXPLICIT_INSTALL_DIR=1
+fi
 VERIFY_CHECKSUM=1
 FROM_SOURCE=0
 INSTALL_GUI=0
 INSTALL_SYSTEMD=0
 SYSTEMD_SERVICE="waldo"
+SYSTEMD_UNIT_OVERRIDE="${WALDO_SYSTEMD_UNIT_PATH:-}"
 SYSTEMD_USER="$(id -un)"
 SYSTEMD_HOME="${HOME:-}"
 SYSTEMD_CONFIG=""
 SYSTEMD_WORKSPACE=""
+SERVICE_BIN=""
 
 usage() {
     cat <<'EOF'
@@ -52,6 +58,88 @@ log_info() {
 
 log_err() {
     printf '[waldo-install] ERROR: %s\n' "$*" >&2
+}
+
+log_warn() {
+    printf '[waldo-install] WARNING: %s\n' "$*" >&2
+}
+
+# Parse the effective executable path from ExecStart= directives on standard input.
+parse_systemd_exec_start() {
+    awk '
+    BEGIN { in_service = 0; exe = "" }
+    /^[[:space:]]*#/ || /^[[:space:]]*;/ { next }
+    /^[[:space:]]*\[/ {
+        line = $0
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+        in_service = (line == "[Service]")
+        next
+    }
+    in_service && /^[[:space:]]*ExecStart[[:space:]]*=/ {
+        val = $0
+        sub(/^[[:space:]]*ExecStart[[:space:]]*=[[:space:]]*/, "", val)
+        if (val == "") {
+            exe = ""
+            next
+        }
+        while (val ~ /^[-@:+!]/) {
+            val = substr(val, 2)
+        }
+        gsub(/^[[:space:]]+/, "", val)
+        if (substr(val, 1, 1) == "\"") {
+            rest = substr(val, 2)
+            idx = index(rest, "\"")
+            if (idx > 1) exe = substr(rest, 1, idx - 1)
+        } else if (substr(val, 1, 1) == "\047") {
+            rest = substr(val, 2)
+            idx = index(rest, "\047")
+            if (idx > 1) exe = substr(rest, 1, idx - 1)
+        } else {
+            sub(/[[:space:]].*$/, "", val)
+            if (val != "") exe = val
+        }
+    }
+    END { if (exe != "") print exe }
+    ' 2>/dev/null
+}
+
+detect_systemd_service_bin() {
+    if [ -n "$SYSTEMD_UNIT_OVERRIDE" ]; then
+        if [ -f "$SYSTEMD_UNIT_OVERRIDE" ]; then
+            parse_systemd_exec_start < "$SYSTEMD_UNIT_OVERRIDE"
+        fi
+        return 0
+    fi
+    if command -v systemctl >/dev/null 2>&1; then
+        if unit_content="$(systemctl --no-pager cat "${SYSTEMD_SERVICE}.service" </dev/null 2>/dev/null)"; then
+            printf '%s\n' "$unit_content" | parse_systemd_exec_start
+            return 0
+        fi
+    fi
+
+    unit_file=""
+    if [ -f "/etc/systemd/system/${SYSTEMD_SERVICE}.service" ]; then
+        unit_file="/etc/systemd/system/${SYSTEMD_SERVICE}.service"
+    elif [ -f "/usr/lib/systemd/system/${SYSTEMD_SERVICE}.service" ]; then
+        unit_file="/usr/lib/systemd/system/${SYSTEMD_SERVICE}.service"
+    elif [ -f "/lib/systemd/system/${SYSTEMD_SERVICE}.service" ]; then
+        unit_file="/lib/systemd/system/${SYSTEMD_SERVICE}.service"
+    fi
+    [ -n "$unit_file" ] || return 0
+    parse_systemd_exec_start < "$unit_file"
+}
+
+paths_refer_to_same_file() {
+    [ "$1" = "$2" ] && return 0
+    [ -e "$1" ] && [ -e "$2" ] && [ "$1" -ef "$2" ]
+}
+
+strip_trailing_slash() {
+    case "$1" in
+        /) printf '/' ;;
+        */) printf '%s' "${1%/}" ;;
+        *) printf '%s' "$1" ;;
+    esac
 }
 
 setup_systemd() {
@@ -131,6 +219,7 @@ while [ $# -gt 0 ]; do
         -d|--dir)
             [ $# -ge 2 ] || { log_err "Missing directory argument for $1"; exit 1; }
             INSTALL_DIR="$2"
+            EXPLICIT_INSTALL_DIR=1
             shift 2
             ;;
         -v|--version)
@@ -261,6 +350,46 @@ if [ -z "$INSTALL_DIR" ]; then
     else
         [ -n "${HOME:-}" ] || { log_err "HOME is not set; pass --dir <DIR> explicitly."; exit 1; }
         INSTALL_DIR="${HOME}/.local/bin"
+    fi
+fi
+INSTALL_DIR="$(strip_trailing_slash "$INSTALL_DIR")"
+
+if [ "$OS" = "linux" ]; then
+    SERVICE_BIN="$(detect_systemd_service_bin)"
+    TARGET_BIN="${INSTALL_DIR}/waldo"
+    if [ -n "$SERVICE_BIN" ] && ! paths_refer_to_same_file "$TARGET_BIN" "$SERVICE_BIN"; then
+        if [ "$EXPLICIT_INSTALL_DIR" -eq 0 ]; then
+            if [ "$(id -u)" -eq 0 ]; then
+                case "$SERVICE_BIN" in
+                    /waldo|/*/waldo)
+                        INSTALL_DIR="$(strip_trailing_slash "$(dirname "$SERVICE_BIN")")"
+                        TARGET_BIN="${INSTALL_DIR}/waldo"
+                        log_info "Detected ${SYSTEMD_SERVICE}.service using ${SERVICE_BIN}; installing to ${INSTALL_DIR} to update it in place."
+                        ;;
+                    *)
+                        log_err "Cannot derive a waldo install directory from ${SYSTEMD_SERVICE}.service executable ${SERVICE_BIN}."
+                        log_err "Update that executable directly, or pass --dir explicitly to install a separate copy."
+                        exit 1
+                        ;;
+                esac
+            else
+                log_err "Detected ${SYSTEMD_SERVICE}.service configured to run ${SERVICE_BIN}."
+                log_err "Installing as non-root into ${TARGET_BIN} would create a shadow binary and leave ${SYSTEMD_SERVICE}.service on the old version."
+                log_err "Upgrade the systemd service instead:"
+                log_err "  curl -fsSL https://raw.githubusercontent.com/${REPO}/main/scripts/install-headless.sh | sudo sh -s -- --systemd"
+                log_err "Or upgrade in place:"
+                log_err "  sudo ${SERVICE_BIN} update --yes"
+                log_err "(Pass --dir ${INSTALL_DIR} explicitly if you intentionally want a separate user-local copy.)"
+                exit 1
+            fi
+        else
+            log_warn "${SYSTEMD_SERVICE}.service is configured to run ${SERVICE_BIN}, not ${TARGET_BIN}."
+            log_warn "This install will NOT update ${SYSTEMD_SERVICE}.service."
+        fi
+    elif [ "$(id -u)" -ne 0 ] && [ "$EXPLICIT_INSTALL_DIR" -eq 0 ] && [ -x "/usr/local/bin/waldo" ] && [ "$TARGET_BIN" != "/usr/local/bin/waldo" ]; then
+        log_warn "A system-wide Waldo binary already exists at /usr/local/bin/waldo."
+        log_warn "Installing into ${TARGET_BIN} will create a second copy that shadows /usr/local/bin/waldo in PATH."
+        log_warn "To upgrade /usr/local/bin/waldo instead, re-run with sudo."
     fi
 fi
 
@@ -497,6 +626,36 @@ fi
 
 if [ "$INSTALL_SYSTEMD" -eq 1 ]; then
     setup_systemd
+elif [ "$OS" = "linux" ] && [ -n "$SERVICE_BIN" ] && paths_refer_to_same_file "${INSTALL_DIR}/waldo" "$SERVICE_BIN"; then
+    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "${SYSTEMD_SERVICE}.service" 2>/dev/null; then
+        if [ "$(id -u)" -eq 0 ]; then
+            if systemctl restart "${SYSTEMD_SERVICE}.service"; then
+                log_info "Restarted active ${SYSTEMD_SERVICE}.service to load ${INSTALLED_VER}."
+            else
+                log_err "Updated ${SERVICE_BIN}, but failed to restart ${SYSTEMD_SERVICE}.service; inspect: journalctl -u ${SYSTEMD_SERVICE} -n 50"
+                exit 1
+            fi
+        else
+            log_warn "${SYSTEMD_SERVICE}.service is active; restart it to load ${INSTALLED_VER}: sudo systemctl restart ${SYSTEMD_SERVICE}"
+        fi
+    fi
+fi
+
+# Warn if another `waldo` binary shadows the installed binary in PATH (or in the invoking sudo user's ~/.local/bin).
+RESOLVED_WALDO="$(command -v waldo 2>/dev/null || true)"
+if [ -n "$RESOLVED_WALDO" ] && ! paths_refer_to_same_file "$RESOLVED_WALDO" "${INSTALL_DIR}/waldo"; then
+    log_warn "'waldo' in your current PATH resolves to ${RESOLVED_WALDO}, which shadows ${INSTALL_DIR}/waldo."
+    log_warn "Remove the duplicate binary or adjust PATH to avoid running a stale version."
+fi
+if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+    SUDO_HOME=""
+    if command -v getent >/dev/null 2>&1; then
+        SUDO_HOME="$(getent passwd "$SUDO_USER" | cut -d: -f6)"
+    fi
+    if [ -n "$SUDO_HOME" ] && [ -x "${SUDO_HOME}/.local/bin/waldo" ] && ! paths_refer_to_same_file "${SUDO_HOME}/.local/bin/waldo" "${INSTALL_DIR}/waldo"; then
+        log_warn "Found duplicate user-local binary at ${SUDO_HOME}/.local/bin/waldo (shadows ${INSTALL_DIR}/waldo for user '${SUDO_USER}')."
+        log_warn "Remove it to keep CLI and service in sync: rm -f ${SUDO_HOME}/.local/bin/waldo"
+    fi
 fi
 
 case ":${PATH:-}:" in
@@ -508,12 +667,16 @@ case ":${PATH:-}:" in
 esac
 
 printf '\nQuick start:\n'
-if [ "$INSTALL_SYSTEMD" -eq 1 ]; then
+if [ "$INSTALL_SYSTEMD" -eq 1 ] || { [ -n "$SERVICE_BIN" ] && paths_refer_to_same_file "${INSTALL_DIR}/waldo" "$SERVICE_BIN"; }; then
     printf '  systemctl status waldo                 # Inspect the systemd service\n'
-    printf '  journalctl -u waldo -f                # Follow service logs\n'
+    printf '  journalctl -u waldo -f                 # Follow service logs\n'
     printf '  curl -fsS http://127.0.0.1:8787/health # Check the MCP HTTP server\n'
+    if [ -n "$SYSTEMD_CONFIG" ]; then
+        printf '  sudo %s/waldo node status --config %s\n' "$INSTALL_DIR" "$SYSTEMD_CONFIG"
+    fi
+    printf '  sudo %s/waldo update --yes\n' "$INSTALL_DIR"
 else
     printf '  waldo serve                          # Start headless MCP HTTP server\n'
+    printf '  waldo node join "waldo://join/..."   # Join a remote Gateway as a Worker Node\n'
+    printf '  waldo update --yes                   # Upgrade headless binary online\n'
 fi
-printf '  waldo node join "waldo://join/..."   # Join a remote Gateway as a Worker Node\n'
-printf '  waldo update --yes                   # Upgrade headless binary online\n'

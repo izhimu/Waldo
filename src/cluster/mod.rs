@@ -444,6 +444,7 @@ pub struct ClusterManager {
     oauth: RwLock<Option<OAuthService>>,
     oauth_bridge_gen: AtomicU64,
     mcp_auth_ready: AtomicBool,
+    gui_restart_hook: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
     inbound_tunnel_mounted: AtomicBool,
     routing_config_dirty: AtomicBool,
     inferred_public_url: RwLock<Option<String>>,
@@ -509,6 +510,7 @@ impl ClusterManager {
             oauth: RwLock::new(None),
             oauth_bridge_gen: AtomicU64::new(0),
             mcp_auth_ready: AtomicBool::new(true),
+            gui_restart_hook: RwLock::new(None),
             inbound_tunnel_mounted: AtomicBool::new(false),
             routing_config_dirty: AtomicBool::new(false),
             inferred_public_url: RwLock::new(None),
@@ -2821,6 +2823,9 @@ impl ClusterManager {
             upstream_id: String::new(),
             hub_node_id,
             hub_alias,
+            hub_os: std::env::consts::OS.to_string(),
+            hub_arch: std::env::consts::ARCH.to_string(),
+            hub_version: env!("CARGO_PKG_VERSION").to_string(),
             hub_pubkey_b64: self.identity.pubkey_b64().to_string(),
             hub_pubkey_fp: self.identity.fingerprint().to_string(),
             accept_workers,
@@ -2899,9 +2904,28 @@ impl ClusterManager {
             .record(req_id.to_string(), "remote admin request_id")
     }
 
+    pub fn set_gui_restart_handler(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .gui_restart_hook
+            .write()
+            .expect("gui restart hook lock") = Some(hook);
+    }
+
+    fn enqueue_admin_reply(reply_tx: &mpsc::Sender<TunnelFrame>, frame: TunnelFrame) {
+        if let Err(mpsc::error::TrySendError::Full(deferred)) = reply_tx.try_send(frame) {
+            let tx = reply_tx.clone();
+            tokio::spawn(async move {
+                let _ = tx.send(deferred).await;
+            });
+        }
+    }
+
+    /// Validates, replay-checks, and dispatches an inbound `RemoteAdminRequest` in strict FIFO wire
+    /// order: fast synchronous state mutations execute inline on the tunnel loop (preserving ordering
+    /// across rapid toggles), while blocking I/O actions (`FetchAuditLogs`, `UpdateNode`) spawn in the background.
     #[allow(clippy::too_many_arguments)]
-    fn handle_remote_admin_request(
-        &self,
+    fn handle_inbound_remote_admin_frame(
+        self: &Arc<Self>,
         manager_node_id: &str,
         manager_pubkey_b64: &str,
         peer_is_paired: bool,
@@ -2909,19 +2933,25 @@ impl ClusterManager {
         timestamp_unix: i64,
         action_json: String,
         signature_b64: String,
-    ) -> TunnelFrame {
+        reply_tx: &mpsc::Sender<TunnelFrame>,
+    ) {
         let denied = |request_id: String, message: String| TunnelFrame::RemoteAdminResponse {
             request_id,
             ok: false,
             message,
             invite_uri: None,
             invite_gw_url: None,
+            audit_entries_json: None,
         };
         if !peer_is_paired {
-            return denied(
-                request_id,
-                "Denied: caller is not a paired peer node".to_string(),
+            Self::enqueue_admin_reply(
+                reply_tx,
+                denied(
+                    request_id,
+                    "Denied: caller is not a paired peer node".to_string(),
+                ),
             );
+            return;
         }
         if let Err(err) = verify_remote_admin_cmd(
             manager_pubkey_b64,
@@ -2931,14 +2961,76 @@ impl ClusterManager {
             &action_json,
             &signature_b64,
         ) {
-            return denied(request_id, format!("Invalid management signature: {err}"));
+            Self::enqueue_admin_reply(
+                reply_tx,
+                denied(request_id, format!("Invalid management signature: {err}")),
+            );
+            return;
         }
         if let Err(err) = self.record_admin_request_id(&request_id) {
-            return denied(request_id, err.to_string());
+            Self::enqueue_admin_reply(reply_tx, denied(request_id, err.to_string()));
+            return;
         }
-        match serde_json::from_str::<RemoteAdminAction>(&action_json) {
-            Ok(action) => {
-                let mut response = self.execute_remote_admin_action(manager_node_id, action);
+
+        let action = match serde_json::from_str::<RemoteAdminAction>(&action_json) {
+            Ok(a) => a,
+            Err(err) => {
+                Self::enqueue_admin_reply(
+                    reply_tx,
+                    denied(request_id, format!("Malformed RemoteAdminAction: {err}")),
+                );
+                return;
+            }
+        };
+
+        match action {
+            RemoteAdminAction::FetchAuditLogs { limit } => {
+                let this = self.clone();
+                let tx = reply_tx.clone();
+                tokio::spawn(async move {
+                    let capped = limit.clamp(1, 500);
+                    let audit = this.local_audit.clone();
+                    let local_node_id = this.local_node_identifiers().0;
+                    let entries = tokio::task::spawn_blocking(move || {
+                        let mut loaded = audit.recent_entries(capped);
+                        for entry in &mut loaded {
+                            let is_local = entry.node_id.as_deref().is_none_or(|n| {
+                                n.trim().is_empty() || n.eq_ignore_ascii_case("local")
+                            });
+                            if is_local {
+                                entry.node_id = Some(local_node_id.clone());
+                            }
+                        }
+                        loaded
+                    })
+                    .await
+                    .unwrap_or_default();
+
+                    let count = entries.len();
+                    let entries_json =
+                        serde_json::to_string(&entries).unwrap_or_else(|_| "[]".into());
+                    let _ = tx
+                        .send(TunnelFrame::RemoteAdminResponse {
+                            request_id,
+                            ok: true,
+                            message: format!("Fetched {count} audit log entries"),
+                            invite_uri: None,
+                            invite_gw_url: None,
+                            audit_entries_json: Some(entries_json),
+                        })
+                        .await;
+                });
+            }
+            RemoteAdminAction::UpdateNode { expected_version } => {
+                let this = self.clone();
+                let tx = reply_tx.clone();
+                tokio::spawn(async move {
+                    this.execute_remote_update_node_async(request_id, expected_version, tx)
+                        .await;
+                });
+            }
+            other => {
+                let mut response = self.execute_remote_admin_action(manager_node_id, other);
                 if let TunnelFrame::RemoteAdminResponse {
                     request_id: ref mut rid,
                     ..
@@ -2946,9 +3038,163 @@ impl ClusterManager {
                 {
                     *rid = request_id;
                 }
-                response
+                Self::enqueue_admin_reply(reply_tx, response);
+                self.push_management_sync_to_managers();
+                self.notify_changed();
             }
-            Err(err) => denied(request_id, format!("Malformed RemoteAdminAction: {err}")),
+        }
+    }
+
+    async fn execute_remote_update_node_async(
+        self: Arc<Self>,
+        request_id: String,
+        expected_version: Option<String>,
+        reply_tx: mpsc::Sender<TunnelFrame>,
+    ) {
+        let denied = |request_id: String, message: String| TunnelFrame::RemoteAdminResponse {
+            request_id,
+            ok: false,
+            message,
+            invite_uri: None,
+            invite_gw_url: None,
+            audit_entries_json: None,
+        };
+
+        static REMOTE_UPDATE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+        struct UpdateInFlightGuard(bool);
+        impl Drop for UpdateInFlightGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    REMOTE_UPDATE_IN_FLIGHT.store(false, Ordering::Release);
+                }
+            }
+        }
+
+        if REMOTE_UPDATE_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            let _ = reply_tx
+                .send(denied(
+                    request_id,
+                    "A self-update is already in progress on this node".to_string(),
+                ))
+                .await;
+            return;
+        }
+        let mut flight_guard = UpdateInFlightGuard(true);
+
+        let update_res = tokio::task::spawn_blocking(
+            move || -> Result<(Option<crate::update::Updater>, String)> {
+                let updater = crate::update::Updater::default();
+                let initial = updater.snapshot();
+                if !initial.supported {
+                    let detail = initial
+                        .localized_message(crate::i18n::Language::EnUs)
+                        .unwrap_or_else(|| "manual upgrade required".to_string());
+                    bail!("Remote self-update is not available on this node ({detail})");
+                }
+                updater.ensure_unattended_supported()?;
+                updater.check()?;
+                let checked = updater.snapshot();
+                if matches!(checked.note, Some(crate::update::UpdateStatusNote::UpToDate)) {
+                    return Ok((
+                        None,
+                        format!(
+                            "Node is already running the latest release (Waldo v{})",
+                            checked.current_version
+                        ),
+                    ));
+                }
+                if checked.phase != crate::update::UpdatePhase::Available {
+                    let detail = checked
+                        .localized_message(crate::i18n::Language::EnUs)
+                        .unwrap_or_else(|| "no installable release asset available".to_string());
+                    bail!("{detail}");
+                }
+                let target = checked
+                    .target_version
+                    .clone()
+                    .unwrap_or_else(|| "latest".to_string());
+                if let Some(exp) = expected_version
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let clean_exp = exp.trim_start_matches('v');
+                    if let (Ok(exp_v), Ok(tgt_v)) = (
+                        semver::Version::parse(clean_exp),
+                        semver::Version::parse(&target),
+                    ) && tgt_v < exp_v
+                    {
+                        bail!(
+                            "GitHub Releases returned v{tgt_v}, which is older than expected v{exp_v}"
+                        );
+                    }
+                }
+                updater.install_unattended()?;
+                Ok((
+                    Some(updater),
+                    format!(
+                        "Upgraded Waldo v{} -> v{target}; restarting node…",
+                        initial.current_version
+                    ),
+                ))
+            },
+        )
+        .await;
+
+        match update_res {
+            Ok(Ok((Some(updater), msg))) => {
+                // Keep `REMOTE_UPDATE_IN_FLIGHT = true` while flushing the response and restarting.
+                flight_guard.0 = false;
+                let _ = reply_tx
+                    .send(TunnelFrame::RemoteAdminResponse {
+                        request_id,
+                        ok: true,
+                        message: msg,
+                        invite_uri: None,
+                        invite_gw_url: None,
+                        audit_entries_json: None,
+                    })
+                    .await;
+                let gui_hook = self
+                    .gui_restart_hook
+                    .read()
+                    .expect("gui restart hook lock")
+                    .clone();
+                tokio::time::sleep(Duration::from_millis(450)).await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::cli::update_cmd::restart_running_node_after_remote_update(
+                        &updater, gui_hook,
+                    );
+                    REMOTE_UPDATE_IN_FLIGHT.store(false, Ordering::Release);
+                })
+                .await;
+            }
+            Ok(Ok((None, msg))) => {
+                let _ = reply_tx
+                    .send(TunnelFrame::RemoteAdminResponse {
+                        request_id,
+                        ok: true,
+                        message: msg,
+                        invite_uri: None,
+                        invite_gw_url: None,
+                        audit_entries_json: None,
+                    })
+                    .await;
+            }
+            Ok(Err(err)) => {
+                let _ = reply_tx.send(denied(request_id, format!("{err:#}"))).await;
+            }
+            Err(join_err) => {
+                let _ = reply_tx
+                    .send(denied(
+                        request_id,
+                        format!("Remote update worker panicked: {join_err}"),
+                    ))
+                    .await;
+            }
         }
     }
 
@@ -2965,6 +3211,7 @@ impl ClusterManager {
                     message: msg,
                     invite_uri,
                     invite_gw_url,
+                    audit_entries_json: None,
                 }
             };
 
@@ -3385,6 +3632,15 @@ impl ClusterManager {
                 self.forward_mesh_peer_revoke(manager_node_id, &visited_nodes, pubkey_b64, node_id);
                 mk_resp(true, msg, None, None)
             }
+            RemoteAdminAction::UpdateNode { .. } | RemoteAdminAction::FetchAuditLogs { .. } => {
+                mk_resp(
+                    false,
+                    "Internal error: async remote admin action routed through sync handler"
+                        .to_string(),
+                    None,
+                    None,
+                )
+            }
         }
     }
 
@@ -3394,6 +3650,22 @@ impl ClusterManager {
         upstream_query: &str,
         action: RemoteAdminAction,
     ) -> Result<(String, Option<String>, Option<String>)> {
+        let (msg, inv_uri, inv_gw, _) = self
+            .send_remote_admin_action_with_audit(upstream_query, action)
+            .await?;
+        Ok((msg, inv_uri, inv_gw))
+    }
+
+    pub async fn send_remote_admin_action_with_audit(
+        &self,
+        upstream_query: &str,
+        action: RemoteAdminAction,
+    ) -> Result<(
+        String,
+        Option<String>,
+        Option<String>,
+        Option<Vec<crate::audit::AuditEntry>>,
+    )> {
         if !self
             .config
             .read()
@@ -3468,6 +3740,11 @@ impl ClusterManager {
                 anyhow!("This node does not hold active Management Node privileges on '{resolved_up_id}'")
             })?;
 
+        let rpc_timeout = match &action {
+            RemoteAdminAction::UpdateNode { .. } => Duration::from_secs(210),
+            RemoteAdminAction::FetchAuditLogs { .. } => Duration::from_secs(12),
+            _ => Duration::from_secs(10),
+        };
         let request_id = Uuid::new_v4().to_string();
         let timestamp_unix = Utc::now().timestamp();
         let action_json = serde_json::to_string(&action)?;
@@ -3505,16 +3782,20 @@ impl ClusterManager {
             bail!("Tunnel to Hub '{resolved_up_id}' closed before sending admin action");
         }
 
-        match tokio::time::timeout(Duration::from_secs(10), resp_rx).await {
+        match tokio::time::timeout(rpc_timeout, resp_rx).await {
             Ok(Ok(TunnelFrame::RemoteAdminResponse {
                 ok,
                 message,
                 invite_uri,
                 invite_gw_url,
+                audit_entries_json,
                 ..
             })) => {
                 if ok {
-                    Ok((message, invite_uri, invite_gw_url))
+                    let audit_entries = audit_entries_json.as_deref().and_then(|raw| {
+                        serde_json::from_str::<Vec<crate::audit::AuditEntry>>(raw).ok()
+                    });
+                    Ok((message, invite_uri, invite_gw_url, audit_entries))
                 } else {
                     bail!("{message}")
                 }
@@ -3529,6 +3810,78 @@ impl ClusterManager {
                 bail!("Remote admin command to Hub '{resolved_up_id}' timed out");
             }
         }
+    }
+
+    /// Concurrently pulls up to `per_node_limit` recent tool-call audit log entries from all
+    /// currently online paired peer nodes, returning `(remote_entries, legacy_peer_node_ids)`.
+    pub async fn fetch_all_peers_audit_logs(
+        &self,
+        per_node_limit: usize,
+    ) -> (Vec<crate::audit::AuditEntry>, HashSet<String>) {
+        let management_enabled = self
+            .config
+            .read()
+            .expect("cluster config lock")
+            .cluster
+            .management_enabled;
+        if !management_enabled {
+            return (Vec::new(), HashSet::new());
+        }
+        let snap = self.snapshot();
+        let targets: Vec<(String, String)> = snap
+            .peers
+            .into_iter()
+            .filter(|p| p.online)
+            .filter_map(|p| Some((p.node_id, p.admin_route_id?)))
+            .collect();
+        if targets.is_empty() {
+            return (Vec::new(), HashSet::new());
+        }
+
+        let capped = per_node_limit.clamp(1, 500);
+        let futs = targets
+            .into_iter()
+            .map(|(peer_node_id, route_id)| async move {
+                let res = self
+                    .send_remote_admin_action_with_audit(
+                        &route_id,
+                        RemoteAdminAction::FetchAuditLogs { limit: capped },
+                    )
+                    .await;
+                (peer_node_id, res)
+            });
+
+        let results = futures_util::future::join_all(futs).await;
+        let mut all_entries = Vec::new();
+        let mut legacy_peers = HashSet::new();
+
+        for (peer_node_id, res) in results {
+            match res {
+                Ok((_, _, _, Some(mut entries))) => {
+                    for entry in &mut entries {
+                        let is_local = entry
+                            .node_id
+                            .as_deref()
+                            .is_none_or(|n| n.trim().is_empty() || n.eq_ignore_ascii_case("local"));
+                        if is_local {
+                            entry.node_id = Some(peer_node_id.clone());
+                        }
+                    }
+                    all_entries.extend(entries);
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    let msg = err.to_string();
+                    if msg.contains("Malformed RemoteAdminAction")
+                        && msg.contains("fetch_audit_logs")
+                    {
+                        legacy_peers.insert(peer_node_id);
+                    }
+                }
+            }
+        }
+
+        (all_entries, legacy_peers)
     }
 
     fn apply_local_mesh_oauth_sync(
@@ -4955,7 +5308,7 @@ impl ClusterManager {
                                         .read()
                                         .expect("trusted workers lock")
                                         .contains_key(&node_id);
-                                    let response = self.handle_remote_admin_request(
+                                    self.handle_inbound_remote_admin_frame(
                                         &node_id,
                                         &worker_pubkey_b64,
                                         peer_is_paired,
@@ -4963,10 +5316,8 @@ impl ClusterManager {
                                         timestamp_unix,
                                         action_json,
                                         signature_b64,
+                                        &frame_tx,
                                     );
-                                    let _ = frame_tx.try_send(response);
-                                    self.push_management_sync_to_managers();
-                                    self.notify_changed();
                                 }
                                 TunnelFrame::ManagementStateSync { mut state } => {
                                     state.upstream_id = node_id.clone();
@@ -6395,7 +6746,7 @@ impl ClusterManager {
                                         .upstreams
                                         .iter()
                                         .any(|peer| peer.id == upstream.id && peer.enabled);
-                                    let response = self.handle_remote_admin_request(
+                                    self.handle_inbound_remote_admin_frame(
                                         &upstream.id,
                                         &upstream.gateway_pubkey_b64,
                                         peer_is_paired,
@@ -6403,10 +6754,8 @@ impl ClusterManager {
                                         timestamp_unix,
                                         action_json,
                                         signature_b64,
+                                        &reply_tx,
                                     );
-                                    let _ = reply_tx.try_send(response);
-                                    self.push_management_sync_to_managers();
-                                    self.notify_changed();
                                 }
                                 TunnelFrame::ManagementStateSync { mut state } => {
                                     state.upstream_id = upstream.id.clone();
@@ -7357,16 +7706,17 @@ pub async fn cluster_local_admin_remote_hub_handler(
             Err(resp) => return resp,
         };
     match cluster
-        .send_remote_admin_action(&payload.upstream_id, payload.action)
+        .send_remote_admin_action_with_audit(&payload.upstream_id, payload.action)
         .await
     {
-        Ok((message, invite_uri, invite_gw_url)) => (
+        Ok((message, invite_uri, invite_gw_url, audit_entries)) => (
             StatusCode::OK,
             Json(json!({
                 "ok": true,
                 "message": message,
                 "invite_uri": invite_uri,
                 "invite_gw_url": invite_gw_url,
+                "audit_entries": audit_entries,
             })),
         )
             .into_response(),
@@ -7707,8 +8057,24 @@ fn build_unified_peer_mesh(
                     .unwrap_or_else(|| up.id.clone())
             };
             let os = hub_opt
-                .and_then(|h| h.local_workspaces.first())
-                .map(|ws| ws.os.clone())
+                .map(|h| h.hub_os.as_str())
+                .filter(|s| !s.is_empty() && *s != "unknown")
+                .map(String::from)
+                .or_else(|| {
+                    hub_opt
+                        .and_then(|h| h.local_workspaces.first())
+                        .map(|ws| ws.os.clone())
+                })
+                .unwrap_or_else(|| "unknown".to_string());
+            let arch = hub_opt
+                .map(|h| h.hub_arch.as_str())
+                .filter(|s| !s.is_empty() && *s != "unknown")
+                .map(String::from)
+                .unwrap_or_else(|| "unknown".to_string());
+            let version = hub_opt
+                .map(|h| h.hub_version.as_str())
+                .filter(|s| !s.is_empty() && *s != "unknown")
+                .map(String::from)
                 .unwrap_or_else(|| "unknown".to_string());
             let max_ceiling = worker_ceilings
                 .get(&canonical_node_id)
@@ -7719,8 +8085,8 @@ fn build_unified_peer_mesh(
                 alias,
                 pubkey_fp: fp,
                 os,
-                arch: "unknown".to_string(),
-                version: "unknown".to_string(),
+                arch,
+                version,
                 online: up_online,
                 phase: up_phase,
                 rtt_ms: up.rtt_ms,
@@ -7775,10 +8141,24 @@ fn build_unified_peer_mesh(
                 management_enabled: hub.management_enabled,
                 lan_discovery: hub.lan_discovery,
             });
-            if (entry.os.is_empty() || entry.os == "unknown")
-                && let Some(ws0) = hub.local_workspaces.first()
+            if entry.os.is_empty() || entry.os == "unknown" {
+                if !hub.hub_os.is_empty() && hub.hub_os != "unknown" {
+                    entry.os = hub.hub_os.clone();
+                } else if let Some(ws0) = hub.local_workspaces.first() {
+                    entry.os = ws0.os.clone();
+                }
+            }
+            if (entry.arch.is_empty() || entry.arch == "unknown")
+                && !hub.hub_arch.is_empty()
+                && hub.hub_arch != "unknown"
             {
-                entry.os = ws0.os.clone();
+                entry.arch = hub.hub_arch.clone();
+            }
+            if (entry.version.is_empty() || entry.version == "unknown" || entry.version == "-")
+                && !hub.hub_version.is_empty()
+                && hub.hub_version != "unknown"
+            {
+                entry.version = hub.hub_version.clone();
             }
             if entry.inbound_worker_id.is_none()
                 || (entry.workspaces.is_empty() && hub.expose_local_workspaces)
@@ -7909,6 +8289,9 @@ fn mgmt_snapshot_semantically_eq(
 ) -> bool {
     if a.hub_node_id != b.hub_node_id
         || a.hub_alias != b.hub_alias
+        || a.hub_os != b.hub_os
+        || a.hub_arch != b.hub_arch
+        || a.hub_version != b.hub_version
         || a.hub_pubkey_b64 != b.hub_pubkey_b64
         || a.hub_pubkey_fp != b.hub_pubkey_fp
         || a.accept_workers != b.accept_workers

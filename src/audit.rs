@@ -64,11 +64,14 @@ struct CachedAuditFile {
     written_bytes: u64,
 }
 
+const MEMORY_FALLBACK_AUDIT_RING_CAP: usize = 500;
+
 pub struct AuditLogger {
     file_path: std::sync::RwLock<Option<PathBuf>>,
     max_log_bytes: AtomicU64,
     redact_secrets: AtomicBool,
     writer: Mutex<Option<CachedAuditFile>>,
+    memory_ring: std::sync::Mutex<std::collections::VecDeque<AuditEntry>>,
     tx: broadcast::Sender<AuditEntry>,
 }
 
@@ -96,6 +99,7 @@ impl AuditLogger {
             max_log_bytes: AtomicU64::new(max_log_bytes),
             redact_secrets: AtomicBool::new(redact_secrets),
             writer: Mutex::new(None),
+            memory_ring: std::sync::Mutex::new(std::collections::VecDeque::new()),
             tx,
         }
     }
@@ -125,6 +129,19 @@ impl AuditLogger {
 
     pub fn subscribe(&self) -> broadcast::Receiver<AuditEntry> {
         self.tx.subscribe()
+    }
+
+    /// Loads up to `limit` recent audit entries (newest-first) from `audit.jsonl` when disk
+    /// persistence is configured, or from the bounded in-memory fallback ring when `log_file` is `None`.
+    pub fn recent_entries(&self, limit: usize) -> Vec<AuditEntry> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        if let Some(path) = self.log_file() {
+            return load_recent_audit_entries(&path, limit);
+        }
+        let guard = self.memory_ring.lock().expect("audit memory ring poisoned");
+        guard.iter().take(limit).cloned().collect()
     }
 
     pub async fn record(
@@ -242,8 +259,10 @@ impl AuditLogger {
             Some(line)
         });
 
-        // Only allocate and broadcast `AuditEntry` if there is at least one active subscriber (e.g. GUI).
-        if self.tx.receiver_count() > 0 {
+        // Only allocate `AuditEntry` when broadcasting to live subscribers (e.g. GUI)
+        // or buffering in memory-only mode (`target_path.is_none()`).
+        let has_receivers = self.tx.receiver_count() > 0;
+        if has_receivers || target_path.is_none() {
             let owned = AuditEntry {
                 timestamp,
                 session_id: session_id.map(String::from),
@@ -256,7 +275,16 @@ impl AuditLogger {
                 duration_ms,
                 error: error.map(String::from),
             };
-            let _ = self.tx.send(owned);
+            if target_path.is_none() {
+                let mut ring = self.memory_ring.lock().expect("audit memory ring poisoned");
+                ring.push_front(owned.clone());
+                while ring.len() > MEMORY_FALLBACK_AUDIT_RING_CAP {
+                    ring.pop_back();
+                }
+            }
+            if has_receivers {
+                let _ = self.tx.send(owned);
+            }
         }
 
         let (Some(path), Some(line)) = (target_path, serialized_line) else {

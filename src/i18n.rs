@@ -282,18 +282,36 @@ impl Language {
         client_display: Option<&str>,
         session_id: &str,
     ) -> String {
+        self.fmt_log_detail_node_description(duration_ms, None, client_display, session_id)
+    }
+
+    pub fn fmt_log_detail_node_description(
+        self,
+        duration_ms: u128,
+        node_display: Option<&str>,
+        client_display: Option<&str>,
+        session_id: &str,
+    ) -> String {
         match self {
             Self::ZhCn => {
+                let n = node_display
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|name| format!("节点 {name} · "))
+                    .unwrap_or_default();
                 let c = client_display
                     .map(|name| format!(" · 客户端 {name}"))
                     .unwrap_or_default();
-                format!("耗时 {duration_ms} ms{c} · 会话 {session_id}")
+                format!("{n}耗时 {duration_ms} ms{c} · 会话 {session_id}")
             }
             Self::EnUs => {
+                let n = node_display
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|name| format!("Node {name} · "))
+                    .unwrap_or_default();
                 let c = client_display
                     .map(|name| format!(" · Client {name}"))
                     .unwrap_or_default();
-                format!("Duration {duration_ms} ms{c} · Session {session_id}")
+                format!("{n}Duration {duration_ms} ms{c} · Session {session_id}")
             }
         }
     }
@@ -903,6 +921,51 @@ impl Language {
             }
         }
     }
+
+    pub fn fmt_node_upgrade_badge(self, from_ver: &str, to_ver: &str) -> String {
+        let from_clean = from_ver.trim().trim_start_matches('v');
+        let to_clean = to_ver.trim().trim_start_matches('v');
+        format!("v{from_clean} → v{to_clean}")
+    }
+
+    pub fn fmt_toast_node_upgrading(self, alias: &str, to_ver: &str) -> String {
+        let to_clean = to_ver.trim().trim_start_matches('v');
+        match self {
+            Self::ZhCn => format!("正在通过加密隧道远程升级节点 {alias} 至 v{to_clean}…"),
+            Self::EnUs => format!("Upgrading peer '{alias}' to v{to_clean} over E2EE tunnel…"),
+        }
+    }
+
+    pub fn fmt_toast_node_upgraded(self, alias: &str, detail: &str) -> String {
+        match self {
+            Self::ZhCn => format!("节点 {alias}：{detail}"),
+            Self::EnUs => format!("Peer '{alias}': {detail}"),
+        }
+    }
+
+    pub fn fmt_toast_node_upgrade_legacy(self, alias: &str, ver: &str) -> String {
+        let clean = ver.trim().trim_start_matches('v');
+        match self {
+            Self::ZhCn => format!(
+                "节点 {alias} 当前为 v{clean}（早于 v0.2.6），请先在该主机执行一次 `waldo update --yes` 升级后即可支持远程一键升级"
+            ),
+            Self::EnUs => format!(
+                "Peer '{alias}' is on v{clean} (< v0.2.6); run `waldo update --yes` once on that host to enable remote one-click upgrades"
+            ),
+        }
+    }
+
+    pub fn fmt_logs_empty_peer_legacy(self, alias: &str, ver: &str) -> String {
+        let clean = ver.trim().trim_start_matches('v');
+        match self {
+            Self::ZhCn => format!(
+                "节点 {alias}（v{clean}）早于 v0.2.6，升级至新版后即可直接拉取其远端本地审计日志"
+            ),
+            Self::EnUs => format!(
+                "Peer '{alias}' (v{clean}) predates v0.2.6; upgrade it to pull its remote local audit logs"
+            ),
+        }
+    }
 }
 
 /// Static compile-time-verified translation catalog for Waldo Desktop.
@@ -1348,6 +1411,14 @@ pub struct I18n {
     pub nodes_alias_save_btn: &'static str,
     pub err_node_alias_empty: &'static str,
     pub err_node_alias_invalid: &'static str,
+    pub nodes_btn_upgrade: &'static str,
+    pub nodes_btn_upgrading: &'static str,
+    pub nodes_btn_restarting: &'static str,
+    pub nodes_tip_upgrade_available: &'static str,
+    pub logs_scope_all_nodes: &'static str,
+    pub logs_scope_local_node: &'static str,
+    pub logs_syncing_remote_badge: &'static str,
+    pub logs_empty_peer_offline: &'static str,
 }
 
 pub const ZH_CN: I18n = I18n {
@@ -1555,8 +1626,8 @@ pub const ZH_CN: I18n = I18n {
     dialog_remove_client_desc: "该客户端及其所有关联令牌将立即失效。",
     btn_remove: "移除",
 
-    settings_compact_sub: "界面语言、监听地址与静态兼容凭证，保存后即时生效",
-    settings_appearance_card: "界面语言与偏好 [ui]",
+    settings_compact_sub: "外观主题、监听地址与静态兼容凭证，保存后即时生效",
+    settings_appearance_card: "界面语言与窗口偏好",
     settings_language_label: "显示语言 (Language)",
     settings_language_hint: "切换后立即生效并自动保存至本机界面配置",
     toast_language_switched: "界面语言已切换为：简体中文",
@@ -1566,7 +1637,7 @@ pub const ZH_CN: I18n = I18n {
     settings_window_blur_fallback_badge: "合成器未支持 · 已回退实色",
     settings_window_blur_fallback_desc: "当前桌面合成器未提供窗口背景模糊协议（如 GNOME Mutter），已自动回退为实色背景以避免纯透明穿透；在 GNOME 下启用 Blur my Shell 并将 io.waldo.mcp 加入白名单后点击此开关即可重新检测并激活，也可通过环境变量 WALDO_WINDOW_BLUR=1 强制开启。",
     toast_window_blur_unsupported: "当前合成器未启用背景模糊（GNOME 需在 Blur my Shell 白名单添加 io.waldo.mcp），已保持实色背景",
-    settings_server_card: "服务监听与静态凭证 [server]",
+    settings_server_card: "服务监听与静态凭证",
     settings_mcp_http_title: "HTTP MCP 服务",
     settings_mcp_http_badge: "Streamable HTTP",
     settings_mcp_http_desc: "对外暴露 POST /mcp 与 OAuth 2.1 接入端点；关闭后立即下线 HTTP MCP 入口，不影响节点互联与 Stdio 服务。",
@@ -1586,7 +1657,7 @@ pub const ZH_CN: I18n = I18n {
     settings_allow_unauth_desc: "跳过 OAuth 与 Bearer Token 校验；仅用于本机离线联调，切勿绑定公网或局域网地址。",
     btn_save_restart_server: "保存并重启监听",
     toast_saved_server_settings: "网络与凭证设置已保存并重启监听",
-    settings_security_card: "工作区沙箱与安全护栏 [security]",
+    settings_security_card: "工作区沙箱与安全护栏",
     settings_roots_label: "允许访问的工作区根目录 (allowed_roots)",
     tip_remove_workspace: "移除该工作区目录",
     settings_add_root_placeholder: "输入工作区目录路径…",
@@ -1660,7 +1731,7 @@ pub const ZH_CN: I18n = I18n {
     update_note_cancelling: "正在取消下载…",
     update_note_windows_hint: "发现新版本后，可在 GitHub Releases 下载与当前安装方式对应的 Setup.exe、MSI 或便携 ZIP。",
     update_note_macos_hint: "发现新版本后，可下载对应架构的 DMG，退出 Waldo 后替换应用。",
-    update_note_source_build_hint: "当前为源码构建；正式发行版支持 Linux 四种包（tar.gz / DEB / RPM / AppImage）应用内升级。",
+    update_note_source_build_hint: "当前为本地源码构建；正式发行版（Linux tar.gz / DEB / RPM / AppImage、macOS DMG / Headless、Windows MSI / 便携 ZIP）均支持应用内升级。",
     update_restart_failed_fallback: "启动新版 Waldo 失败，请点击重试或手动重启应用。",
     update_failed_fallback: "检查或安装更新失败，请稍后重试。",
 
@@ -1777,6 +1848,14 @@ pub const ZH_CN: I18n = I18n {
     nodes_alias_save_btn: "保存名称",
     err_node_alias_empty: "节点名称不能为空",
     err_node_alias_invalid: "节点名称不能超过 64 个字符，不能包含 / 或 \\，且不能使用保留名 local / self",
+    nodes_btn_upgrade: "一键升级",
+    nodes_btn_upgrading: "升级中…",
+    nodes_btn_restarting: "重启重连中…",
+    nodes_tip_upgrade_available: "该对等节点落后于最新 Waldo 版本，点击通过加密隧道一键校验升级并自动重启服务",
+    logs_scope_all_nodes: "全部节点",
+    logs_scope_local_node: "本机",
+    logs_syncing_remote_badge: "正在拉取远端审计…",
+    logs_empty_peer_offline: "该对等节点当前离线，重连后即可拉取其远端审计日志",
 };
 
 pub const EN_US: I18n = I18n {
@@ -1984,8 +2063,8 @@ pub const EN_US: I18n = I18n {
     dialog_remove_client_desc: "This client and all of its issued tokens will be invalidated immediately.",
     btn_remove: "Remove",
 
-    settings_compact_sub: "Language, bind address & credentials — applied immediately on save",
-    settings_appearance_card: "Language & Interface [ui]",
+    settings_compact_sub: "Themes, language, bind address & credentials — applied immediately on save",
+    settings_appearance_card: "Language & Window Preferences",
     settings_language_label: "Interface Language",
     settings_language_hint: "Applied immediately and persisted to local UI preferences",
     toast_language_switched: "Interface language switched to English",
@@ -1995,7 +2074,7 @@ pub const EN_US: I18n = I18n {
     settings_window_blur_fallback_badge: "Unsupported · Solid Fallback",
     settings_window_blur_fallback_desc: "Your current desktop compositor does not expose a backdrop-blur protocol (e.g. GNOME Mutter), so Waldo automatically fell back to solid surfaces to avoid unblurred transparency. On GNOME, enable Blur my Shell with io.waldo.mcp whitelisted and click this switch to re-detect, or set WALDO_WINDOW_BLUR=1 to force translucency.",
     toast_window_blur_unsupported: "Backdrop blur is unavailable on this compositor (on GNOME, whitelist io.waldo.mcp in Blur my Shell); keeping solid background",
-    settings_server_card: "Network Bind & Static Credentials [server]",
+    settings_server_card: "Network Bind & Static Credentials",
     settings_mcp_http_title: "HTTP MCP Server",
     settings_mcp_http_badge: "Streamable HTTP",
     settings_mcp_http_desc: "Expose POST /mcp and OAuth 2.1 endpoints over HTTP; turning off disables HTTP MCP immediately without dropping peer tunnels or Stdio.",
@@ -2015,7 +2094,7 @@ pub const EN_US: I18n = I18n {
     settings_allow_unauth_desc: "Bypasses OAuth and Bearer verification for local offline testing. Never expose on LAN or public interfaces.",
     btn_save_restart_server: "Save & Restart Listener",
     toast_saved_server_settings: "Network & credential settings saved and listener restarted",
-    settings_security_card: "Workspace Sandbox & Guardrails [security]",
+    settings_security_card: "Workspace Sandbox & Guardrails",
     settings_roots_label: "Authorized Workspace Roots (allowed_roots)",
     tip_remove_workspace: "Remove workspace root",
     settings_add_root_placeholder: "Enter workspace folder path…",
@@ -2089,7 +2168,7 @@ pub const EN_US: I18n = I18n {
     update_note_cancelling: "Cancelling download…",
     update_note_windows_hint: "When an update is available, download the matching Setup.exe, MSI, or portable ZIP from GitHub Releases.",
     update_note_macos_hint: "When an update is available, download the matching DMG from GitHub Releases and replace Waldo.app after quitting.",
-    update_note_source_build_hint: "Running a local source build; official Linux packages (tar.gz / DEB / RPM / AppImage) support in-app upgrades.",
+    update_note_source_build_hint: "Running a local source build; official Linux, macOS (DMG / Headless), and Windows (MSI / Portable ZIP) releases support in-app upgrades.",
     update_restart_failed_fallback: "Failed to launch the updated Waldo process; click retry or restart manually.",
     update_failed_fallback: "Failed to check or install updates; please try again.",
 
@@ -2206,6 +2285,14 @@ pub const EN_US: I18n = I18n {
     nodes_alias_save_btn: "Save Name",
     err_node_alias_empty: "Node name cannot be empty",
     err_node_alias_invalid: "Node name must be <= 64 chars, cannot contain / or \\, and cannot be 'local' or 'self'",
+    nodes_btn_upgrade: "Upgrade",
+    nodes_btn_upgrading: "Upgrading…",
+    nodes_btn_restarting: "Restarting…",
+    nodes_tip_upgrade_available: "Peer node is behind the latest Waldo version; click to verify SHA-256, upgrade, and restart over E2EE tunnel",
+    logs_scope_all_nodes: "All Nodes",
+    logs_scope_local_node: "Local",
+    logs_syncing_remote_badge: "Syncing peers…",
+    logs_empty_peer_offline: "This peer node is currently offline; reconnect to pull its remote audit logs",
 };
 
 #[cfg(test)]
@@ -2645,6 +2732,14 @@ mod tests {
             t.nodes_alias_save_btn,
             t.err_node_alias_empty,
             t.err_node_alias_invalid,
+            t.nodes_btn_upgrade,
+            t.nodes_btn_upgrading,
+            t.nodes_btn_restarting,
+            t.nodes_tip_upgrade_available,
+            t.logs_scope_all_nodes,
+            t.logs_scope_local_node,
+            t.logs_syncing_remote_badge,
+            t.logs_empty_peer_offline,
         ];
         for s in fields {
             assert!(!s.is_empty());
@@ -2689,6 +2784,23 @@ mod tests {
             &en.fmt_remote_ws_remove_title("223-bot", "bot-work")
         ));
         assert!(!contains_cjk(&en.fmt_node_alias_updated_toast("Studio-PC")));
+        assert!(!contains_cjk(&en.fmt_node_upgrade_badge("0.2.2", "0.2.6")));
+        assert!(!contains_cjk(
+            &en.fmt_toast_node_upgrading("223-bot", "0.2.6")
+        ));
+        assert!(!contains_cjk(&en.fmt_toast_node_upgraded("223-bot", "ok")));
+        assert!(!contains_cjk(
+            &en.fmt_toast_node_upgrade_legacy("223-bot", "0.2.2")
+        ));
+        assert!(!contains_cjk(
+            &en.fmt_logs_empty_peer_legacy("223-bot", "0.2.2")
+        ));
+        assert!(!contains_cjk(&en.fmt_log_detail_node_description(
+            12,
+            Some("223-bot"),
+            Some("Claude"),
+            "sess-1"
+        )));
         assert!(!contains_cjk(&en.fmt_toast_skipped_missing_workspaces(2)));
         assert!(!contains_cjk(&en.fmt_win_startup_panic_body(
             "0.2.0",

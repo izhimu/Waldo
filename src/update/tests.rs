@@ -76,6 +76,18 @@ fn selects_the_installer_for_the_requested_platform_and_architecture() {
         (
             "windows",
             "x86_64",
+            Some("1"),
+            "waldo-0.10.0-windows-x86_64.zip",
+        ),
+        (
+            "windows",
+            "x86_64",
+            Some("msi"),
+            "waldo-0.10.0-windows-x86_64.msi",
+        ),
+        (
+            "windows",
+            "x86_64",
             Some("headless"),
             "waldo-0.10.0-windows-x86_64-headless.zip",
         ),
@@ -286,9 +298,10 @@ fn cross_edition_switch_allows_same_version_headless_to_gui_and_back() {
         ],
     };
 
-    // Headless v0.10.0 -> GUI v0.10.0 (`waldo update --gui`) must succeed on the SAME version!
+    // Headless v0.10.0 -> GUI v0.10.0 (`waldo update --gui`) must succeed on the SAME version on Linux & Windows!
     let (target_build, allow_same) =
-        resolve_edition_build_target(Some("headless"), Some(EditionSwitch::Gui)).unwrap();
+        resolve_edition_build_target_for_os("linux", Some("headless"), Some(EditionSwitch::Gui))
+            .unwrap();
     assert_eq!(target_build, Some("1"));
     assert!(allow_same);
     let same_ver = Version::parse(NEW_VERSION).unwrap();
@@ -302,7 +315,8 @@ fn cross_edition_switch_allows_same_version_headless_to_gui_and_back() {
 
     // GUI v0.10.0 -> Headless v0.10.0 (`waldo update --headless`) must also succeed on the SAME version!
     let (h_build, h_same) =
-        resolve_edition_build_target(Some("1"), Some(EditionSwitch::Headless)).unwrap();
+        resolve_edition_build_target_for_os("linux", Some("1"), Some(EditionSwitch::Headless))
+            .unwrap();
     assert_eq!(h_build, Some("headless"));
     assert!(h_same);
     match make_manifest()
@@ -315,7 +329,7 @@ fn cross_edition_switch_allows_same_version_headless_to_gui_and_back() {
 
     // Already on GUI v0.10.0 + `--gui` does NOT needlessly re-download same version
     let (noop_build, noop_same) =
-        resolve_edition_build_target(Some("1"), Some(EditionSwitch::Gui)).unwrap();
+        resolve_edition_build_target_for_os("linux", Some("1"), Some(EditionSwitch::Gui)).unwrap();
     assert!(!noop_same);
     assert!(matches!(
         make_manifest()
@@ -323,6 +337,154 @@ fn cross_edition_switch_allows_same_version_headless_to_gui_and_back() {
             .unwrap(),
         Check::Current
     ));
+
+    // macOS Headless <-> App Bundle DMG cross-edition switch fails gracefully with guidance
+    assert!(
+        resolve_edition_build_target_for_os("macos", Some("headless"), Some(EditionSwitch::Gui))
+            .is_err()
+    );
+    assert!(
+        resolve_edition_build_target_for_os("macos", Some("1"), Some(EditionSwitch::Headless))
+            .is_err()
+    );
+    // Windows MSI -> Headless switch fails gracefully just like DEB/RPM
+    assert!(
+        resolve_edition_build_target_for_os("windows", Some("msi"), Some(EditionSwitch::Headless))
+            .is_err()
+    );
+    // Windows Portable ZIP <-> Headless ZIP cross-edition switch succeeds
+    assert_eq!(
+        resolve_edition_build_target_for_os("windows", Some("headless"), Some(EditionSwitch::Gui))
+            .unwrap(),
+        (Some("1"), true)
+    );
+}
+
+#[test]
+fn extracts_store_and_deflate_zip_executables_and_verifies_crc32() {
+    use flate2::{Compression, write::DeflateEncoder};
+    use std::io::{Cursor, Write};
+
+    fn build_test_zip(entries: &[(&str, u16, &[u8], bool)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for &(name, method, raw, streaming_flag) in entries {
+            let crc = crc32fast::hash(raw);
+            let comp = match method {
+                0 => raw.to_vec(),
+                8 => {
+                    let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+                    enc.write_all(raw).unwrap();
+                    enc.finish().unwrap()
+                }
+                _ => unreachable!(),
+            };
+            let local_offset = out.len() as u32;
+            let flags: u16 = if streaming_flag { 0x0008 } else { 0x0000 };
+            // Local File Header (when bit 3 is set, LFH crc/sizes are 0 just like .NET ZipArchive)
+            out.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&flags.to_le_bytes());
+            out.extend_from_slice(&method.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&(if streaming_flag { 0 } else { crc }).to_le_bytes());
+            out.extend_from_slice(
+                &(if streaming_flag { 0 } else { comp.len() as u32 }).to_le_bytes(),
+            );
+            out.extend_from_slice(
+                &(if streaming_flag { 0 } else { raw.len() as u32 }).to_le_bytes(),
+            );
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&comp);
+            if streaming_flag {
+                out.extend_from_slice(&[0x50, 0x4b, 0x07, 0x08]);
+                out.extend_from_slice(&crc.to_le_bytes());
+                out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+                out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+            }
+
+            // Central Directory Header (authoritative CRC & sizes)
+            cd.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&flags.to_le_bytes());
+            cd.extend_from_slice(&method.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&local_offset.to_le_bytes());
+            cd.extend_from_slice(name.as_bytes());
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        out.extend_from_slice(&cd);
+        // EOCD
+        out.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    let payload = b"MZ-simulated-waldo-windows-binary-payload-v0.10.0";
+    let zip_bytes = build_test_zip(&[
+        ("README.md", 0, b"# Waldo\n", false),
+        ("waldo.exe", 8, payload, true),
+    ]);
+    let rel = Release {
+        version: Version::parse(NEW_VERSION).unwrap(),
+        filename: "waldo-0.10.0-windows-x86_64.zip".into(),
+        size: zip_bytes.len() as u64,
+        sha256: "0".repeat(64),
+    };
+
+    let mut extracted = tempfile::tempfile().unwrap();
+    rel.extract_zip_executable(Cursor::new(&zip_bytes), "waldo.exe", &mut extracted)
+        .unwrap();
+    use std::io::Seek;
+    extracted.seek(std::io::SeekFrom::Start(0)).unwrap();
+    let mut got = Vec::new();
+    extracted.read_to_end(&mut got).unwrap();
+    assert_eq!(got, payload);
+
+    // Corrupting a compressed byte inside entry 1's payload (offset >= 86) must trigger CRC-32 / deflate failure
+    let mut corrupted = zip_bytes.clone();
+    let corrupt_idx = 90;
+    corrupted[corrupt_idx] ^= 0xff;
+    assert!(
+        rel.extract_zip_executable(
+            Cursor::new(&corrupted),
+            "waldo.exe",
+            &mut tempfile::tempfile().unwrap()
+        )
+        .is_err()
+    );
+
+    // Archive without waldo.exe must error
+    let missing_zip = build_test_zip(&[("README.md", 0, b"only readme", false)]);
+    assert!(
+        rel.extract_zip_executable(
+            Cursor::new(&missing_zip),
+            "waldo.exe",
+            &mut tempfile::tempfile().unwrap()
+        )
+        .is_err()
+    );
 }
 
 #[cfg(target_os = "linux")]
