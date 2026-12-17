@@ -23,7 +23,7 @@ gpui = { version = "=0.2.2", optional = true }
 grep-regex = "0.1"
 grep-searcher = "0.1"
 ignore = "0.4"
-perch-ui = { git = "https://github.com/izhimu/perch-ui", rev = "b1b0a332c821b7c73522489e4ed083593654f1fc", optional = true }
+perch-ui = { git = "https://github.com/izhimu/perch-ui", rev = "53f3fd6d070f9b544701b4da08dafa9f3be75150", optional = true }
 png = { version = "0.18", optional = true }
 rand = "0.9"
 raw-window-handle = { version = "0.6", optional = true }

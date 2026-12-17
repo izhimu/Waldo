@@ -3480,42 +3480,33 @@ impl WaldoGuiView {
                                 els.push(
                                     div()
                                         .w(px(1.0))
-                                        .h(ui_length(22.0))
+                                        .h(ui_length(18.0))
                                         .flex_none()
                                         .bg(metric_divider.mix(t.accent, 0.16))
                                         .into_any_element(),
                                 );
                             }
                             let num_color = if warn_hi { t.warning } else { t.text };
-                            let muted_fg = t.muted;
                             els.push(
-                                div()
-                                    .flex()
-                                    .items_baseline()
-                                    .gap(ui_length(8.0))
-                                    .child(animated_transition(
+                                crate::gui::components::inline_kpi_item(
+                                    t,
+                                    animated_transition(
                                         ("hero_metric", idx),
                                         val as f32,
                                         DURATION_STANDARD,
                                         ease_out_cubic,
                                         move |anim_v| {
                                             let shown = anim_v.round().max(0.0) as usize;
-                                            div()
-                                                .font_family("monospace")
-                                                .text_size(ui_length(22.0))
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(num_color.to_hsla())
-                                                .child(format!("{shown}"))
-                                                .into_any_element()
+                                            crate::gui::components::inline_kpi_numeral(
+                                                format!("{shown}"),
+                                                num_color,
+                                            )
+                                            .into_any_element()
                                         },
-                                    ))
-                                    .child(
-                                        div()
-                                            .text_size(ui_length(12.0))
-                                            .text_color(muted_fg.to_hsla())
-                                            .child(label),
-                                    )
-                                    .into_any_element(),
+                                    ),
+                                    label,
+                                )
+                                .into_any_element(),
                             );
                             els
                         },
