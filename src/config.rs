@@ -489,12 +489,81 @@ pub(crate) fn default_true() -> bool {
     true
 }
 
+pub const DEFAULT_TASK_IDLE_TTL_SECS: u64 = 1800;
+
+const fn default_task_idle_ttl_secs() -> u64 {
+    DEFAULT_TASK_IDLE_TTL_SECS
+}
+
+/// Task-scoped MCP session tracking and audit grouping policy (`tools.task_tracking`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TaskTrackingMode {
+    /// Hide `start_task` / `finish_task` and omit `task_id` schema injection (zero extra tokens).
+    Off,
+    /// Expose `start_task` / `finish_task` and optional `task_id` on workspace tools (default).
+    #[default]
+    Optional,
+    /// Require an active `task_id` for mutating and shell tools (`write`, `edit`, `bash`, `powershell`).
+    Mutations,
+    /// Require an active `task_id` for all file and shell workspace tools.
+    Required,
+}
+
+impl TaskTrackingMode {
+    pub const ALL: [TaskTrackingMode; 4] =
+        [Self::Off, Self::Optional, Self::Mutations, Self::Required];
+
+    #[inline]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Optional => "optional",
+            Self::Mutations => "mutations",
+            Self::Required => "required",
+        }
+    }
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Off => 0,
+            Self::Optional => 1,
+            Self::Mutations => 2,
+            Self::Required => 3,
+        }
+    }
+
+    #[inline]
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    #[inline]
+    pub fn requires_task_for_tool(self, tool_name: &str) -> bool {
+        match self {
+            Self::Off | Self::Optional => false,
+            Self::Mutations => matches!(tool_name, "write" | "edit" | "bash" | "powershell"),
+            Self::Required => matches!(
+                tool_name,
+                "read" | "ls" | "find" | "grep" | "write" | "edit" | "bash" | "powershell"
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ToolsConfig {
     pub enabled: Vec<String>,
     pub default_command_timeout_secs: u64,
     pub max_command_timeout_secs: u64,
+    #[serde(default)]
+    pub task_tracking: TaskTrackingMode,
+    #[serde(default = "default_true")]
+    pub recommend_multi_agent: bool,
+    #[serde(default = "default_task_idle_ttl_secs")]
+    pub task_idle_ttl_secs: u64,
 }
 
 impl Default for ToolsConfig {
@@ -503,6 +572,9 @@ impl Default for ToolsConfig {
             enabled: Vec::new(),
             default_command_timeout_secs: 60,
             max_command_timeout_secs: 300,
+            task_tracking: TaskTrackingMode::Optional,
+            recommend_multi_agent: true,
+            task_idle_ttl_secs: DEFAULT_TASK_IDLE_TTL_SECS,
         }
     }
 }
@@ -1227,6 +1299,9 @@ impl Config {
                 self.tools.max_command_timeout_secs,
                 self.tools.default_command_timeout_secs
             );
+        }
+        if self.tools.task_idle_ttl_secs == 0 {
+            bail!("tools.task_idle_ttl_secs must be > 0");
         }
         if self.oauth.enabled {
             if self.oauth.access_token_ttl_secs == 0 {

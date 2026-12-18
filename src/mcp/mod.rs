@@ -236,7 +236,7 @@ impl McpDispatcher {
                     "name": "waldo",
                     "version": env!("CARGO_PKG_VERSION")
                 },
-                "instructions": "Waldo distributed remote-to-local MCP server with isolated local and remote worker node workspaces. When the user has not specified a target node/workspace (or when multiple worker nodes or workspaces exist), call `list_workspaces` (or `list_nodes`) first. If multiple options are available and none is active for this session, present them to the user using a graphical interactive multiple-choice question UI tool (showing each option's nodeAlias, workspace alias, path, and securityMode), then call `select_workspace` passing BOTH `node` and `workspace` (or pass `node` and `workspace` on tool calls)."
+                "instructions": self.tools.mcp_instructions()
             }),
         )
     }
@@ -314,13 +314,21 @@ impl McpDispatcher {
                 {
                     m.insert("node".to_string(), Value::String(nid.clone()));
                 }
+                if let Some(ref meta) = outcome.task_meta
+                    && !meta.spawned_subtasks.is_empty()
+                    && let Value::Object(ref mut m) = audit_args
+                    && let Ok(sub_val) = serde_json::to_value(&meta.spawned_subtasks)
+                {
+                    m.insert("spawned_subtasks".to_string(), sub_val);
+                }
                 let duration_ms = started.elapsed().as_millis();
                 self.audit
-                    .record_compacted_with_node(
+                    .record_compacted_with_node_and_task(
                         session_id,
                         client_id,
                         outcome.node_id.as_deref(),
                         outcome.tunnel_rtt_ms,
+                        outcome.task_meta.as_ref(),
                         &tool_name,
                         audit_args,
                         outcome.audit_status,

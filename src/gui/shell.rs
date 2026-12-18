@@ -7,12 +7,12 @@ use gpui::TitlebarOptions;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(test)]
+use perch_ui::shell::should_show_custom_window_controls;
 pub(crate) use perch_ui::shell::{
     color_to_win32_colorref, macos_traffic_light_inset_active, platform_window_background,
     uses_custom_window_controls,
 };
-#[cfg(test)]
-use perch_ui::shell::should_show_custom_window_controls;
 
 /// Cached native OS window frame & backdrop blur state so DWM / AppKit / Wayland updates run only on change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,10 +39,8 @@ pub(crate) fn compositor_supports_window_blur() -> bool {
 }
 
 pub(crate) fn refresh_compositor_window_blur_support() -> bool {
-    let supported = perch_ui::shell::detect_compositor_window_blur_support(
-        APP_ID,
-        Some("WALDO_WINDOW_BLUR"),
-    );
+    let supported =
+        perch_ui::shell::detect_compositor_window_blur_support(APP_ID, Some("WALDO_WINDOW_BLUR"));
     COMPOSITOR_WINDOW_BLUR_CACHE
         .get_or_init(|| AtomicBool::new(supported))
         .store(supported, Ordering::Relaxed);

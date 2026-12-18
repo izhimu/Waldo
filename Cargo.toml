@@ -1,13 +1,13 @@
 [package]
 name = "waldo"
-version = "0.2.5"
+version = "0.2.6"
 edition = "2024"
 description = "Compliant remote-to-local MCP server inspired by pi-agent tools"
 license = "MIT"
 
 [features]
 default = ["gui"]
-gui = ["dep:gpui", "dep:perch-ui", "dep:tray-icon", "dep:png", "dep:raw-window-handle", "dep:objc"]
+gui = ["dep:gpui", "dep:gpui_platform", "dep:perch-ui", "dep:tray-icon", "dep:png", "dep:raw-window-handle", "dep:objc"]
 
 [dependencies]
 anyhow = "1"
@@ -19,11 +19,12 @@ crc32fast = "1"
 flate2 = "1"
 futures-util = "0.3"
 globset = "0.4"
-gpui = { version = "=0.2.2", optional = true }
+gpui = { version = "=0.3.0", optional = true }
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11"], optional = true }
 grep-regex = "0.1"
 grep-searcher = "0.1"
 ignore = "0.4"
-perch-ui = { git = "https://github.com/izhimu/perch-ui", rev = "2287c3f387341510cac1a2f26f7af4a3440a6d66", optional = true }
+perch-ui = { git = "https://github.com/izhimu/perch-ui", rev = "d0a0f379d75fa1348457445aa2abe1b475e06523", optional = true }
 png = { version = "0.18", optional = true }
 rand = "0.9"
 raw-window-handle = { version = "0.6", optional = true }
@@ -50,11 +51,10 @@ url = "2"
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
-# gpui 0.2.2 -> zed-async-tar -> xattr 0.2.3 requires libc::ENOATTR (removed in libc 0.2.190+)
-libc = ">=0.2.155, <=0.2.189"
+libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-gpui = { version = "=0.2.2", features = ["runtime_shaders"], optional = true }
+gpui_platform = { version = "=0.3.0", features = ["runtime_shaders"], optional = true }
 objc = { version = "0.2", optional = true }
 
 [target.'cfg(windows)'.build-dependencies]

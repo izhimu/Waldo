@@ -856,7 +856,7 @@ fn batch_item_mutates_session(item: &BatchItem) -> bool {
                     .and_then(|p| p.get("name"))
                     .and_then(Value::as_str)
             {
-                return name == "select_workspace";
+                return matches!(name, "select_workspace" | "start_task" | "finish_task");
             }
             false
         }

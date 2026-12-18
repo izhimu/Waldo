@@ -4,16 +4,21 @@ pub mod grep;
 pub mod ls;
 pub mod read;
 pub mod shell;
+pub mod tasks;
 pub mod workspaces;
 pub mod write;
 
 use crate::cluster::ClusterManager;
 use crate::config::{
-    Config, SecurityMode, client_rules_allow_workspace, default_local_node_alias,
-    default_workspace_alias, resolve_enabled_tools_for_mode,
+    Config, DEFAULT_TASK_IDLE_TTL_SECS, SecurityMode, TaskTrackingMode,
+    client_rules_allow_workspace, default_local_node_alias, default_workspace_alias,
+    resolve_enabled_tools_for_mode,
 };
 use crate::file_queue::FileMutationQueue;
 use crate::security::{OverflowFilePool, SecurityError, SecurityGuard};
+use crate::tools::tasks::{
+    FinishTaskInput, StartTaskInput, TaskAuditMeta, TaskRecord, TaskRegistry, TaskStatus,
+};
 use crate::tools::workspaces::{
     ClusterNodeSummary, ClusterWorkspaceEntry, WorkspaceCoordinate, WorkspaceRuntime,
 };
@@ -28,6 +33,7 @@ use std::time::{Duration, Instant};
 const MAX_SESSION_BINDINGS: usize = 512;
 const SESSION_BINDING_TTL: Duration = Duration::from_secs(3600);
 const BUILTIN_DISCOVERY_TOOLS: [&str; 3] = ["list_nodes", "list_workspaces", "select_workspace"];
+const BUILTIN_TASK_TOOLS: [&str; 2] = ["start_task", "finish_task"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -107,6 +113,7 @@ pub struct ToolCallOutcome {
     pub workspace_alias: Option<String>,
     pub node_id: Option<String>,
     pub tunnel_rtt_ms: Option<u64>,
+    pub task_meta: Option<TaskAuditMeta>,
 }
 
 struct RegistryState {
@@ -120,6 +127,9 @@ struct RegistryState {
     file_queue: Arc<FileMutationQueue>,
     default_command_timeout_secs: u64,
     max_command_timeout_secs: u64,
+    task_tracking: TaskTrackingMode,
+    recommend_multi_agent: bool,
+    task_idle_ttl: Duration,
 }
 
 pub struct ToolRegistry {
@@ -129,6 +139,7 @@ pub struct ToolRegistry {
     /// Fallback `(node, workspace)` binding keyed by authenticated `client_id`, consulted ONLY when
     /// a stateless cloud MCP proxy omits the `Mcp-Session-Id` header on subsequent calls.
     client_workspaces_fallback: RwLock<HashMap<String, (WorkspaceCoordinate, Instant)>>,
+    tasks: TaskRegistry,
 }
 
 impl ToolRegistry {
@@ -148,7 +159,11 @@ impl ToolRegistry {
             security: ctx.security,
             enabled_tools: enabled_names.clone(),
         };
-        let (enabled, descriptors) = Self::compile_descriptors(&enabled_names);
+        let (enabled, descriptors) = Self::compile_descriptors_with_options(
+            &enabled_names,
+            TaskTrackingMode::Optional,
+            true,
+        );
         Self {
             state: RwLock::new(RegistryState {
                 local_node_alias: default_local_node_alias(),
@@ -161,10 +176,14 @@ impl ToolRegistry {
                 file_queue: ctx.file_queue,
                 default_command_timeout_secs: ctx.default_command_timeout_secs,
                 max_command_timeout_secs: ctx.max_command_timeout_secs,
+                task_tracking: TaskTrackingMode::Optional,
+                recommend_multi_agent: true,
+                task_idle_ttl: Duration::from_secs(DEFAULT_TASK_IDLE_TTL_SECS),
             }),
             cluster: RwLock::new(None),
             session_workspaces: RwLock::new(HashMap::new()),
             client_workspaces_fallback: RwLock::new(HashMap::new()),
+            tasks: TaskRegistry::new(),
         }
     }
 
@@ -176,6 +195,7 @@ impl ToolRegistry {
             cluster: RwLock::new(None),
             session_workspaces: RwLock::new(HashMap::new()),
             client_workspaces_fallback: RwLock::new(HashMap::new()),
+            tasks: TaskRegistry::new(),
         })
     }
 
@@ -201,9 +221,17 @@ impl ToolRegistry {
         };
         let next_state = Self::build_state_from_config(cfg, file_queue, existing_pool)?;
         let expose_local = next_state.expose_local_workspaces;
+        let next_idle_ttl = next_state.task_idle_ttl;
         let valid_local_ids: HashSet<String> =
             next_state.workspaces.iter().map(|w| w.id.clone()).collect();
         *self.state.write().expect("tool registry lock poisoned") = next_state;
+
+        let tasks_changed =
+            self.tasks
+                .prune_invalid_local(expose_local, &valid_local_ids, next_idle_ttl);
+        if tasks_changed {
+            self.notify_cluster_task_state_changed();
+        }
 
         let mut sessions = self
             .session_workspaces
@@ -238,6 +266,9 @@ impl ToolRegistry {
             .write()
             .expect("client fallback workspace lock poisoned")
             .retain(|_, (coord, _)| !coord.node_id.eq_ignore_ascii_case(node_id));
+        if self.tasks.clear_for_node(node_id) {
+            self.notify_cluster_task_state_changed();
+        }
     }
 
     /// Drop any active MCP session bindings pointing to a specific removed workspace on `node_id`.
@@ -256,6 +287,9 @@ impl ToolRegistry {
                 !(coord.node_id.eq_ignore_ascii_case(node_id)
                     && coord.workspace_id.eq_ignore_ascii_case(workspace_id))
             });
+        if self.tasks.clear_for_remote_workspace(node_id, workspace_id) {
+            self.notify_cluster_task_state_changed();
+        }
     }
 
     fn build_state_from_config(
@@ -300,7 +334,11 @@ impl ToolRegistry {
             });
         }
 
-        let (enabled, descriptors) = Self::compile_descriptors(&union_tools);
+        let (enabled, descriptors) = Self::compile_descriptors_with_options(
+            &union_tools,
+            cfg.tools.task_tracking,
+            cfg.tools.recommend_multi_agent,
+        );
         let local_node_alias = if cfg.cluster.node_alias.trim().is_empty() {
             default_local_node_alias()
         } else {
@@ -317,26 +355,51 @@ impl ToolRegistry {
             file_queue,
             default_command_timeout_secs: cfg.tools.default_command_timeout_secs,
             max_command_timeout_secs: cfg.tools.max_command_timeout_secs,
+            task_tracking: cfg.tools.task_tracking,
+            recommend_multi_agent: cfg.tools.recommend_multi_agent,
+            task_idle_ttl: Duration::from_secs(cfg.tools.task_idle_ttl_secs.max(1)),
         })
     }
 
-    fn compile_descriptors(enabled_names: &[String]) -> (HashSet<String>, Arc<[ToolDescriptor]>) {
+    fn compile_descriptors_with_options(
+        enabled_names: &[String],
+        task_tracking: TaskTrackingMode,
+        recommend_multi_agent: bool,
+    ) -> (HashSet<String>, Arc<[ToolDescriptor]>) {
         let mut enabled = HashSet::new();
-        let mut descriptors =
-            Vec::with_capacity(enabled_names.len() + BUILTIN_DISCOVERY_TOOLS.len());
+        let task_enabled = task_tracking.is_enabled();
+        let extra_builtins = BUILTIN_DISCOVERY_TOOLS.len()
+            + if task_enabled {
+                BUILTIN_TASK_TOOLS.len()
+            } else {
+                0
+            };
+        let mut descriptors = Vec::with_capacity(enabled_names.len() + extra_builtins);
 
         // Always expose node/workspace discovery & session binding tools first so Agents see them upfront.
         for builtin in BUILTIN_DISCOVERY_TOOLS {
-            if let Some(desc) = build_descriptor(builtin)
+            if let Some(desc) = build_descriptor(builtin, task_enabled, recommend_multi_agent)
                 && enabled.insert(builtin.to_string())
             {
                 descriptors.push(desc);
             }
         }
 
+        if task_enabled {
+            for task_tool in BUILTIN_TASK_TOOLS {
+                if let Some(desc) = build_descriptor(task_tool, task_enabled, recommend_multi_agent)
+                    && enabled.insert(task_tool.to_string())
+                {
+                    descriptors.push(desc);
+                }
+            }
+        }
+
         for name in enabled_names {
-            let Some(desc) = build_descriptor(name) else {
-                if !BUILTIN_DISCOVERY_TOOLS.contains(&name.as_str()) {
+            let Some(desc) = build_descriptor(name, task_enabled, recommend_multi_agent) else {
+                if !BUILTIN_DISCOVERY_TOOLS.contains(&name.as_str())
+                    && !BUILTIN_TASK_TOOLS.contains(&name.as_str())
+                {
                     tracing::warn!("Ignoring unknown tool name in config: {name}");
                 }
                 continue;
@@ -349,9 +412,86 @@ impl ToolRegistry {
         (enabled, Arc::from(descriptors))
     }
 
+    pub fn mcp_instructions(&self) -> String {
+        let (tracking, recommend) = {
+            let guard = self.state.read().expect("tool registry lock poisoned");
+            (guard.task_tracking, guard.recommend_multi_agent)
+        };
+        tasks::build_mcp_instructions(tracking, recommend)
+    }
+
+    pub fn task_tracking_settings(&self) -> (TaskTrackingMode, bool) {
+        let guard = self.state.read().expect("tool registry lock poisoned");
+        (guard.task_tracking, guard.recommend_multi_agent)
+    }
+
+    pub fn tasks_snapshot(&self) -> Vec<TaskRecord> {
+        let ttl = self
+            .state
+            .read()
+            .expect("tool registry lock poisoned")
+            .task_idle_ttl;
+        self.tasks.snapshot(ttl)
+    }
+
+    pub fn active_task_count(&self) -> usize {
+        let (enabled, ttl) = {
+            let guard = self.state.read().expect("tool registry lock poisoned");
+            (guard.task_tracking.is_enabled(), guard.task_idle_ttl)
+        };
+        if !enabled {
+            return 0;
+        }
+        let (count, any_expired) = self.tasks.active_count(ttl);
+        if any_expired {
+            self.notify_cluster_task_state_changed();
+        }
+        count
+    }
+
+    pub fn sync_tasks_dto_snapshot(
+        &self,
+        local_node_id: &str,
+        local_node_alias: &str,
+    ) -> Vec<crate::cluster::protocol::RemoteTrackedTaskDto> {
+        let (enabled, ttl) = {
+            let guard = self.state.read().expect("tool registry lock poisoned");
+            (guard.task_tracking.is_enabled(), guard.task_idle_ttl)
+        };
+        if !enabled {
+            return Vec::new();
+        }
+        self.tasks
+            .sync_dto_snapshot(local_node_id, local_node_alias, ttl, 32)
+            .0
+    }
+
+    pub fn clear_terminal_tasks(&self) -> usize {
+        let ttl = self
+            .state
+            .read()
+            .expect("tool registry lock poisoned")
+            .task_idle_ttl;
+        let (cleared, _) = self.tasks.clear_terminal_tasks(ttl);
+        if cleared > 0 {
+            self.notify_cluster_task_state_changed();
+        }
+        cleared
+    }
+
+    fn notify_cluster_task_state_changed(&self) {
+        if let Some(cluster) = self.cluster() {
+            cluster.notify_local_tasks_changed();
+        }
+    }
+
     pub fn set_enabled_tools(&self, enabled_names: Vec<String>) {
         let mut guard = self.state.write().expect("tool registry lock poisoned");
-        let (enabled, descriptors) = Self::compile_descriptors(&enabled_names);
+        let (enabled, descriptors) = Self::compile_descriptors_with_options(
+            &enabled_names,
+            guard.task_tracking,
+            guard.recommend_multi_agent,
+        );
         guard.enabled = enabled;
         guard.descriptors = descriptors;
         for ws in &mut guard.workspaces {
@@ -380,8 +520,12 @@ impl ToolRegistry {
             security,
             enabled_tools: enabled_names.clone(),
         };
-        let (enabled, descriptors) = Self::compile_descriptors(&enabled_names);
         let mut guard = self.state.write().expect("tool registry lock poisoned");
+        let (enabled, descriptors) = Self::compile_descriptors_with_options(
+            &enabled_names,
+            guard.task_tracking,
+            guard.recommend_multi_agent,
+        );
         guard.enabled = enabled;
         guard.descriptors = descriptors;
         guard.workspaces = vec![ws];
@@ -536,7 +680,15 @@ impl ToolRegistry {
                 }
             }
         }
-        let (_, descriptors) = Self::compile_descriptors(&union_tools);
+        let (task_tracking, recommend_multi_agent) = {
+            let guard = self.state.read().expect("tool registry lock poisoned");
+            (guard.task_tracking, guard.recommend_multi_agent)
+        };
+        let (_, descriptors) = Self::compile_descriptors_with_options(
+            &union_tools,
+            task_tracking,
+            recommend_multi_agent,
+        );
         descriptors
     }
 
@@ -544,13 +696,17 @@ impl ToolRegistry {
         if BUILTIN_DISCOVERY_TOOLS.contains(&name) {
             return true;
         }
-        if self
-            .state
-            .read()
-            .expect("tool registry lock poisoned")
-            .enabled
-            .contains(name)
-        {
+        let (task_on, in_enabled) = {
+            let guard = self.state.read().expect("tool registry lock poisoned");
+            (
+                guard.task_tracking.is_enabled(),
+                guard.enabled.contains(name),
+            )
+        };
+        if BUILTIN_TASK_TOOLS.contains(&name) {
+            return task_on;
+        }
+        if in_enabled {
             return true;
         }
         self.is_enabled_for_client(name, None)
@@ -559,6 +715,14 @@ impl ToolRegistry {
     pub fn is_enabled_for_client(&self, name: &str, client_id: Option<&str>) -> bool {
         if BUILTIN_DISCOVERY_TOOLS.contains(&name) {
             return true;
+        }
+        if BUILTIN_TASK_TOOLS.contains(&name) {
+            return self
+                .state
+                .read()
+                .expect("tool registry lock poisoned")
+                .task_tracking
+                .is_enabled();
         }
         let (_, authorized, _) = self.collect_cluster_entries(client_id, false);
         if authorized.is_empty() {
@@ -805,25 +969,17 @@ impl ToolRegistry {
             .await
     }
 
-    fn parse_node_and_workspace_args<'a>(
-        &self,
-        arguments: &'a Value,
+    fn split_node_and_workspace_pair<'a>(
+        explicit_node: Option<&'a str>,
+        raw_ws: Option<&'a str>,
     ) -> (Option<&'a str>, Option<&'a str>) {
-        let explicit_node = arguments
-            .get("node")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let raw_ws = arguments
-            .get("workspace")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let clean_node = explicit_node.map(str::trim).filter(|s| !s.is_empty());
+        let clean_ws = raw_ws.map(str::trim).filter(|s| !s.is_empty());
 
         // Support compact `<node>/<workspace>` coordinate shorthand when `node` is omitted
         // and `<raw_ws>` is not an absolute filesystem path (such as `/home/...`).
-        if explicit_node.is_none()
-            && let Some(ws_str) = raw_ws
+        if clean_node.is_none()
+            && let Some(ws_str) = clean_ws
             && !ws_str.starts_with('/')
             && !ws_str.contains('\\')
             && !ws_str.contains(':')
@@ -834,7 +990,17 @@ impl ToolRegistry {
             return (Some(n_part.trim()), Some(w_part.trim()));
         }
 
-        (explicit_node, raw_ws)
+        (clean_node, clean_ws)
+    }
+
+    fn parse_node_and_workspace_args<'a>(
+        &self,
+        arguments: &'a Value,
+    ) -> (Option<&'a str>, Option<&'a str>) {
+        Self::split_node_and_workspace_pair(
+            arguments.get("node").and_then(Value::as_str),
+            arguments.get("workspace").and_then(Value::as_str),
+        )
     }
 
     fn matches_local_node_name(&self, query: &str) -> bool {
@@ -853,6 +1019,322 @@ impl ToolRegistry {
         local_alias.eq_ignore_ascii_case(q)
     }
 
+    #[allow(clippy::too_many_arguments, clippy::result_large_err)]
+    fn resolve_workspace_target(
+        &self,
+        attempted_tool: &str,
+        explicit_node: Option<&str>,
+        explicit_ws: Option<&str>,
+        arguments_for_abs_path: Option<&Value>,
+        fallback_coord: Option<&WorkspaceCoordinate>,
+        all_entries: &[ClusterWorkspaceEntry],
+        authorized: &[ClusterWorkspaceEntry],
+        multi_node_active: bool,
+        local_visible: bool,
+        client_id: Option<&str>,
+    ) -> std::result::Result<ClusterWorkspaceEntry, ToolCallOutcome> {
+        match (explicit_node, explicit_ws) {
+            (Some(req_node), Some(req_ws)) => {
+                let is_local_q = local_visible && self.matches_local_node_name(req_node);
+                let node_exists = is_local_q
+                    || all_entries.iter().any(|e| e.matches_node_query(req_node))
+                    || self
+                        .cluster()
+                        .is_some_and(|c| c.find_remote_worker(req_node).is_some());
+                if !node_exists {
+                    let node_list: Vec<String> = self
+                        .collect_node_summaries(client_id)
+                        .into_iter()
+                        .map(|n| n.node_id)
+                        .collect();
+                    let msg = format!(
+                        "Unknown worker node '{req_node}'. Available nodes: {}",
+                        node_list.join(", ")
+                    );
+                    return Err(ToolCallOutcome {
+                        output: ToolOutput::error(format!("Error: {msg}")),
+                        audit_status: "error",
+                        audit_error: Some(msg),
+                        workspace_alias: None,
+                        node_id: None,
+                        tunnel_rtt_ms: None,
+                        task_meta: None,
+                    });
+                }
+
+                if let Some(found) = authorized.iter().find(|e| {
+                    ((is_local_q && e.is_local) || e.matches_node_query(req_node))
+                        && e.matches_workspace_query(req_ws)
+                }) {
+                    Ok(found.clone())
+                } else if all_entries.iter().any(|e| {
+                    ((is_local_q && e.is_local) || e.matches_node_query(req_node))
+                        && e.matches_workspace_query(req_ws)
+                }) {
+                    let msg = format!(
+                        "Access denied: client is not authorized for workspace '{req_node}/{req_ws}'"
+                    );
+                    Err(ToolCallOutcome {
+                        output: ToolOutput::error(format!("Error: {msg}")),
+                        audit_status: "denied",
+                        audit_error: Some(msg),
+                        workspace_alias: None,
+                        node_id: Some(req_node.to_string()),
+                        tunnel_rtt_ms: None,
+                        task_meta: None,
+                    })
+                } else {
+                    let available: Vec<String> = authorized
+                        .iter()
+                        .filter(|e| (is_local_q && e.is_local) || e.matches_node_query(req_node))
+                        .map(|e| e.alias.clone())
+                        .collect();
+                    let msg = format!(
+                        "Unknown workspace '{req_ws}' on node '{req_node}'. Authorized workspaces on '{req_node}': {}",
+                        available.join(", ")
+                    );
+                    Err(ToolCallOutcome {
+                        output: ToolOutput::error(format!("Error: {msg}")),
+                        audit_status: "error",
+                        audit_error: Some(msg),
+                        workspace_alias: None,
+                        node_id: Some(req_node.to_string()),
+                        tunnel_rtt_ms: None,
+                        task_meta: None,
+                    })
+                }
+            }
+
+            (Some(req_node), None) => {
+                let is_local_q = local_visible && self.matches_local_node_name(req_node);
+                if let Some(coord) = fallback_coord
+                    && let Some(found) = authorized.iter().find(|e| {
+                        e.node_id == coord.node_id
+                            && e.id == coord.workspace_id
+                            && ((is_local_q && e.is_local) || e.matches_node_query(req_node))
+                    })
+                {
+                    Ok(found.clone())
+                } else {
+                    let candidates: Vec<ClusterWorkspaceEntry> = authorized
+                        .iter()
+                        .filter(|e| (is_local_q && e.is_local) || e.matches_node_query(req_node))
+                        .cloned()
+                        .collect();
+                    let reason = format!(
+                        "Node '{req_node}' specified without `workspace`. Pass both `node` and `workspace` (or call `select_workspace` first) to select a unique workspace."
+                    );
+                    Err(ToolCallOutcome {
+                        output: workspaces::format_workspace_selection_required_output(
+                            attempted_tool,
+                            if candidates.is_empty() {
+                                authorized
+                            } else {
+                                &candidates
+                            },
+                            multi_node_active,
+                            Some(&reason),
+                        ),
+                        audit_status: "error",
+                        audit_error: Some("workspace required with node".to_string()),
+                        workspace_alias: None,
+                        node_id: Some(req_node.to_string()),
+                        tunnel_rtt_ms: None,
+                        task_meta: None,
+                    })
+                }
+            }
+
+            (None, Some(req_ws)) => {
+                if multi_node_active {
+                    let matches: Vec<&ClusterWorkspaceEntry> = authorized
+                        .iter()
+                        .filter(|e| e.matches_workspace_query(req_ws))
+                        .collect();
+
+                    if matches.len() > 1 {
+                        let nodes_with_ws: Vec<String> =
+                            matches.iter().map(|e| e.qualified_id()).collect();
+                        let reason = format!(
+                            "AMBIGUOUS_WORKSPACE_ACROSS_NODES: Workspace '{req_ws}' exists on {} worker nodes ({}). Specify BOTH `node` and `workspace` to prevent cross-machine execution.",
+                            matches.len(),
+                            nodes_with_ws.join(", ")
+                        );
+                        return Err(ToolCallOutcome {
+                            output: workspaces::format_workspace_selection_required_output(
+                                attempted_tool,
+                                authorized,
+                                true,
+                                Some(&reason),
+                            ),
+                            audit_status: "denied",
+                            audit_error: Some(reason),
+                            workspace_alias: Some(req_ws.to_string()),
+                            node_id: None,
+                            tunnel_rtt_ms: None,
+                            task_meta: None,
+                        });
+                    }
+
+                    if let Some(coord) = fallback_coord
+                        && let Some(on_bound_node) = authorized.iter().find(|e| {
+                            e.node_id == coord.node_id && e.matches_workspace_query(req_ws)
+                        })
+                    {
+                        Ok(on_bound_node.clone())
+                    } else {
+                        let reason = format!(
+                            "Multiple worker nodes are connected. Specify BOTH `node` and `workspace` (e.g. `node: \"local\", workspace: \"{req_ws}\"`) or bind a session first with `select_workspace`."
+                        );
+                        Err(ToolCallOutcome {
+                            output: workspaces::format_workspace_selection_required_output(
+                                attempted_tool,
+                                authorized,
+                                true,
+                                Some(&reason),
+                            ),
+                            audit_status: "error",
+                            audit_error: Some(
+                                "node parameter required in multi-node cluster".to_string(),
+                            ),
+                            workspace_alias: None,
+                            node_id: None,
+                            tunnel_rtt_ms: None,
+                            task_meta: None,
+                        })
+                    }
+                } else if let Some(found) = authorized
+                    .iter()
+                    .find(|e| e.is_local && e.matches_workspace_query(req_ws))
+                {
+                    Ok(found.clone())
+                } else if all_entries
+                    .iter()
+                    .any(|e| e.is_local && e.matches_workspace_query(req_ws))
+                {
+                    let msg =
+                        format!("Access denied: client is not authorized for workspace '{req_ws}'");
+                    Err(ToolCallOutcome {
+                        output: ToolOutput::error(format!("Error: {msg}")),
+                        audit_status: "denied",
+                        audit_error: Some(msg),
+                        workspace_alias: None,
+                        node_id: Some("local".to_string()),
+                        tunnel_rtt_ms: None,
+                        task_meta: None,
+                    })
+                } else {
+                    let available: Vec<&str> =
+                        authorized.iter().map(|w| w.alias.as_str()).collect();
+                    let msg = format!(
+                        "Unknown workspace '{req_ws}'. Authorized workspaces: {}",
+                        available.join(", ")
+                    );
+                    Err(ToolCallOutcome {
+                        output: ToolOutput::error(format!("Error: {msg}")),
+                        audit_status: "error",
+                        audit_error: Some(msg),
+                        workspace_alias: None,
+                        node_id: Some("local".to_string()),
+                        tunnel_rtt_ms: None,
+                        task_meta: None,
+                    })
+                }
+            }
+
+            (None, None) => {
+                if let Some(coord) = fallback_coord
+                    && let Some(bound_entry) = authorized
+                        .iter()
+                        .find(|e| e.node_id == coord.node_id && e.id == coord.workspace_id)
+                {
+                    Ok(bound_entry.clone())
+                } else if !multi_node_active {
+                    let local_runtimes = {
+                        let guard = self.state.read().expect("tool registry lock poisoned");
+                        let auth_ids: HashSet<&str> =
+                            authorized.iter().map(|e| e.id.as_str()).collect();
+                        guard
+                            .workspaces
+                            .iter()
+                            .filter(|w| auth_ids.contains(w.id.as_str()))
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    };
+                    let raw_path_arg = arguments_for_abs_path
+                        .and_then(|args| args.get("path"))
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().trim_start_matches('@'));
+                    let abs_path = raw_path_arg.map(Path::new).filter(|p| p.is_absolute());
+
+                    if let Some(abs_p) = abs_path {
+                        if attempted_tool == "read"
+                            && !local_runtimes.is_empty()
+                            && local_runtimes[0].security.is_overflow_file(abs_p)
+                        {
+                            Ok(authorized[0].clone())
+                        } else if let Some(owner) = local_runtimes
+                            .iter()
+                            .filter(|w| w.security.contains_absolute_path(abs_p))
+                            .max_by_key(|w| w.path.as_os_str().len())
+                            .and_then(|w| authorized.iter().find(|e| e.id == w.id).cloned())
+                        {
+                            Ok(owner)
+                        } else {
+                            let display_raw = arguments_for_abs_path
+                                .and_then(|args| args.get("path"))
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            let msg =
+                                SecurityError::OutsideSandbox(display_raw.to_string()).to_string();
+                            Err(ToolCallOutcome {
+                                output: ToolOutput::error(format!("Error: {msg}")),
+                                audit_status: "denied",
+                                audit_error: Some(msg),
+                                workspace_alias: None,
+                                node_id: Some("local".to_string()),
+                                tunnel_rtt_ms: None,
+                                task_meta: None,
+                            })
+                        }
+                    } else if authorized.len() == 1 {
+                        Ok(authorized[0].clone())
+                    } else {
+                        Err(ToolCallOutcome {
+                            output: workspaces::format_workspace_selection_required_output(
+                                attempted_tool,
+                                authorized,
+                                false,
+                                None,
+                            ),
+                            audit_status: "error",
+                            audit_error: Some("workspace selection required".to_string()),
+                            workspace_alias: None,
+                            node_id: None,
+                            tunnel_rtt_ms: None,
+                            task_meta: None,
+                        })
+                    }
+                } else {
+                    Err(ToolCallOutcome {
+                        output: workspaces::format_workspace_selection_required_output(
+                            attempted_tool,
+                            authorized,
+                            true,
+                            None,
+                        ),
+                        audit_status: "error",
+                        audit_error: Some("node and workspace selection required".to_string()),
+                        workspace_alias: None,
+                        node_id: None,
+                        tunnel_rtt_ms: None,
+                        task_meta: None,
+                    })
+                }
+            }
+        }
+    }
+
     async fn dispatch_internal(
         &self,
         name: &str,
@@ -863,25 +1345,36 @@ impl ToolRegistry {
     ) -> Result<ToolCallOutcome> {
         let (all_entries, authorized, multi_node_active) =
             self.collect_cluster_entries(client_id, local_only);
-        let local_visible = local_only
-            || self
-                .state
-                .read()
-                .expect("tool registry lock poisoned")
-                .expose_local_workspaces;
+        let (
+            expose_local_cfg,
+            task_tracking,
+            recommend_multi_agent,
+            task_idle_ttl,
+            enabled_in_state,
+        ) = {
+            let guard = self.state.read().expect("tool registry lock poisoned");
+            (
+                guard.expose_local_workspaces,
+                guard.task_tracking,
+                guard.recommend_multi_agent,
+                guard.task_idle_ttl,
+                guard.enabled.contains(name),
+            )
+        };
+        let local_visible = local_only || expose_local_cfg;
+
+        if BUILTIN_TASK_TOOLS.contains(&name) && (local_only || !task_tracking.is_enabled()) {
+            bail!("Tool '{name}' is not enabled on this server");
+        }
 
         if !local_only
             && !BUILTIN_DISCOVERY_TOOLS.contains(&name)
+            && !BUILTIN_TASK_TOOLS.contains(&name)
             && !all_entries.is_empty()
             && !all_entries
                 .iter()
                 .any(|ws| ws.enabled_tools.iter().any(|t| t == name))
-            && !self
-                .state
-                .read()
-                .expect("tool registry lock poisoned")
-                .enabled
-                .contains(name)
+            && !enabled_in_state
         {
             bail!("Tool '{name}' is not enabled on this server");
         }
@@ -906,6 +1399,7 @@ impl ToolRegistry {
                 workspace_alias: None,
                 node_id: Some("local".to_string()),
                 tunnel_rtt_ms: None,
+                task_meta: None,
             });
         }
 
@@ -932,18 +1426,97 @@ impl ToolRegistry {
                     .iter()
                     .find(|e| e.node_id == c.node_id && e.id == c.workspace_id)
             });
+            let ma_guidance =
+                tasks::multi_agent_guidance_note(task_tracking, recommend_multi_agent);
             return Ok(ToolCallOutcome {
-                output: workspaces::format_list_workspaces_output(
+                output: workspaces::format_list_workspaces_output_with_guidance(
                     &filtered,
                     active_coord.as_ref(),
                     multi_node_active,
+                    ma_guidance,
                 ),
                 audit_status: "ok",
                 audit_error: None,
                 workspace_alias: active_entry.map(|e| e.alias.clone()),
                 node_id: active_entry.map(|e| e.node_id.clone()),
                 tunnel_rtt_ms: None,
+                task_meta: None,
             });
+        }
+
+        // Builtin 5: `finish_task` (allowed even if workspaces reloaded, as long as task_id exists)
+        if name == "finish_task" {
+            let input: FinishTaskInput = match serde_json::from_value(arguments) {
+                Ok(v) => v,
+                Err(err) => {
+                    let msg = format!("Invalid `finish_task` parameters: {err}");
+                    return Ok(ToolCallOutcome {
+                        output: ToolOutput::error(format!("Error: {msg}")),
+                        audit_status: "error",
+                        audit_error: Some(msg),
+                        workspace_alias: None,
+                        node_id: None,
+                        tunnel_rtt_ms: None,
+                        task_meta: None,
+                    });
+                }
+            };
+            let status = match TaskStatus::from_finish_input(input.status.as_deref()) {
+                Ok(s) => s,
+                Err(msg) => {
+                    return Ok(ToolCallOutcome {
+                        output: ToolOutput::error(format!("Error: {msg}")),
+                        audit_status: "error",
+                        audit_error: Some(msg),
+                        workspace_alias: None,
+                        node_id: None,
+                        tunnel_rtt_ms: None,
+                        task_meta: Some(TaskAuditMeta {
+                            task_id: Some(input.task_id),
+                            ..Default::default()
+                        }),
+                    });
+                }
+            };
+            match self.tasks.finish_task(
+                &input.task_id,
+                client_id,
+                status,
+                input.summary.as_deref(),
+                input.cascade,
+                task_idle_ttl,
+            ) {
+                Ok((primary, cascaded, _)) => {
+                    self.notify_cluster_task_state_changed();
+                    return Ok(ToolCallOutcome {
+                        output: tasks::format_finish_task_output(&primary, &cascaded),
+                        audit_status: "ok",
+                        audit_error: None,
+                        workspace_alias: Some(primary.workspace_alias.clone()),
+                        node_id: Some(primary.coordinate.node_id.clone()),
+                        tunnel_rtt_ms: None,
+                        task_meta: Some(primary.audit_meta()),
+                    });
+                }
+                Err((msg, any_expired)) => {
+                    if any_expired {
+                        self.notify_cluster_task_state_changed();
+                    }
+                    let is_denied = msg.starts_with("Access denied");
+                    return Ok(ToolCallOutcome {
+                        output: ToolOutput::error(format!("Error: {msg}")),
+                        audit_status: if is_denied { "denied" } else { "error" },
+                        audit_error: Some(msg),
+                        workspace_alias: None,
+                        node_id: None,
+                        tunnel_rtt_ms: None,
+                        task_meta: Some(TaskAuditMeta {
+                            task_id: Some(input.task_id),
+                            ..Default::default()
+                        }),
+                    });
+                }
+            }
         }
 
         if authorized.is_empty() {
@@ -959,6 +1532,7 @@ impl ToolRegistry {
                 workspace_alias: None,
                 node_id: None,
                 tunnel_rtt_ms: None,
+                task_meta: None,
             });
         }
 
@@ -975,6 +1549,7 @@ impl ToolRegistry {
                     workspace_alias: None,
                     node_id: None,
                     tunnel_rtt_ms: None,
+                    task_meta: None,
                 });
             };
 
@@ -994,6 +1569,7 @@ impl ToolRegistry {
                     workspace_alias: None,
                     node_id: None,
                     tunnel_rtt_ms: None,
+                    task_meta: None,
                 });
             }
 
@@ -1023,6 +1599,7 @@ impl ToolRegistry {
                     workspace_alias: None,
                     node_id: None,
                     tunnel_rtt_ms: None,
+                    task_meta: None,
                 });
             }
 
@@ -1051,6 +1628,7 @@ impl ToolRegistry {
                     workspace_alias: Some(entry.alias.clone()),
                     node_id: Some(entry.node_id.clone()),
                     tunnel_rtt_ms: None,
+                    task_meta: None,
                 });
             }
 
@@ -1068,6 +1646,7 @@ impl ToolRegistry {
                     workspace_alias: None,
                     node_id: Some(node_query.to_string()),
                     tunnel_rtt_ms: None,
+                    task_meta: None,
                 });
             }
 
@@ -1093,311 +1672,354 @@ impl ToolRegistry {
                 workspace_alias: None,
                 node_id: Some(node_query.to_string()),
                 tunnel_rtt_ms: None,
+                task_meta: None,
+            });
+        }
+
+        // Builtin 4: `start_task`
+        if name == "start_task" {
+            let input: StartTaskInput = match serde_json::from_value(arguments) {
+                Ok(v) => v,
+                Err(err) => {
+                    let msg = format!("Invalid `start_task` parameters: {err}");
+                    return Ok(ToolCallOutcome {
+                        output: ToolOutput::error(format!("Error: {msg}")),
+                        audit_status: "error",
+                        audit_error: Some(msg),
+                        workspace_alias: None,
+                        node_id: None,
+                        tunnel_rtt_ms: None,
+                        task_meta: None,
+                    });
+                }
+            };
+
+            if input.subtasks.len() > tasks::max_subtasks_per_batch() {
+                let msg = format!(
+                    "Too many `subtasks` ({}); maximum allowed per batch is {}",
+                    input.subtasks.len(),
+                    tasks::max_subtasks_per_batch()
+                );
+                return Ok(ToolCallOutcome {
+                    output: ToolOutput::error(format!("Error: {msg}")),
+                    audit_status: "error",
+                    audit_error: Some(msg),
+                    workspace_alias: None,
+                    node_id: None,
+                    tunnel_rtt_ms: None,
+                    task_meta: None,
+                });
+            }
+
+            let mut parent_coord: Option<WorkspaceCoordinate> = None;
+            let mut parent_read_only = false;
+            let clean_parent_id = input
+                .parent_task_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            if let Some(ref pid) = clean_parent_id {
+                match self
+                    .tasks
+                    .resolve_active_task(pid, client_id, task_idle_ttl)
+                {
+                    Ok((parent_rec, any_expired)) => {
+                        if any_expired {
+                            self.notify_cluster_task_state_changed();
+                        }
+                        parent_coord = Some(parent_rec.coordinate);
+                        parent_read_only = parent_rec.read_only;
+                    }
+                    Err((lookup_err, any_expired)) => {
+                        if any_expired {
+                            self.notify_cluster_task_state_changed();
+                        }
+                        let is_denied = lookup_err.code == "TASK_CLIENT_MISMATCH";
+                        return Ok(ToolCallOutcome {
+                            output: tasks::format_task_lookup_error_output(
+                                "start_task",
+                                &lookup_err,
+                            ),
+                            audit_status: if is_denied { "denied" } else { "error" },
+                            audit_error: Some(lookup_err.message),
+                            workspace_alias: None,
+                            node_id: None,
+                            tunnel_rtt_ms: None,
+                            task_meta: None,
+                        });
+                    }
+                }
+            }
+
+            let (p_node, p_ws) = Self::split_node_and_workspace_pair(
+                input.node.as_deref(),
+                input.workspace.as_deref(),
+            );
+            let primary_entry = match self.resolve_workspace_target(
+                "start_task",
+                p_node,
+                p_ws,
+                None,
+                parent_coord.as_ref().or(active_coord.as_ref()),
+                &all_entries,
+                &authorized,
+                multi_node_active,
+                local_visible,
+                client_id,
+            ) {
+                Ok(entry) => entry,
+                Err(outcome) => return Ok(outcome),
+            };
+
+            // Pre-validate all subtask workspace targets before committing any tasks so failed batches don't leave partial orphans.
+            let mut resolved_subtasks: Vec<(String, ClusterWorkspaceEntry, bool)> =
+                Vec::with_capacity(input.subtasks.len());
+            let primary_coord = primary_entry.coordinate();
+            for sub in &input.subtasks {
+                if sub.title.trim().is_empty() {
+                    let msg = "Subtask `title` cannot be empty".to_string();
+                    return Ok(ToolCallOutcome {
+                        output: ToolOutput::error(format!("Error: {msg}")),
+                        audit_status: "error",
+                        audit_error: Some(msg),
+                        workspace_alias: Some(primary_entry.alias),
+                        node_id: Some(primary_entry.node_id),
+                        tunnel_rtt_ms: None,
+                        task_meta: None,
+                    });
+                }
+                let (s_node, s_ws) = Self::split_node_and_workspace_pair(
+                    sub.node.as_deref(),
+                    sub.workspace.as_deref(),
+                );
+                let sub_entry = match self.resolve_workspace_target(
+                    "start_task",
+                    s_node,
+                    s_ws,
+                    None,
+                    Some(&primary_coord),
+                    &all_entries,
+                    &authorized,
+                    multi_node_active,
+                    local_visible,
+                    client_id,
+                ) {
+                    Ok(entry) => entry,
+                    Err(outcome) => return Ok(outcome),
+                };
+                resolved_subtasks.push((
+                    sub.title.clone(),
+                    sub_entry,
+                    parent_read_only || input.read_only || sub.read_only,
+                ));
+            }
+
+            let primary_task = match self.tasks.register_task(
+                &input.title,
+                &primary_entry,
+                clean_parent_id.clone(),
+                parent_read_only || input.read_only,
+                client_id,
+                session_id,
+                task_idle_ttl,
+            ) {
+                Ok(rec) => rec,
+                Err(msg) => {
+                    return Ok(ToolCallOutcome {
+                        output: ToolOutput::error(format!("Error: {msg}")),
+                        audit_status: "error",
+                        audit_error: Some(msg),
+                        workspace_alias: Some(primary_entry.alias),
+                        node_id: Some(primary_entry.node_id),
+                        tunnel_rtt_ms: None,
+                        task_meta: None,
+                    });
+                }
+            };
+
+            let mut created_subtasks: Vec<TaskRecord> = Vec::with_capacity(resolved_subtasks.len());
+            let mut exclude_ids = vec![primary_task.task_id.clone()];
+            if let Some(ref pid) = clean_parent_id {
+                exclude_ids.push(pid.clone());
+            }
+            for (sub_title, sub_entry, sub_ro) in resolved_subtasks {
+                if let Ok(sub_rec) = self.tasks.register_task(
+                    &sub_title,
+                    &sub_entry,
+                    Some(primary_task.task_id.clone()),
+                    sub_ro,
+                    client_id,
+                    session_id,
+                    task_idle_ttl,
+                ) {
+                    exclude_ids.push(sub_rec.task_id.clone());
+                    created_subtasks.push(sub_rec);
+                }
+            }
+
+            // Bind HTTP/Stdio session coordinate ONLY for single top-level tasks carrying an explicit `Mcp-Session-Id`
+            // (never mutating shared `client_workspaces_fallback`, so parallel stateless subagents stay 100% isolated).
+            let session_bound = if created_subtasks.is_empty() && clean_parent_id.is_none() {
+                if let Some(sid) = session_id {
+                    self.bind_session_coordinate(sid, primary_task.coordinate.clone());
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            let active_peers = self.tasks.active_peer_tasks_in_workspace(
+                &primary_task.coordinate,
+                &exclude_ids,
+                client_id,
+                task_idle_ttl,
+            );
+            self.notify_cluster_task_state_changed();
+
+            return Ok(ToolCallOutcome {
+                output: tasks::format_start_task_output(
+                    &primary_task,
+                    &created_subtasks,
+                    &active_peers,
+                    session_bound,
+                    recommend_multi_agent,
+                ),
+                audit_status: "ok",
+                audit_error: None,
+                workspace_alias: Some(primary_task.workspace_alias.clone()),
+                node_id: Some(primary_task.coordinate.node_id.clone()),
+                tunnel_rtt_ms: None,
+                task_meta: Some(primary_task.audit_meta_with_subtasks(&created_subtasks)),
             });
         }
 
         // =====================================================================
-        // Resolve Target `(node, workspace)` for File & Shell Tools
+        // Resolve Active `task_id` & Target `(node, workspace)` for File/Shell Tools
         // =====================================================================
 
-        let target_entry: ClusterWorkspaceEntry = match (explicit_node, explicit_ws) {
-            (Some(req_node), Some(req_ws)) => {
-                let is_local_q = local_visible && self.matches_local_node_name(req_node);
-                let node_exists = is_local_q
-                    || all_entries.iter().any(|e| e.matches_node_query(req_node))
-                    || self
-                        .cluster()
-                        .is_some_and(|c| c.find_remote_worker(req_node).is_some());
-                if !node_exists {
-                    let node_list: Vec<String> = self
-                        .collect_node_summaries(client_id)
-                        .into_iter()
-                        .map(|n| n.node_id)
-                        .collect();
-                    let msg = format!(
-                        "Unknown worker node '{req_node}'. Available nodes: {}",
-                        node_list.join(", ")
-                    );
-                    return Ok(ToolCallOutcome {
-                        output: ToolOutput::error(format!("Error: {msg}")),
-                        audit_status: "error",
-                        audit_error: Some(msg),
-                        workspace_alias: None,
-                        node_id: None,
-                        tunnel_rtt_ms: None,
-                    });
-                }
-
-                if let Some(found) = authorized.iter().find(|e| {
-                    ((is_local_q && e.is_local) || e.matches_node_query(req_node))
-                        && e.matches_workspace_query(req_ws)
-                }) {
-                    found.clone()
-                } else if all_entries.iter().any(|e| {
-                    ((is_local_q && e.is_local) || e.matches_node_query(req_node))
-                        && e.matches_workspace_query(req_ws)
-                }) {
-                    let msg = format!(
-                        "Access denied: client is not authorized for workspace '{req_node}/{req_ws}'"
-                    );
-                    return Ok(ToolCallOutcome {
-                        output: ToolOutput::error(format!("Error: {msg}")),
-                        audit_status: "denied",
-                        audit_error: Some(msg),
-                        workspace_alias: None,
-                        node_id: Some(req_node.to_string()),
-                        tunnel_rtt_ms: None,
-                    });
-                } else {
-                    let available: Vec<String> = authorized
-                        .iter()
-                        .filter(|e| (is_local_q && e.is_local) || e.matches_node_query(req_node))
-                        .map(|e| e.alias.clone())
-                        .collect();
-                    let msg = format!(
-                        "Unknown workspace '{req_ws}' on node '{req_node}'. Authorized workspaces on '{req_node}': {}",
-                        available.join(", ")
-                    );
-                    return Ok(ToolCallOutcome {
-                        output: ToolOutput::error(format!("Error: {msg}")),
-                        audit_status: "error",
-                        audit_error: Some(msg),
-                        workspace_alias: None,
-                        node_id: Some(req_node.to_string()),
-                        tunnel_rtt_ms: None,
-                    });
-                }
-            }
-
-            (Some(req_node), None) => {
-                let is_local_q = local_visible && self.matches_local_node_name(req_node);
-                // Check if session is already bound to a workspace on this exact node
-                if let Some(ref coord) = active_coord
-                    && ((is_local_q && coord.node_id == "local")
-                        || coord.node_id.eq_ignore_ascii_case(req_node))
-                    && let Some(found) = authorized
-                        .iter()
-                        .find(|e| e.node_id == coord.node_id && e.id == coord.workspace_id)
+        let active_task: Option<TaskRecord> = if !local_only && task_tracking.is_enabled() {
+            if let Some(tid) = tasks::extract_task_id_arg(&arguments) {
+                match self
+                    .tasks
+                    .resolve_active_task(tid, client_id, task_idle_ttl)
                 {
-                    found.clone()
-                } else {
-                    let candidates: Vec<ClusterWorkspaceEntry> = authorized
-                        .iter()
-                        .filter(|e| (is_local_q && e.is_local) || e.matches_node_query(req_node))
-                        .cloned()
-                        .collect();
-                    let reason = format!(
-                        "Node '{req_node}' specified without `workspace`. Pass both `node` and `workspace` (or call `select_workspace` first) to select a unique workspace."
-                    );
-                    return Ok(ToolCallOutcome {
-                        output: workspaces::format_workspace_selection_required_output(
-                            name,
-                            if candidates.is_empty() {
-                                &authorized
-                            } else {
-                                &candidates
-                            },
-                            multi_node_active,
-                            Some(&reason),
-                        ),
-                        audit_status: "error",
-                        audit_error: Some("workspace required with node".to_string()),
-                        workspace_alias: None,
-                        node_id: Some(req_node.to_string()),
-                        tunnel_rtt_ms: None,
-                    });
-                }
-            }
-
-            (None, Some(req_ws)) => {
-                if multi_node_active {
-                    // When multiple nodes exist and `node` was omitted:
-                    // Only allow if an active session is already bound to a specific node AND `req_ws`
-                    // exists on that bound node without cross-node ambiguity when unbound.
-                    let matches: Vec<&ClusterWorkspaceEntry> = authorized
-                        .iter()
-                        .filter(|e| e.matches_workspace_query(req_ws))
-                        .collect();
-
-                    if matches.len() > 1 {
-                        let nodes_with_ws: Vec<String> =
-                            matches.iter().map(|e| e.qualified_id()).collect();
-                        let reason = format!(
-                            "AMBIGUOUS_WORKSPACE_ACROSS_NODES: Workspace '{req_ws}' exists on {} worker nodes ({}). Specify BOTH `node` and `workspace` to prevent cross-machine execution.",
-                            matches.len(),
-                            nodes_with_ws.join(", ")
-                        );
-                        return Ok(ToolCallOutcome {
-                            output: workspaces::format_workspace_selection_required_output(
-                                name,
-                                &authorized,
-                                true,
-                                Some(&reason),
-                            ),
-                            audit_status: "denied",
-                            audit_error: Some(reason),
-                            workspace_alias: Some(req_ws.to_string()),
-                            node_id: None,
-                            tunnel_rtt_ms: None,
-                        });
-                    }
-
-                    if let Some(ref coord) = active_coord
-                        && let Some(on_bound_node) = authorized.iter().find(|e| {
-                            e.node_id == coord.node_id && e.matches_workspace_query(req_ws)
-                        })
-                    {
-                        on_bound_node.clone()
-                    } else {
-                        let reason = format!(
-                            "Multiple worker nodes are connected. Specify BOTH `node` and `workspace` (e.g. `node: \"local\", workspace: \"{req_ws}\"`) or bind a session first with `select_workspace`."
-                        );
-                        return Ok(ToolCallOutcome {
-                            output: workspaces::format_workspace_selection_required_output(
-                                name,
-                                &authorized,
-                                true,
-                                Some(&reason),
-                            ),
-                            audit_status: "error",
-                            audit_error: Some(
-                                "node parameter required in multi-node cluster".to_string(),
-                            ),
-                            workspace_alias: None,
-                            node_id: None,
-                            tunnel_rtt_ms: None,
-                        });
-                    }
-                } else {
-                    // Single-node (`local` only) backward-compatible workspace lookup
-                    if let Some(found) = authorized
-                        .iter()
-                        .find(|e| e.is_local && e.matches_workspace_query(req_ws))
-                    {
-                        found.clone()
-                    } else if all_entries
-                        .iter()
-                        .any(|e| e.is_local && e.matches_workspace_query(req_ws))
-                    {
-                        let msg = format!(
-                            "Access denied: client is not authorized for workspace '{req_ws}'"
-                        );
-                        return Ok(ToolCallOutcome {
-                            output: ToolOutput::error(format!("Error: {msg}")),
-                            audit_status: "denied",
-                            audit_error: Some(msg),
-                            workspace_alias: None,
-                            node_id: Some("local".to_string()),
-                            tunnel_rtt_ms: None,
-                        });
-                    } else {
-                        let available: Vec<&str> =
-                            authorized.iter().map(|w| w.alias.as_str()).collect();
-                        let msg = format!(
-                            "Unknown workspace '{req_ws}'. Authorized workspaces: {}",
-                            available.join(", ")
-                        );
-                        return Ok(ToolCallOutcome {
-                            output: ToolOutput::error(format!("Error: {msg}")),
-                            audit_status: "error",
-                            audit_error: Some(msg),
-                            workspace_alias: None,
-                            node_id: Some("local".to_string()),
-                            tunnel_rtt_ms: None,
-                        });
-                    }
-                }
-            }
-
-            (None, None) => {
-                if let Some(ref coord) = active_coord
-                    && let Some(bound_entry) = authorized
-                        .iter()
-                        .find(|e| e.node_id == coord.node_id && e.id == coord.workspace_id)
-                {
-                    bound_entry.clone()
-                } else if !multi_node_active {
-                    // Single-node fast paths: check absolute path inside local sandbox or single workspace
-                    let local_runtimes = {
-                        let guard = self.state.read().expect("tool registry lock poisoned");
-                        let auth_ids: HashSet<&str> =
-                            authorized.iter().map(|e| e.id.as_str()).collect();
-                        guard
-                            .workspaces
-                            .iter()
-                            .filter(|w| auth_ids.contains(w.id.as_str()))
-                            .cloned()
-                            .collect::<Vec<_>>()
-                    };
-                    let raw_path_arg = arguments
-                        .get("path")
-                        .and_then(Value::as_str)
-                        .map(|s| s.trim().trim_start_matches('@'));
-                    let abs_path = raw_path_arg.map(Path::new).filter(|p| p.is_absolute());
-
-                    if let Some(abs_p) = abs_path {
-                        if name == "read"
-                            && !local_runtimes.is_empty()
-                            && local_runtimes[0].security.is_overflow_file(abs_p)
-                        {
-                            authorized[0].clone()
-                        } else if let Some(owner) = local_runtimes
-                            .iter()
-                            .filter(|w| w.security.contains_absolute_path(abs_p))
-                            .max_by_key(|w| w.path.as_os_str().len())
-                            .and_then(|w| authorized.iter().find(|e| e.id == w.id).cloned())
-                        {
-                            owner
-                        } else {
-                            let display_raw = arguments
-                                .get("path")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default();
-                            let msg =
-                                SecurityError::OutsideSandbox(display_raw.to_string()).to_string();
-                            return Ok(ToolCallOutcome {
-                                output: ToolOutput::error(format!("Error: {msg}")),
-                                audit_status: "denied",
-                                audit_error: Some(msg),
-                                workspace_alias: None,
-                                node_id: Some("local".to_string()),
-                                tunnel_rtt_ms: None,
-                            });
+                    Ok((rec, any_expired)) => {
+                        if any_expired {
+                            self.notify_cluster_task_state_changed();
                         }
-                    } else if authorized.len() == 1 {
-                        authorized[0].clone()
-                    } else {
+                        Some(rec)
+                    }
+                    Err((lookup_err, any_expired)) => {
+                        if any_expired {
+                            self.notify_cluster_task_state_changed();
+                        }
+                        let is_denied = lookup_err.code == "TASK_CLIENT_MISMATCH";
                         return Ok(ToolCallOutcome {
-                            output: workspaces::format_workspace_selection_required_output(
-                                name,
-                                &authorized,
-                                false,
-                                None,
-                            ),
-                            audit_status: "error",
-                            audit_error: Some("workspace selection required".to_string()),
+                            output: tasks::format_task_lookup_error_output(name, &lookup_err),
+                            audit_status: if is_denied { "denied" } else { "error" },
+                            audit_error: Some(lookup_err.message),
                             workspace_alias: None,
                             node_id: None,
                             tunnel_rtt_ms: None,
+                            task_meta: Some(TaskAuditMeta {
+                                task_id: Some(tid.to_string()),
+                                ..Default::default()
+                            }),
                         });
                     }
-                } else {
-                    return Ok(ToolCallOutcome {
-                        output: workspaces::format_workspace_selection_required_output(
-                            name,
-                            &authorized,
-                            true,
-                            None,
-                        ),
-                        audit_status: "error",
-                        audit_error: Some("node and workspace selection required".to_string()),
-                        workspace_alias: None,
-                        node_id: None,
-                        tunnel_rtt_ms: None,
-                    });
                 }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let active_task_meta = active_task.as_ref().map(TaskRecord::audit_meta);
+        let effective_fallback_coord = active_task
+            .as_ref()
+            .map(|t| t.coordinate.clone())
+            .or(active_coord);
+
+        let target_entry = match self.resolve_workspace_target(
+            name,
+            explicit_node,
+            explicit_ws,
+            Some(&arguments),
+            effective_fallback_coord.as_ref(),
+            &all_entries,
+            &authorized,
+            multi_node_active,
+            local_visible,
+            client_id,
+        ) {
+            Ok(entry) => entry,
+            Err(mut outcome) => {
+                outcome.task_meta = active_task_meta;
+                return Ok(outcome);
             }
         };
+
+        // Prevent cross-workspace drift when both `task_id` and explicit `(node, workspace)` are supplied
+        if let Some(ref t_rec) = active_task
+            && (t_rec.coordinate.node_id != target_entry.node_id
+                || t_rec.coordinate.workspace_id != target_entry.id)
+        {
+            let bound_q = t_rec.coordinate.qualified_id();
+            let req_q = target_entry.qualified_id();
+            let payload = json!({
+                "error": "TASK_WORKSPACE_MISMATCH",
+                "attemptedTool": name,
+                "taskId": t_rec.task_id,
+                "boundWorkspace": bound_q,
+                "requestedWorkspace": req_q,
+                "message": format!(
+                    "Task '{}' ('{}') is bound to workspace `{bound_q}`, not `{req_q}`.",
+                    t_rec.task_id, t_rec.title
+                ),
+                "requiredAction": format!(
+                    "Omit `node`/`workspace` to execute inside `{bound_q}`, or call `start_task` to register a separate task/subtask for `{req_q}`."
+                ),
+            });
+            let text =
+                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+            return Ok(ToolCallOutcome {
+                output: ToolOutput::error(text),
+                audit_status: "denied",
+                audit_error: Some(format!(
+                    "task '{}' bound to '{bound_q}' cannot target '{req_q}'",
+                    t_rec.task_id
+                )),
+                workspace_alias: Some(target_entry.alias),
+                node_id: Some(target_entry.node_id),
+                tunnel_rtt_ms: None,
+                task_meta: active_task_meta,
+            });
+        }
+
+        // Enforce `task_tracking` policy gate (`mutations` or `required`) when `task_id` was omitted
+        if !local_only && active_task.is_none() && task_tracking.requires_task_for_tool(name) {
+            let qualified = target_entry.qualified_id();
+            return Ok(ToolCallOutcome {
+                output: tasks::format_task_registration_required_output(
+                    name,
+                    task_tracking,
+                    recommend_multi_agent,
+                    &qualified,
+                ),
+                audit_status: "denied",
+                audit_error: Some(format!(
+                    "active task_id required under '{}' task tracking mode",
+                    task_tracking.slug()
+                )),
+                workspace_alias: Some(target_entry.alias),
+                node_id: Some(target_entry.node_id),
+                tunnel_rtt_ms: None,
+                task_meta: None,
+            });
+        }
 
         // Fast circuit-breaker if target remote worker node is currently offline
         if !target_entry.is_local && !target_entry.node_online {
@@ -1408,6 +2030,27 @@ impl ToolRegistry {
                 workspace_alias: Some(target_entry.alias),
                 node_id: Some(target_entry.node_id),
                 tunnel_rtt_ms: None,
+                task_meta: active_task_meta,
+            });
+        }
+
+        // Enforce per-task `read_only` capability attenuation (for Explorer/Reviewer subagents)
+        if let Some(ref t_rec) = active_task
+            && t_rec.read_only
+            && !matches!(name, "read" | "ls" | "find" | "grep")
+        {
+            let msg = format!(
+                "Tool '{name}' is not permitted because task '{}' ('{}') is clamped to 'read-only' mode",
+                t_rec.task_id, t_rec.title
+            );
+            return Ok(ToolCallOutcome {
+                output: ToolOutput::error(format!("Error: {msg}")),
+                audit_status: "denied",
+                audit_error: Some(msg),
+                workspace_alias: Some(target_entry.alias),
+                node_id: Some(target_entry.node_id),
+                tunnel_rtt_ms: None,
+                task_meta: active_task_meta,
             });
         }
 
@@ -1426,8 +2069,14 @@ impl ToolRegistry {
                 workspace_alias: Some(target_entry.alias),
                 node_id: Some(target_entry.node_id),
                 tunnel_rtt_ms: None,
+                task_meta: active_task_meta,
             });
         }
+
+        let touched_path = arguments
+            .get("path")
+            .and_then(Value::as_str)
+            .map(String::from);
 
         // =====================================================================
         // Remote Worker Tunnel Execution Path
@@ -1451,24 +2100,39 @@ impl ToolRegistry {
                 );
             }
 
+            let task_hop_ceiling = active_task
+                .as_ref()
+                .and_then(|t| t.read_only.then_some(SecurityMode::ReadOnly));
             let rpc_timeout = Duration::from_secs(max_timeout.saturating_add(15));
             match cluster
-                .call_remote_tool(
+                .call_remote_tool_with_options(
                     &target_entry.node_id,
                     name,
                     forward_args,
                     session_id,
                     client_id,
                     rpc_timeout,
+                    task_hop_ceiling,
+                    active_task_meta.clone(),
                 )
                 .await
             {
                 Ok((mut outcome, rtt_ms)) => {
+                    if outcome.audit_status == "ok"
+                        && let Some(ref t_rec) = active_task
+                    {
+                        self.tasks.record_tool_activity(
+                            &t_rec.task_id,
+                            name,
+                            touched_path.as_deref(),
+                        );
+                    }
                     if outcome.workspace_alias.is_none() {
                         outcome.workspace_alias = Some(target_entry.alias);
                     }
                     outcome.node_id = Some(target_entry.node_id);
                     outcome.tunnel_rtt_ms = Some(rtt_ms);
+                    outcome.task_meta = active_task_meta;
                     return Ok(outcome);
                 }
                 Err(err) => {
@@ -1480,6 +2144,7 @@ impl ToolRegistry {
                         workspace_alias: Some(target_entry.alias),
                         node_id: Some(target_entry.node_id),
                         tunnel_rtt_ms: None,
+                        task_meta: active_task_meta,
                     });
                 }
             }
@@ -1528,6 +2193,10 @@ impl ToolRegistry {
         match res {
             Ok(out) => {
                 let is_err = out.is_error.unwrap_or(false);
+                if !is_err && let Some(ref t_rec) = active_task {
+                    self.tasks
+                        .record_tool_activity(&t_rec.task_id, name, touched_path.as_deref());
+                }
                 let audit_error = if is_err {
                     out.content.iter().find_map(|block| match block {
                         ContentBlock::Text { text } => {
@@ -1546,6 +2215,7 @@ impl ToolRegistry {
                     workspace_alias: Some(target_ws.alias),
                     node_id: Some("local".to_string()),
                     tunnel_rtt_ms: None,
+                    task_meta: active_task_meta,
                 })
             }
             Err(err) => {
@@ -1564,33 +2234,47 @@ impl ToolRegistry {
                     workspace_alias: Some(target_ws.alias),
                     node_id: Some("local".to_string()),
                     tunnel_rtt_ms: None,
+                    task_meta: active_task_meta,
                 })
             }
         }
     }
 }
 
-fn inject_workspace_schema_property(mut schema: Value) -> Value {
+fn inject_workspace_schema_property(mut schema: Value, inject_task_id: bool) -> Value {
     if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        if inject_task_id {
+            props.insert(
+                "task_id".to_string(),
+                json!({
+                    "type": "string",
+                    "description": "Optional `task_id` from `start_task`. Automatically routes to the task's bound `(node, workspace)`, enforces its `read_only` ceiling, and isolates parallel subagent calls."
+                }),
+            );
+        }
         props.insert(
             "node".to_string(),
             json!({
                 "type": "string",
-                "description": "Optional worker node ID or alias (from `list_nodes`, e.g. 'local' or a remote worker node). Specify together with `workspace` when multiple worker nodes are connected, or omit after calling `select_workspace`."
+                "description": "Optional worker node ID or alias (from `list_nodes`, e.g. 'local' or a remote worker node). Specify together with `workspace` when multiple worker nodes are connected, or omit after calling `select_workspace` / `start_task`."
             }),
         );
         props.insert(
             "workspace".to_string(),
             json!({
                 "type": "string",
-                "description": "Optional workspace alias or ID on the target node (from `list_workspaces`). Omit when only one local workspace exists or after calling `select_workspace` for this session."
+                "description": "Optional workspace alias or ID on the target node (from `list_workspaces`). Omit when only one local workspace exists or after calling `select_workspace` / `start_task`."
             }),
         );
     }
     schema
 }
 
-fn build_descriptor(name: &str) -> Option<ToolDescriptor> {
+fn build_descriptor(
+    name: &str,
+    task_tracking_enabled: bool,
+    recommend_multi_agent: bool,
+) -> Option<ToolDescriptor> {
     let (description, input_schema) = match name {
         "list_nodes" => (
             workspaces::list_nodes_description(),
@@ -1604,37 +2288,45 @@ fn build_descriptor(name: &str) -> Option<ToolDescriptor> {
             workspaces::select_workspace_description(),
             workspaces::select_workspace_schema(),
         ),
+        "start_task" => (
+            tasks::start_task_description(recommend_multi_agent),
+            tasks::start_task_schema(recommend_multi_agent),
+        ),
+        "finish_task" => (
+            tasks::finish_task_description(),
+            tasks::finish_task_schema(),
+        ),
         "read" => (
             read::description(),
-            inject_workspace_schema_property(read::schema()),
+            inject_workspace_schema_property(read::schema(), task_tracking_enabled),
         ),
         "ls" => (
             ls::description(),
-            inject_workspace_schema_property(ls::schema()),
+            inject_workspace_schema_property(ls::schema(), task_tracking_enabled),
         ),
         "find" => (
             find::description(),
-            inject_workspace_schema_property(find::schema()),
+            inject_workspace_schema_property(find::schema(), task_tracking_enabled),
         ),
         "grep" => (
             grep::description(),
-            inject_workspace_schema_property(grep::schema()),
+            inject_workspace_schema_property(grep::schema(), task_tracking_enabled),
         ),
         "write" => (
             write::description(),
-            inject_workspace_schema_property(write::schema()),
+            inject_workspace_schema_property(write::schema(), task_tracking_enabled),
         ),
         "edit" => (
             edit::description(),
-            inject_workspace_schema_property(edit::schema()),
+            inject_workspace_schema_property(edit::schema(), task_tracking_enabled),
         ),
         "bash" => (
             shell::bash_description(),
-            inject_workspace_schema_property(shell::schema()),
+            inject_workspace_schema_property(shell::schema(), task_tracking_enabled),
         ),
         "powershell" => (
             shell::powershell_description(),
-            inject_workspace_schema_property(shell::schema()),
+            inject_workspace_schema_property(shell::schema(), task_tracking_enabled),
         ),
         _ => return None,
     };

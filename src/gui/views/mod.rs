@@ -12,17 +12,19 @@ use crate::gui::assets::{IconName, svg_icon};
 use crate::gui::components::{
     ButtonSize, ButtonVariant, ClickCallback, WindowChromeTone, apply_corners,
     inner_window_corner_radii, render_access_toggle_chip, render_custom_button,
-    render_hero_surface_with_glow, render_inline_link, render_permission_radio_card,
-    render_pill_item, render_sidebar_nav_item, render_sidebar_nav_track, render_sliding_pill_group,
-    render_status_dot, render_toast_overlay, render_waldo_logo, render_window_controls,
-    render_window_resize_handles, sidebar_footer_bar, surface_card, surface_card_stretch,
-    text_tooltip, waldo_button, window_corner_radii,
+    render_custom_button_with_spinner, render_hero_surface_with_glow, render_inline_link,
+    render_permission_radio_card, render_pill_item, render_sidebar_nav_item,
+    render_sidebar_nav_track, render_sliding_pill_group, render_status_dot, render_toast_overlay,
+    render_waldo_logo, render_window_controls, render_window_resize_handles, sidebar_footer_bar,
+    surface_card, surface_card_stretch, text_tooltip, topbar_badge_button, topbar_icon_button,
+    topbar_search_trigger, topbar_window_controls_divider, unified_topbar, waldo_button,
+    window_corner_radii,
 };
 use crate::gui::{
     ActiveDialog, COMPACT_MAX_WIDTH, CONTENT_MAX_WIDTH, CommandPalette, FocusNext, FocusPrev,
     MACOS_TRAFFIC_LIGHT_CLEARANCE_X, NativeChromeSyncState, NavTab, SIDEBAR_WIDTH, ServerStatus,
-    SettingsTab, TabLogs, TabNodes, TabOAuth, TabSettings, TabStatus, TabWorkspaces, Theme,
-    ToggleLanguage, ToggleTheme, UNIFIED_HEADER_HEIGHT, WIDE_LAYOUT_BREAKPOINT,
+    SettingsTab, TabLogs, TabNodes, TabOAuth, TabSettings, TabStatus, TabTasks, TabWorkspaces,
+    Theme, ToggleLanguage, ToggleTheme, UNIFIED_HEADER_HEIGHT, WIDE_LAYOUT_BREAKPOINT,
     WINDOW_CORNER_RADIUS, WaldoGuiApp, WaldoTheme, apply_frosted_blur_palette, client_brand_name,
     client_monogram_char, expand_tilde_path, format_enabled_tools_two_lines,
     handle_custom_titlebar_mouse_down, macos_traffic_light_inset_active, mod_shortcut_prefix,
@@ -69,6 +71,7 @@ pub struct WaldoGuiView {
     pub(crate) ws_path_input: Entity<TextInput>,
     pub(crate) ws_alias_input: Entity<TextInput>,
     pub(crate) log_search_input: Entity<TextInput>,
+    pub(crate) task_search_input: Entity<TextInput>,
     pub(crate) enable_oauth_cid_input: Entity<TextInput>,
     pub(crate) enable_oauth_secret_input: Entity<TextInput>,
     pub(crate) new_client_cid_input: Entity<TextInput>,
@@ -107,6 +110,7 @@ impl WaldoGuiView {
             ws_path,
             ws_alias,
             log_search,
+            task_search,
             en_cid,
             en_sec,
             nc_cid,
@@ -125,6 +129,7 @@ impl WaldoGuiView {
                 guard.workspace_form.path_input.clone(),
                 guard.workspace_form.alias_input.clone(),
                 guard.log_search.clone(),
+                guard.task_search.clone(),
                 guard.enable_oauth_form.client_id.clone(),
                 guard.enable_oauth_form.client_secret.clone(),
                 guard.new_client_form.client_id.clone(),
@@ -148,6 +153,11 @@ impl WaldoGuiView {
             .new(|cx| TextInput::new(cx, ws_alias, lang.fmt_alias_auto_placeholder("my-project")));
         let log_search_input = cx.new(|cx| {
             TextInput::new(cx, log_search, tr.logs_search_wide_placeholder)
+                .with_leading_icon(IconName::Search)
+                .with_clearable(true)
+        });
+        let task_search_input = cx.new(|cx| {
+            TextInput::new(cx, task_search, tr.tasks_search_placeholder)
                 .with_leading_icon(IconName::Search)
                 .with_clearable(true)
         });
@@ -181,7 +191,7 @@ impl WaldoGuiView {
             cx.new(|cx| TextInput::new(cx, node_alias_val, tr.nodes_alias_input_placeholder));
 
         let root_focus = cx.focus_handle();
-        window.focus(&root_focus);
+        window.focus(&root_focus, cx);
 
         let mut subs = Vec::new();
         subs.push(
@@ -224,6 +234,14 @@ impl WaldoGuiView {
             cx.subscribe(&log_search_input, |this, input, _: &InputChanged, cx| {
                 if !this.syncing_inputs {
                     this.app.lock().expect("app lock").log_search = input.read(cx).text();
+                    cx.notify();
+                }
+            }),
+        );
+        subs.push(
+            cx.subscribe(&task_search_input, |this, input, _: &InputChanged, cx| {
+                if !this.syncing_inputs {
+                    this.app.lock().expect("app lock").task_search = input.read(cx).text();
                     cx.notify();
                 }
             }),
@@ -298,7 +316,10 @@ impl WaldoGuiView {
         subs.push(
             cx.subscribe(&command_query_input, |this, input, _: &InputChanged, cx| {
                 if !this.syncing_inputs {
-                    this.app.lock().expect("app lock").command_query = input.read(cx).text();
+                    let mut g = this.app.lock().expect("app lock");
+                    g.command_query = input.read(cx).text();
+                    g.command_selected_index = 0;
+                    drop(g);
                     cx.notify();
                 }
             }),
@@ -357,22 +378,15 @@ impl WaldoGuiView {
                 cx.notify();
             }),
         );
-        subs.push(cx.subscribe(
-            &command_query_input,
-            |this, input, _: &InputSubmitted, cx| {
-                let q = input.read(cx).text().trim().to_string();
-                if !q.is_empty() {
-                    {
-                        let mut g = this.app.lock().expect("app lock");
-                        g.log_search = q.clone();
-                        g.active_tab = NavTab::Logs;
-                        g.close_dialog(ActiveDialog::CommandPalette);
-                    }
-                    this.sync_inputs_from_app(true, cx);
-                    cx.notify();
+        subs.push(
+            cx.subscribe(&command_query_input, |this, _, _: &InputSubmitted, cx| {
+                let is_palette = this.app.lock().expect("app lock").active_dialog
+                    == Some(ActiveDialog::CommandPalette);
+                if is_palette {
+                    this.execute_selected_command_palette_entry(true, None, cx);
                 }
-            },
-        ));
+            }),
+        );
 
         // Intercept OS window close button so tray stay-alive works identically to the custom `✕` button.
         let view_weak = cx.entity().downgrade();
@@ -407,6 +421,7 @@ impl WaldoGuiView {
             ws_path_input,
             ws_alias_input,
             log_search_input,
+            task_search_input,
             enable_oauth_cid_input,
             enable_oauth_secret_input,
             new_client_cid_input,
@@ -476,6 +491,7 @@ impl WaldoGuiView {
     ) -> Option<Duration> {
         let mut should_activate = false;
         let mut should_quit = false;
+        let mut need_input_sync = false;
         let pending_clip: Option<String>;
         let mut changed = false;
         let next_delay;
@@ -490,10 +506,16 @@ impl WaldoGuiView {
             if g.drain_events() {
                 changed = true;
             }
-            let (tray_show, tray_quit) = g.poll_tray_commands();
+            let (tray_show, tray_quit, tray_changed) = g.poll_tray_commands(true);
+            if tray_changed {
+                changed = true;
+            }
             if tray_show || g.take_pending_window_wakeup() {
                 should_activate = true;
                 changed = true;
+            }
+            if std::mem::take(&mut g.pending_input_sync) {
+                need_input_sync = true;
             }
             pending_clip = g.pending_clipboard_text.take();
             if tray_quit || std::mem::take(&mut g.update_ui.quit_for_restart) {
@@ -509,6 +531,11 @@ impl WaldoGuiView {
             next_delay = g.next_housekeeping_delay();
         }
 
+        if need_input_sync {
+            let wide = f32::from(window.viewport_size().width) >= WIDE_LAYOUT_BREAKPOINT;
+            self.sync_inputs_from_app(wide, cx);
+            changed = true;
+        }
         if let Some(clip) = pending_clip {
             cx.write_to_clipboard(ClipboardItem::new_string(clip));
         }
@@ -530,7 +557,34 @@ impl WaldoGuiView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.cancel_window_tasks(window, cx);
+        let close_action = {
+            let mut g = self.app.lock().expect("app lock");
+            if g.active_dialog == Some(ActiveDialog::ClosePrompt) {
+                return;
+            }
+            let action = g.ui_state.close_action;
+            if action == crate::gui::CloseAction::Ask {
+                g.close_remember_choice = false;
+                g.open_dialog(ActiveDialog::ClosePrompt);
+                drop(g);
+                cx.notify();
+                return;
+            }
+            action
+        };
+
+        match close_action {
+            crate::gui::CloseAction::Quit => {
+                self.trigger_process_quit(window, cx);
+            }
+            crate::gui::CloseAction::MinimizeToTray => {
+                self.hide_window_or_minimize(window, cx);
+            }
+            crate::gui::CloseAction::Ask => {}
+        }
+    }
+
+    pub(crate) fn hide_window_or_minimize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         {
             let mut g = self.app.lock().expect("app lock");
             g.maybe_flush_debounced_secrets(true);
@@ -539,9 +593,10 @@ impl WaldoGuiView {
             }
         }
         if self.tray_available {
+            self.cancel_window_tasks(window, cx);
             window.remove_window();
         } else {
-            self.trigger_process_quit(window, cx);
+            window.minimize_window();
         }
     }
 
@@ -562,6 +617,7 @@ impl WaldoGuiView {
             ws_path,
             ws_alias,
             log_search,
+            task_search,
             en_cid,
             en_sec,
             nc_cid,
@@ -579,6 +635,7 @@ impl WaldoGuiView {
                 g.workspace_form.path_input.clone(),
                 g.workspace_form.alias_input.clone(),
                 g.log_search.clone(),
+                g.task_search.clone(),
                 g.enable_oauth_form.client_id.clone(),
                 g.enable_oauth_form.client_secret.clone(),
                 g.new_client_form.client_id.clone(),
@@ -617,6 +674,10 @@ impl WaldoGuiView {
                 },
                 cx,
             );
+        });
+        self.task_search_input.update(cx, |inp, cx| {
+            inp.set_text(&task_search, cx);
+            inp.set_placeholder(tr.tasks_search_placeholder, cx);
         });
         self.enable_oauth_cid_input.update(cx, |inp, cx| {
             inp.set_text(&en_cid, cx);
@@ -779,12 +840,13 @@ impl WaldoGuiView {
         {
             let mut g = self.app.lock().expect("app lock");
             g.command_query.clear();
+            g.command_selected_index = 0;
             g.open_dialog(ActiveDialog::CommandPalette);
         }
         self.syncing_inputs = true;
         self.command_query_input.update(cx, |inp, cx| {
             inp.clear(cx);
-            inp.focus(window);
+            inp.focus(window, cx);
         });
         self.syncing_inputs = false;
         cx.notify();
@@ -1347,7 +1409,7 @@ impl WaldoGuiView {
                                                 .child(
                                                     div()
                                                         .id("airlock-approve-btn")
-                                                        .flex_grow()
+                                                        .flex_grow(1.0)
                                                         .flex_basis(px(72.0))
                                                         .h(px(48.0))
                                                         .rounded(px(14.0))
@@ -1897,15 +1959,12 @@ impl WaldoGuiView {
                 ))
             })
             .child(if prompt.ready_to_restart {
-                render_custom_button(
+                render_custom_button_with_spinner(
                     "upd-banner-restart",
                     is_dark,
-                    if restarting {
-                        tr.update_btn_restarting
-                    } else {
-                        tr.update_btn_restart_now
-                    },
+                    tr.update_btn_restart_now,
                     Some(IconName::Refresh),
+                    restarting,
                     None,
                     btn_h,
                     btn_px_cta,
@@ -2140,10 +2199,10 @@ impl WaldoGuiView {
         Some(
             div()
                 .id("top-update-pill")
-                .h(px(30.0))
-                .px(px(10.0))
-                .gap(px(6.0))
-                .rounded(px(radius))
+                .h(ui_length(28.0))
+                .px(ui_length(10.0))
+                .gap(ui_length(6.0))
+                .rounded(ui_length(radius))
                 .bg(bg)
                 .border_1()
                 .border_color(border_c.to_hsla())
@@ -2202,10 +2261,9 @@ impl WaldoGuiView {
             active_tab,
             pending_count,
             nodes_airlock_count,
+            active_tasks_count,
             settings_badge,
-            server_status,
-            mcp_http_enabled,
-            mcp_stdio_enabled,
+            posture,
             bind,
         ) = {
             let g = self.app.lock().expect("app lock");
@@ -2215,15 +2273,15 @@ impl WaldoGuiView {
                 .map(|s| s.pending_consents.len())
                 .unwrap_or(0);
             let node_airlocks = g.total_nodes_tab_pending_count();
+            let active_tasks = g.total_mesh_active_task_count();
             (
                 g.language,
                 g.active_tab,
                 pending,
                 node_airlocks,
+                active_tasks,
                 g.settings_update_nav_badge(),
-                g.server_status.clone(),
-                g.config.server.mcp_http_enabled,
-                g.config.server.mcp_stdio_enabled,
+                g.service_posture(),
                 g.config.server.bind.clone(),
             )
         };
@@ -2232,8 +2290,9 @@ impl WaldoGuiView {
             NavTab::Status => 0,
             NavTab::Workspaces => 1,
             NavTab::Nodes => 2,
-            NavTab::Logs => 3,
-            NavTab::OAuth => 4,
+            NavTab::Tasks => 3,
+            NavTab::Logs => 4,
+            NavTab::OAuth => 5,
         };
 
         let nav_items = vec![
@@ -2275,6 +2334,18 @@ impl WaldoGuiView {
             ),
             render_sidebar_nav_item(
                 t,
+                "nav_tasks",
+                tr.nav_tasks,
+                IconName::Layers,
+                active_tab == NavTab::Tasks,
+                (active_tasks_count > 0).then_some(active_tasks_count),
+                cx.listener(|this, _, _, cx| {
+                    this.app.lock().expect("app lock").active_tab = NavTab::Tasks;
+                    cx.notify();
+                }),
+            ),
+            render_sidebar_nav_item(
+                t,
                 "nav_logs",
                 tr.nav_logs,
                 IconName::Pulse,
@@ -2299,19 +2370,19 @@ impl WaldoGuiView {
             ),
         ];
 
-        let is_stdio_only_active = !mcp_http_enabled && mcp_stdio_enabled;
-        let dot_color = match server_status {
-            ServerStatus::Running { .. } => t.success,
-            ServerStatus::Error(_) => t.warning,
-            ServerStatus::Stopped if is_stdio_only_active => t.success,
-            ServerStatus::Stopped => t.muted,
+        let dot_color = match posture {
+            crate::gui::NodeServicePosture::HttpMcpRunning
+            | crate::gui::NodeServicePosture::StdioReady
+            | crate::gui::NodeServicePosture::PeerNodeActive => t.success,
+            crate::gui::NodeServicePosture::Error => t.warning,
+            crate::gui::NodeServicePosture::Paused => t.muted,
         };
-        let footer_status_text = match server_status {
-            ServerStatus::Running { .. } if mcp_http_enabled => bind,
-            ServerStatus::Running { .. } if mcp_stdio_enabled => "Stdio Ready".to_string(),
-            ServerStatus::Error(_) => tr.sidebar_needs_setup.to_string(),
-            ServerStatus::Stopped if is_stdio_only_active => "Stdio Ready".to_string(),
-            ServerStatus::Stopped | ServerStatus::Running { .. } => tr.sidebar_paused.to_string(),
+        let footer_status_text = match posture {
+            crate::gui::NodeServicePosture::HttpMcpRunning => bind,
+            crate::gui::NodeServicePosture::StdioReady => tr.sidebar_stdio_ready.to_string(),
+            crate::gui::NodeServicePosture::PeerNodeActive => tr.sidebar_peer_running.to_string(),
+            crate::gui::NodeServicePosture::Error => tr.sidebar_needs_setup.to_string(),
+            crate::gui::NodeServicePosture::Paused => tr.sidebar_paused.to_string(),
         };
         let status_click: Option<ClickCallback> = (active_tab != NavTab::Status).then(|| {
             let cb: ClickCallback = std::rc::Rc::new(cx.listener(|this, _, _, cx| {
@@ -2428,7 +2499,7 @@ impl WaldoGuiView {
                                             ),
                                     ),
                             )
-                            // 5 High-Frequency Operational Navigation Items
+                            // 6 High-Frequency Operational Navigation Items
                             .child(render_sidebar_nav_track(t, active_nav_idx, nav_items))
                             .child(div().flex_1())
                             // Unified Sidebar Utility Footer (`sidebar_footer_bar` + standalone 34x34 Settings trigger)
@@ -2489,210 +2560,81 @@ impl WaldoGuiView {
             NavTab::Status => tr.nav_overview,
             NavTab::Workspaces => tr.nav_workspaces,
             NavTab::Nodes => tr.nav_nodes,
+            NavTab::Tasks => tr.nav_tasks,
             NavTab::Logs => tr.nav_logs,
             NavTab::OAuth => tr.nav_oauth,
         };
         let focused = window.is_window_active();
         let maximized = window.is_maximized() || window.is_fullscreen();
         let show_custom_controls = uses_custom_window_controls(window);
-        let wide_pr = if show_custom_controls { 12.0 } else { 22.0 };
-        let ctrl_bg = t.surface;
-        let ctrl_hover = t.elevated;
-        let ctrl_border = t.border_subtle;
-        let kbd_bg = t.panel;
-        let kbd_border = t.border_subtle;
-        let muted = t.hover;
+        let mod_p = mod_shortcut_prefix();
+        let search_tip = match lang {
+            Language::ZhCn => format!("快捷命令面板 ({mod_p}K)"),
+            Language::EnUs => format!("Command Palette ({mod_p}K)"),
+        };
 
-        div()
-            .w_full()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .id("wide-top-chrome")
-                    .w_full()
-                    .h(ui_length(UNIFIED_HEADER_HEIGHT))
-                    .pl(ui_length(24.0))
-                    .pr(ui_length(wide_pr))
-                    .gap(ui_length(12.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .id("wide-top-chrome-drag")
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .window_control_area(WindowControlArea::Drag)
-                            .on_mouse_down(MouseButton::Left, |ev: &MouseDownEvent, window, _| {
-                                handle_custom_titlebar_mouse_down(ev, window);
-                            })
-                            .child(
-                                div()
-                                    .text_size(ui_length(14.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.text.to_hsla())
-                                    .truncate()
-                                    .child(page_title),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap(ui_length(7.0))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .when_some(self.render_top_update_pill(t, false, cx), |row, pill| {
-                                row.child(pill)
-                            })
-                            // Command Palette Search Trigger
-                            .child(
-                                div()
-                                    .id("wide-palette-trigger")
-                                    .w(ui_length(196.0))
-                                    .h(ui_length(30.0))
-                                    .px(ui_length(10.0))
-                                    .rounded(ui_length(9.0))
-                                    .bg(ctrl_bg)
-                                    .border_1()
-                                    .border_color(ctrl_border.to_hsla())
-                                    .flex()
-                                    .justify_between()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(ctrl_hover))
-                                    .active(move |s| s.bg(muted))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_command_palette(window, cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(ui_length(7.0))
-                                            .child(svg_icon(IconName::Search, 13.0, t.muted))
-                                            .child(
-                                                div()
-                                                    .text_size(ui_length(12.0))
-                                                    .text_color(t.muted.to_hsla())
-                                                    .child(tr.top_search_placeholder),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .px(ui_length(5.0))
-                                            .py(ui_length(2.0))
-                                            .gap(ui_length(3.0))
-                                            .rounded(ui_length(5.0))
-                                            .bg(kbd_bg)
-                                            .border_1()
-                                            .border_color(kbd_border.to_hsla())
-                                            .flex()
-                                            .items_center()
-                                            .child(svg_icon(IconName::CmdClover, 9.0, t.muted))
-                                            .child(
-                                                div()
-                                                    .font_family("monospace")
-                                                    .text_size(ui_length(9.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(t.muted.to_hsla())
-                                                    .child("K"),
-                                            ),
-                                    ),
-                            )
-                            // Language Toggle Button
-                            .child(
-                                div()
-                                    .id("wide-lang-btn")
-                                    .min_w(ui_length(32.0))
-                                    .h(ui_length(30.0))
-                                    .px(ui_length(7.0))
-                                    .rounded(ui_length(9.0))
-                                    .bg(ctrl_bg)
-                                    .border_1()
-                                    .border_color(ctrl_border.to_hsla())
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .tooltip(text_tooltip(
-                                        lang.fmt_language_tooltip(mod_shortcut_prefix()),
-                                    ))
-                                    .hover(move |s| s.bg(ctrl_hover))
-                                    .active(move |s| s.bg(muted))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_language(true, cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .font_family("monospace")
-                                            .text_size(ui_length(11.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(t.muted.to_hsla())
-                                            .child(lang.topbar_badge()),
-                                    ),
-                            )
-                            // Theme Toggle Button
-                            .child(
-                                div()
-                                    .id("wide-theme-btn")
-                                    .w(ui_length(30.0))
-                                    .h(ui_length(30.0))
-                                    .rounded(ui_length(9.0))
-                                    .bg(ctrl_bg)
-                                    .border_1()
-                                    .border_color(ctrl_border.to_hsla())
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .tooltip(text_tooltip(
-                                        lang.fmt_theme_tooltip(mod_shortcut_prefix()),
-                                    ))
-                                    .hover(move |s| s.bg(ctrl_hover))
-                                    .active(move |s| s.bg(muted))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_appearance(cx);
-                                    }))
-                                    .child(svg_icon(
-                                        if is_dark {
-                                            IconName::Sun
-                                        } else {
-                                            IconName::Moon
-                                        },
-                                        14.0,
-                                        t.muted,
-                                    )),
-                            )
-                            .when(show_custom_controls, |row| {
-                                row.child(
-                                    div()
-                                        .px(ui_length(3.0))
-                                        .flex()
-                                        .items_center()
-                                        .child(div().w(px(1.0)).h(ui_length(16.0)).bg(t.border_subtle)),
-                                )
-                                .child(render_window_controls(
-                                    t,
-                                    WindowChromeTone::Standard,
-                                    lang,
-                                    focused,
-                                    maximized,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.handle_window_close_request(window, cx);
-                                    }),
-                                ))
-                            }),
-                    ),
+        let mut actions: Vec<AnyElement> = Vec::with_capacity(4);
+        if let Some(pill) = self.render_top_update_pill(t, false, cx) {
+            actions.push(pill);
+        }
+        actions.push(
+            topbar_search_trigger(
+                "wide-palette-trigger",
+                t,
+                tr.top_search_placeholder,
+                Some("K"),
+                true,
+                Some(search_tip.into()),
+                cx.listener(|this, _, window, cx| {
+                    this.open_command_palette(window, cx);
+                }),
             )
-            .child(div().w_full().h(px(1.0)).bg(t.border_subtle))
+            .into_any_element(),
+        );
+        actions.push(
+            topbar_badge_button(
+                "wide-lang-btn",
+                t,
+                lang.topbar_badge(),
+                Some(lang.fmt_language_tooltip(mod_p).into()),
+                cx.listener(|this, _, _, cx| {
+                    this.toggle_language(true, cx);
+                }),
+            )
+            .into_any_element(),
+        );
+        actions.push(
+            topbar_icon_button(
+                "wide-theme-btn",
+                t,
+                if is_dark {
+                    IconName::Sun
+                } else {
+                    IconName::Moon
+                },
+                Some(lang.fmt_theme_tooltip(mod_p).into()),
+                false,
+                cx.listener(|this, _, _, cx| {
+                    this.toggle_appearance(cx);
+                }),
+            )
+            .into_any_element(),
+        );
+
+        let csd_controls = show_custom_controls.then(|| {
+            render_window_controls(
+                t,
+                WindowChromeTone::Standard,
+                lang,
+                focused,
+                maximized,
+                cx.listener(|this, _, window, cx| {
+                    this.handle_window_close_request(window, cx);
+                }),
+            )
+        });
+
+        unified_topbar(t, page_title, actions, csd_controls)
     }
 
     fn render_compact_top_chrome(
@@ -2715,7 +2657,6 @@ impl WaldoGuiView {
             )
         };
         let hairline = theme_color(t, Color::hex(0xe3e8de), Color::hex(0x202a32));
-        let divider_c = theme_color(t, Color::hex(0xd4dcd0), Color::hex(0x28353e));
         let moon_bg = theme_color(t, Color::hex(0x25382e), Color::hex(0x1f3028));
         let moon_hover = theme_color(t, Color::hex(0x31493c), Color::hex(0x293f35));
         let lang_bg = theme_color(t, Color::hex(0xe8ece3), Color::hex(0x19232a));
@@ -2935,23 +2876,18 @@ impl WaldoGuiView {
                                     }),
                             )
                             .when(show_custom_controls, |row| {
-                                row.child(
-                                    div()
-                                        .px(px(3.0))
-                                        .flex()
-                                        .items_center()
-                                        .child(div().w(px(1.0)).h(px(16.0)).bg(divider_c)),
+                                row.child(topbar_window_controls_divider(t)).child(
+                                    render_window_controls(
+                                        t,
+                                        WindowChromeTone::Standard,
+                                        lang,
+                                        focused,
+                                        maximized,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.handle_window_close_request(window, cx);
+                                        }),
+                                    ),
                                 )
-                                .child(render_window_controls(
-                                    t,
-                                    WindowChromeTone::Standard,
-                                    lang,
-                                    focused,
-                                    maximized,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.handle_window_close_request(window, cx);
-                                    }),
-                                ))
                             }),
                     ),
             )
@@ -2959,7 +2895,7 @@ impl WaldoGuiView {
     }
 
     fn render_compact_subnav(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let (lang, active_tab, nodes_badge, oauth_badge) = {
+        let (lang, active_tab, nodes_badge, tasks_badge, oauth_badge) = {
             let g = self.app.lock().expect("app lock");
             let pending = g
                 .oauth_snapshot
@@ -2967,10 +2903,12 @@ impl WaldoGuiView {
                 .map(|s| s.pending_consents.len())
                 .unwrap_or(0);
             let node_airlocks = g.total_nodes_tab_pending_count();
+            let active_tasks = g.total_mesh_active_task_count();
             (
                 g.language,
                 g.active_tab,
                 (node_airlocks > 0).then_some(node_airlocks),
+                (active_tasks > 0).then_some(active_tasks),
                 (pending > 0).then_some(pending),
             )
         };
@@ -2979,8 +2917,9 @@ impl WaldoGuiView {
             NavTab::Status => 0,
             NavTab::Workspaces => 1,
             NavTab::Nodes => 2,
-            NavTab::Logs => 3,
-            NavTab::OAuth => 4,
+            NavTab::Tasks => 3,
+            NavTab::Logs => 4,
+            NavTab::OAuth => 5,
         };
 
         let items = vec![
@@ -2990,7 +2929,7 @@ impl WaldoGuiView {
                 tr.nav_overview,
                 active_tab == NavTab::Status,
                 None,
-                8.0,
+                7.0,
                 7.0,
                 12.0,
                 cx.listener(|this, _, _, cx| {
@@ -3004,7 +2943,7 @@ impl WaldoGuiView {
                 tr.nav_workspaces,
                 active_tab == NavTab::Workspaces,
                 None,
-                8.0,
+                7.0,
                 7.0,
                 12.0,
                 cx.listener(|this, _, _, cx| {
@@ -3018,7 +2957,7 @@ impl WaldoGuiView {
                 tr.nav_nodes_short,
                 active_tab == NavTab::Nodes,
                 nodes_badge,
-                8.0,
+                7.0,
                 7.0,
                 12.0,
                 cx.listener(|this, _, _, cx| {
@@ -3028,11 +2967,25 @@ impl WaldoGuiView {
             ),
             render_pill_item(
                 t,
+                "subnav_tasks",
+                tr.nav_tasks_short,
+                active_tab == NavTab::Tasks,
+                tasks_badge,
+                7.0,
+                7.0,
+                12.0,
+                cx.listener(|this, _, _, cx| {
+                    this.app.lock().expect("app lock").active_tab = NavTab::Tasks;
+                    cx.notify();
+                }),
+            ),
+            render_pill_item(
+                t,
                 "subnav_logs",
                 tr.nav_logs_short,
                 active_tab == NavTab::Logs,
                 None,
-                8.0,
+                7.0,
                 7.0,
                 12.0,
                 cx.listener(|this, _, _, cx| {
@@ -3046,7 +2999,7 @@ impl WaldoGuiView {
                 tr.nav_oauth_short,
                 active_tab == NavTab::OAuth,
                 oauth_badge,
-                8.0,
+                7.0,
                 7.0,
                 12.0,
                 cx.listener(|this, _, _, cx| {
@@ -3073,9 +3026,10 @@ impl WaldoGuiView {
         let (
             lang,
             server_status,
+            posture,
+            needs_http_listener,
             mcp_http_enabled,
             mcp_stdio_enabled,
-            bind,
             endpoint,
             active_sessions,
             today_calls,
@@ -3089,9 +3043,10 @@ impl WaldoGuiView {
             (
                 g.language,
                 g.server_status.clone(),
+                g.service_posture(),
+                g.needs_http_listener(),
                 g.config.server.mcp_http_enabled,
                 g.config.server.mcp_stdio_enabled,
-                g.config.server.bind.clone(),
                 g.mcp_endpoint_url(),
                 g.sessions.active_count(),
                 g.today_tool_call_count(),
@@ -3110,60 +3065,31 @@ impl WaldoGuiView {
 
         let tr = lang.tr();
         let is_running = matches!(server_status, ServerStatus::Running { .. });
-        let is_stdio_only_active = !mcp_http_enabled && mcp_stdio_enabled;
-        let is_effective_ready = !matches!(server_status, ServerStatus::Error(_))
-            && (is_running || is_stdio_only_active);
+        let is_effective_ready = matches!(
+            posture,
+            crate::gui::NodeServicePosture::HttpMcpRunning
+                | crate::gui::NodeServicePosture::StdioReady
+                | crate::gui::NodeServicePosture::PeerNodeActive
+        );
         let is_dark = t.is_dark();
         let glow_time = pulse.map(|_| self.pulse_origin.elapsed().as_secs_f32());
 
-        let url_well_bg = theme_color(t, Color::hex(0xf5f9f3), Color::hex(0x111a1b));
-        let url_well_border = theme_color(t, Color::hex(0xc7d7c4), Color::hex(0x243536));
         let pause_bg = theme_color(t, Color::hex(0xd6e5d4), Color::hex(0x1f2a31));
         let pause_hover = theme_color(t, Color::hex(0xcae0c8), Color::hex(0x27353e));
         let pause_border = theme_color(t, Color::hex(0xb5cab2), Color::hex(0x32424d));
         let metric_divider = theme_color(t, Color::hex(0xc9d8c6), Color::hex(0x273839));
 
-        let (eyebrow, eyebrow_color) = match &server_status {
-            ServerStatus::Error(_) => ("ATTENTION REQUIRED", t.warning),
-            ServerStatus::Running { .. } => (
-                "ALL SYSTEMS NORMAL",
-                if is_dark {
-                    Color::hex(0x57d6a6)
-                } else {
-                    Color::hex(0x356940)
-                },
-            ),
-            ServerStatus::Stopped if is_stdio_only_active => (
-                "STDIO MCP READY",
-                if is_dark {
-                    Color::hex(0x57d6a6)
-                } else {
-                    Color::hex(0x356940)
-                },
-            ),
-            ServerStatus::Stopped => ("SERVICE PAUSED", t.muted),
-        };
-        let hero_title = match &server_status {
-            ServerStatus::Error(_) => tr.hero_setup_title,
-            ServerStatus::Running { .. } => tr.hero_ready_title,
-            ServerStatus::Stopped if is_stdio_only_active => tr.hero_ready_title,
-            ServerStatus::Stopped => tr.hero_paused_title,
-        };
-        let hero_sub = match &server_status {
-            ServerStatus::Running { started_at } if mcp_http_enabled => {
-                let secs = Utc::now()
-                    .signed_duration_since(*started_at)
-                    .num_seconds()
-                    .max(0) as u64;
-                lang.fmt_hero_uptime_scope(secs, &bind)
+        let hero_title = match posture {
+            crate::gui::NodeServicePosture::Error => tr.hero_setup_title,
+            crate::gui::NodeServicePosture::HttpMcpRunning
+            | crate::gui::NodeServicePosture::StdioReady => tr.hero_ready_title,
+            crate::gui::NodeServicePosture::PeerNodeActive => tr.hero_peer_ready_title,
+            crate::gui::NodeServicePosture::Paused
+                if !mcp_http_enabled && !mcp_stdio_enabled && needs_http_listener =>
+            {
+                tr.hero_peer_paused_title
             }
-            ServerStatus::Running { .. } if mcp_stdio_enabled => {
-                tr.overview_stdio_only_sub.to_string()
-            }
-            ServerStatus::Running { .. } => tr.overview_mcp_disabled_hint.to_string(),
-            ServerStatus::Stopped if is_stdio_only_active => tr.overview_stdio_only_sub.to_string(),
-            ServerStatus::Stopped => tr.hero_paused_sub.to_string(),
-            ServerStatus::Error(_) => tr.hero_setup_sub.to_string(),
+            crate::gui::NodeServicePosture::Paused => tr.hero_paused_title,
         };
         let (pause_label, pause_icon) = if is_running {
             (tr.btn_pause_server, IconName::Pause)
@@ -3171,33 +3097,13 @@ impl WaldoGuiView {
             (tr.btn_start_server, IconName::Play)
         };
 
-        let (display_endpoint, can_copy_endpoint) = if mcp_http_enabled {
-            (endpoint, true)
+        let active_endpoint = if mcp_http_enabled {
+            Some(endpoint)
         } else if mcp_stdio_enabled {
-            ("waldo stdio".to_string(), true)
+            Some("waldo stdio".to_string())
         } else {
-            (tr.overview_mcp_disabled_hint.to_string(), false)
+            None
         };
-        let endpoint_for_copy = display_endpoint.clone();
-        let copy_accent = t.accent;
-        let copy_accent_hov = t.accent_hover;
-        let copy_success = t.success;
-        let copy_fg = t.on_accent;
-        let copy_label = if copied_active {
-            tr.btn_copied
-        } else if mcp_http_enabled {
-            tr.btn_copy_endpoint
-        } else {
-            tr.btn_copy_stdio_cmd
-        };
-        let copy_icon = if copied_active {
-            IconName::Check
-        } else {
-            IconName::Copy
-        };
-        let on_copy = std::rc::Rc::new(cx.listener(move |this, _, _, cx| {
-            this.trigger_copy_endpoint(endpoint_for_copy.clone(), cx);
-        }));
 
         let metrics = [
             (active_sessions, tr.metric_active_sessions, false),
@@ -3208,9 +3114,8 @@ impl WaldoGuiView {
 
         let hero_body = div()
             .w_full()
-            .px(px(24.0))
-            .py(px(22.0))
-            .gap(px(16.0))
+            .p(ui_length(22.0))
+            .gap(ui_length(18.0))
             .flex()
             .flex_col()
             // Top Row
@@ -3218,48 +3123,18 @@ impl WaldoGuiView {
                 div()
                     .w_full()
                     .flex()
+                    .flex_wrap()
+                    .items_center()
                     .justify_between()
-                    .items_start()
-                    .gap(px(16.0))
+                    .gap(ui_length(16.0))
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(5.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(render_status_dot(
-                                        eyebrow_color,
-                                        pulse,
-                                        is_effective_ready,
-                                    ))
-                                    .child(
-                                        div()
-                                            .font_family("monospace")
-                                            .text_size(px(11.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(eyebrow_color.to_hsla())
-                                            .child(eyebrow),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(22.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(t.text.to_hsla())
-                                    .child(hero_title),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .text_color(t.muted.to_hsla())
-                                    .child(hero_sub),
-                            ),
+                            .min_w(ui_length(260.0))
+                            .text_size(ui_length(20.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(t.text.to_hsla())
+                            .child(hero_title),
                     )
                     .child(
                         div()
@@ -3304,7 +3179,7 @@ impl WaldoGuiView {
                                         }),
                                     )),
                             )
-                            .when(mcp_http_enabled || is_running, |row| {
+                            .when(needs_http_listener || is_running, |row| {
                                 row.child(render_custom_button(
                                     "wide-hero-pause-btn",
                                     is_dark,
@@ -3392,45 +3267,66 @@ impl WaldoGuiView {
                     )
                 },
             )
-            // Endpoint Input Well + Morphing Mint Copy Button
-            .child(
-                div()
-                    .w_full()
-                    .gap(px(10.0))
-                    .flex()
-                    .items_center()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h(px(42.0))
-                            .px(px(15.0))
-                            .rounded(px(10.0))
-                            .bg(url_well_bg)
-                            .border_1()
-                            .border_color(url_well_border.to_hsla())
-                            .flex()
-                            .items_center()
-                            .child(
-                                div()
-                                    .font_family("monospace")
-                                    .text_size(px(13.0))
-                                    .text_color(
-                                        if !can_copy_endpoint {
-                                            t.muted
-                                        } else if is_dark {
-                                            Color::hex(0xd6e4e1)
-                                        } else {
-                                            Color::hex(0x213226)
-                                        }
-                                        .to_hsla(),
-                                    )
-                                    .truncate()
-                                    .child(display_endpoint),
-                            ),
-                    )
-                    .when(can_copy_endpoint, |row| {
-                        row.child(animated_bool(
+            // Endpoint Input Well + Morphing Mint Copy Button (hidden when both HTTP & Stdio MCP are off)
+            .when_some(active_endpoint, |col, display_endpoint| {
+                let url_well_bg = theme_color(t, Color::hex(0xf5f9f3), Color::hex(0x111a1b));
+                let url_well_border = theme_color(t, Color::hex(0xc7d7c4), Color::hex(0x243536));
+                let endpoint_for_copy = display_endpoint.clone();
+                let copy_accent = t.accent;
+                let copy_accent_hov = t.accent_hover;
+                let copy_success = t.success;
+                let copy_fg = t.on_accent;
+                let copy_label = if copied_active {
+                    tr.btn_copied
+                } else if mcp_http_enabled {
+                    tr.btn_copy_endpoint
+                } else {
+                    tr.btn_copy_stdio_cmd
+                };
+                let copy_icon = if copied_active {
+                    IconName::Check
+                } else {
+                    IconName::Copy
+                };
+                let on_copy = std::rc::Rc::new(cx.listener(move |this, _, _, cx| {
+                    this.trigger_copy_endpoint(endpoint_for_copy.clone(), cx);
+                }));
+
+                col.child(
+                    div()
+                        .w_full()
+                        .gap(px(10.0))
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h(px(42.0))
+                                .px(px(15.0))
+                                .rounded(px(10.0))
+                                .bg(url_well_bg)
+                                .border_1()
+                                .border_color(url_well_border.to_hsla())
+                                .flex()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .font_family("monospace")
+                                        .text_size(px(13.0))
+                                        .text_color(
+                                            if is_dark {
+                                                Color::hex(0xd6e4e1)
+                                            } else {
+                                                Color::hex(0x213226)
+                                            }
+                                            .to_hsla(),
+                                        )
+                                        .truncate()
+                                        .child(display_endpoint),
+                                ),
+                        )
+                        .child(animated_bool(
                             "wide_copy_btn_morph",
                             copied_active,
                             DURATION_FAST,
@@ -3459,16 +3355,17 @@ impl WaldoGuiView {
                                 )
                                 .into_any_element()
                             },
-                        ))
-                    }),
-            )
+                        )),
+                )
+            })
             // Flat Hairline-Divided Monospace KPI Strip (`inline_kpi_strip` aesthetic, zero box-in-box clutter)
-            .child(
+            .child({
+                let _ = metric_divider;
                 div()
                     .w_full()
-                    .pt(ui_length(15.0))
+                    .pt(ui_length(16.0))
                     .border_t_1()
-                    .border_color(t.accent.alpha(0.15).to_hsla())
+                    .border_color(t.accent.alpha(0.14).to_hsla())
                     .flex()
                     .flex_wrap()
                     .items_center()
@@ -3482,7 +3379,7 @@ impl WaldoGuiView {
                                         .w(px(1.0))
                                         .h(ui_length(18.0))
                                         .flex_none()
-                                        .bg(metric_divider.mix(t.accent, 0.16))
+                                        .bg(t.accent.alpha(0.16))
                                         .into_any_element(),
                                 );
                             }
@@ -3510,8 +3407,8 @@ impl WaldoGuiView {
                             );
                             els
                         },
-                    )),
-            );
+                    ))
+            });
 
         div()
             .w_full()
@@ -3519,7 +3416,11 @@ impl WaldoGuiView {
             .flex_col()
             .gap(px(16.0))
             .child(render_hero_surface_with_glow(
-                t, glow_time, is_running, 16.0, hero_body,
+                t,
+                glow_time,
+                is_effective_ready,
+                15.0,
+                hero_body,
             ))
             .child(
                 div()
@@ -3528,14 +3429,14 @@ impl WaldoGuiView {
                     .flex()
                     .child(
                         div()
-                            .flex_grow()
+                            .flex_grow(1.0)
                             .flex_basis(px(128.0))
                             .min_w_0()
                             .child(self.render_wide_permission_card(t, window, cx)),
                     )
                     .child(
                         div()
-                            .flex_grow()
+                            .flex_grow(1.0)
                             .flex_basis(px(100.0))
                             .min_w_0()
                             .child(self.render_wide_clients_card(t, cx)),
@@ -4098,6 +3999,7 @@ impl WaldoGuiView {
         let (
             lang,
             server_status,
+            posture,
             mcp_http_enabled,
             mcp_stdio_enabled,
             endpoint,
@@ -4112,6 +4014,7 @@ impl WaldoGuiView {
             (
                 g.language,
                 g.server_status.clone(),
+                g.service_posture(),
                 g.config.server.mcp_http_enabled,
                 g.config.server.mcp_stdio_enabled,
                 g.mcp_endpoint_url(),
@@ -4127,9 +4030,12 @@ impl WaldoGuiView {
 
         let tr = lang.tr();
         let is_running = matches!(server_status, ServerStatus::Running { .. });
-        let is_stdio_only_active = !mcp_http_enabled && mcp_stdio_enabled;
-        let is_effective_ready = !matches!(server_status, ServerStatus::Error(_))
-            && (is_running || is_stdio_only_active);
+        let is_effective_ready = matches!(
+            posture,
+            crate::gui::NodeServicePosture::HttpMcpRunning
+                | crate::gui::NodeServicePosture::StdioReady
+                | crate::gui::NodeServicePosture::PeerNodeActive
+        );
         let is_dark = t.is_dark();
         let now_utc = Utc::now();
         let glow_time = pulse.map(|_| self.pulse_origin.elapsed().as_secs_f32());
@@ -4149,50 +4055,42 @@ impl WaldoGuiView {
         } else {
             (tr.compact_headline_paused_1, tr.compact_headline_2)
         };
-        let status_text = match &server_status {
-            ServerStatus::Running { started_at } if mcp_http_enabled => {
-                let secs = Utc::now()
-                    .signed_duration_since(*started_at)
-                    .num_seconds()
-                    .max(0) as u64;
+        let status_text = match posture {
+            crate::gui::NodeServicePosture::HttpMcpRunning => {
+                let secs = match &server_status {
+                    ServerStatus::Running { started_at } => Utc::now()
+                        .signed_duration_since(*started_at)
+                        .num_seconds()
+                        .max(0) as u64,
+                    _ => 0,
+                };
                 lang.fmt_compact_running_pill(secs)
             }
-            ServerStatus::Running { .. } if mcp_stdio_enabled => "Stdio Ready".to_string(),
-            ServerStatus::Running { .. } => tr.compact_pill_paused.to_string(),
-            ServerStatus::Stopped if is_stdio_only_active => "Stdio Ready".to_string(),
-            ServerStatus::Stopped => tr.compact_pill_paused.to_string(),
-            ServerStatus::Error(_) => tr.compact_pill_setup.to_string(),
+            crate::gui::NodeServicePosture::StdioReady => tr.sidebar_stdio_ready.to_string(),
+            crate::gui::NodeServicePosture::PeerNodeActive => {
+                if is_running {
+                    tr.compact_pill_peer_running.to_string()
+                } else {
+                    tr.sidebar_peer_running.to_string()
+                }
+            }
+            crate::gui::NodeServicePosture::Paused => tr.compact_pill_paused.to_string(),
+            crate::gui::NodeServicePosture::Error => tr.compact_pill_setup.to_string(),
         };
-        let dot_color = if is_effective_ready {
-            status_green
-        } else {
-            t.warning
+        let dot_color = match posture {
+            crate::gui::NodeServicePosture::HttpMcpRunning
+            | crate::gui::NodeServicePosture::StdioReady
+            | crate::gui::NodeServicePosture::PeerNodeActive => status_green,
+            crate::gui::NodeServicePosture::Error => t.warning,
+            crate::gui::NodeServicePosture::Paused => t.muted,
         };
-        let (display_endpoint, can_copy_endpoint) = if mcp_http_enabled {
-            (endpoint, true)
+        let active_endpoint = if mcp_http_enabled {
+            Some(endpoint)
         } else if mcp_stdio_enabled {
-            ("waldo stdio".to_string(), true)
+            Some("waldo stdio".to_string())
         } else {
-            (tr.overview_mcp_disabled_hint.to_string(), false)
+            None
         };
-        let endpoint_for_copy = display_endpoint.clone();
-        let copy_accent = t.accent;
-        let copy_accent_hov = t.accent_hover;
-        let copy_success = t.success;
-        let copy_fg = t.on_accent;
-        let copy_label = if copied_active {
-            tr.btn_copied
-        } else {
-            tr.btn_copy_short
-        };
-        let copy_icon = if copied_active {
-            IconName::Check
-        } else {
-            IconName::Copy
-        };
-        let on_copy = std::rc::Rc::new(cx.listener(move |this, _, _, cx| {
-            this.trigger_copy_endpoint(endpoint_for_copy.clone(), cx);
-        }));
 
         let hero_body = div()
             .w_full()
@@ -4285,18 +4183,7 @@ impl WaldoGuiView {
                     .w_full()
                     .flex()
                     .flex_col()
-                    .gap(px(7.0))
-                    .child(
-                        div()
-                            .text_size(px(20.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(t.text.to_hsla())
-                            .child(if is_effective_ready {
-                                tr.compact_hero_ready
-                            } else {
-                                tr.compact_hero_paused
-                            }),
-                    )
+                    .gap(px(6.0))
                     .child(
                         div()
                             .id("compact-clients-summary")
@@ -4306,17 +4193,25 @@ impl WaldoGuiView {
                                 this.app.lock().expect("app lock").active_tab = NavTab::OAuth;
                                 cx.notify();
                             }))
-                            .text_size(px(13.0))
-                            .line_height(px(20.0))
-                            .text_color(
-                                if is_dark {
-                                    Color::hex(0x92a89d)
-                                } else {
-                                    Color::hex(0x5b6c5d)
-                                }
-                                .to_hsla(),
-                            )
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.muted.to_hsla())
                             .child(lang.fmt_compact_clients_summary(connected)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(20.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(t.text.to_hsla())
+                            .child(
+                                if posture == crate::gui::NodeServicePosture::PeerNodeActive {
+                                    tr.compact_hero_peer_ready
+                                } else if is_effective_ready {
+                                    tr.compact_hero_ready
+                                } else {
+                                    tr.compact_hero_paused
+                                },
+                            ),
                     ),
             )
             .when_some(
@@ -4333,41 +4228,57 @@ impl WaldoGuiView {
                     )
                 },
             )
-            .child(
-                div()
-                    .w_full()
-                    .pt(px(6.0))
-                    .gap(px(12.0))
-                    .flex()
-                    .justify_between()
-                    .items_end()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(5.0))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(t.muted.to_hsla())
-                                    .child(tr.compact_endpoint_label),
-                            )
-                            .child(
-                                div()
-                                    .font_family("monospace")
-                                    .text_size(px(13.0))
-                                    .text_color(
-                                        (if can_copy_endpoint { t.text } else { t.muted })
-                                            .to_hsla(),
-                                    )
-                                    .truncate()
-                                    .child(display_endpoint),
-                            ),
-                    )
-                    .when(can_copy_endpoint, |row| {
-                        row.child(animated_bool(
+            .when_some(active_endpoint, |col, display_endpoint| {
+                let endpoint_for_copy = display_endpoint.clone();
+                let copy_accent = t.accent;
+                let copy_accent_hov = t.accent_hover;
+                let copy_success = t.success;
+                let copy_fg = t.on_accent;
+                let copy_label = if copied_active {
+                    tr.btn_copied
+                } else {
+                    tr.btn_copy_short
+                };
+                let copy_icon = if copied_active {
+                    IconName::Check
+                } else {
+                    IconName::Copy
+                };
+                let on_copy = std::rc::Rc::new(cx.listener(move |this, _, _, cx| {
+                    this.trigger_copy_endpoint(endpoint_for_copy.clone(), cx);
+                }));
+
+                col.child(
+                    div()
+                        .w_full()
+                        .pt(px(6.0))
+                        .gap(px(12.0))
+                        .flex()
+                        .justify_between()
+                        .items_end()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(t.muted.to_hsla())
+                                        .child(tr.compact_endpoint_label),
+                                )
+                                .child(
+                                    div()
+                                        .font_family("monospace")
+                                        .text_size(px(13.0))
+                                        .text_color(t.text.to_hsla())
+                                        .truncate()
+                                        .child(display_endpoint),
+                                ),
+                        )
+                        .child(animated_bool(
                             "compact_copy_btn_morph",
                             copied_active,
                             DURATION_FAST,
@@ -4396,9 +4307,9 @@ impl WaldoGuiView {
                                 )
                                 .into_any_element()
                             },
-                        ))
-                    }),
-            );
+                        )),
+                )
+            });
 
         let radio_cards = [
             (
@@ -4657,8 +4568,9 @@ impl WaldoGuiView {
                 NavTab::Status => 0,
                 NavTab::Workspaces => 1,
                 NavTab::Nodes => 2,
-                NavTab::Logs => 3,
-                NavTab::OAuth => 4,
+                NavTab::Tasks => 3,
+                NavTab::Logs => 4,
+                NavTab::OAuth => 5,
             };
             let (pa, pdy, panim) = g.tab_motion.step(tab_idx, !is_reduced(cx));
             (g.active_tab, pa, pdy, panim)
@@ -4677,6 +4589,7 @@ impl WaldoGuiView {
             NavTab::Nodes => self
                 .render_nodes_view(t, pulse, true, cx)
                 .into_any_element(),
+            NavTab::Tasks => self.render_tasks_view(t, true, cx).into_any_element(),
             NavTab::Logs => self.render_logs_view(t, true, cx).into_any_element(),
             NavTab::OAuth => self.render_oauth_view(t, true, cx).into_any_element(),
         };
@@ -4724,8 +4637,9 @@ impl WaldoGuiView {
                 NavTab::Status => 0,
                 NavTab::Workspaces => 1,
                 NavTab::Nodes => 2,
-                NavTab::Logs => 3,
-                NavTab::OAuth => 4,
+                NavTab::Tasks => 3,
+                NavTab::Logs => 4,
+                NavTab::OAuth => 5,
             };
             let (pa, pdx, panim) = g.tab_motion.step(tab_idx, !is_reduced(cx));
             (g.active_tab, pa, pdx, panim)
@@ -4745,6 +4659,7 @@ impl WaldoGuiView {
             NavTab::Nodes => self
                 .render_nodes_view(t, pulse, false, cx)
                 .into_any_element(),
+            NavTab::Tasks => self.render_tasks_view(t, false, cx).into_any_element(),
             NavTab::Logs => self.render_logs_view(t, false, cx).into_any_element(),
             NavTab::OAuth => self.render_oauth_view(t, false, cx).into_any_element(),
         };
@@ -4988,6 +4903,10 @@ impl Render for WaldoGuiView {
                     this.app.lock().expect("app lock").active_tab = NavTab::Nodes;
                     cx.notify();
                 }))
+                .on_action(cx.listener(|this, _: &TabTasks, _, cx| {
+                    this.app.lock().expect("app lock").active_tab = NavTab::Tasks;
+                    cx.notify();
+                }))
                 .on_action(cx.listener(|this, _: &TabLogs, _, cx| {
                     this.app.lock().expect("app lock").active_tab = NavTab::Logs;
                     cx.notify();
@@ -5004,7 +4923,7 @@ impl Render for WaldoGuiView {
                     if opened {
                         this.sync_inputs_from_app(wide, cx);
                     } else {
-                        window.focus(&this.root_focus);
+                        window.focus(&this.root_focus, cx);
                     }
                     cx.notify();
                 }))
@@ -5018,34 +4937,62 @@ impl Render for WaldoGuiView {
                     this.open_command_palette(window, cx);
                 }))
                 .on_action(cx.listener(|_, _: &FocusNext, window, cx| {
-                    window.focus_next();
+                    window.focus_next(cx);
                     cx.notify();
                 }))
                 .on_action(cx.listener(|_, _: &FocusPrev, window, cx| {
-                    window.focus_prev();
+                    window.focus_prev(cx);
                     cx.notify();
                 }))
                 .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
-                    if ev.keystroke.key.as_str() == "/"
+                    let key = ev.keystroke.key.as_str();
+                    let palette_open = this.app.lock().expect("app lock").active_dialog
+                        == Some(ActiveDialog::CommandPalette);
+                    if palette_open && (key == "up" || key == "down") {
+                        let total = this.collect_command_palette_entries().len();
+                        if total > 0 {
+                            let mut g = this.app.lock().expect("app lock");
+                            g.command_selected_index = if key == "up" {
+                                if g.command_selected_index == 0 {
+                                    total - 1
+                                } else {
+                                    g.command_selected_index.min(total - 1) - 1
+                                }
+                            } else {
+                                (g.command_selected_index + 1) % total
+                            };
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    if key == "/"
                         && !ev.keystroke.modifiers.control
                         && !ev.keystroke.modifiers.platform
                         && !ev.keystroke.modifiers.alt
                         && this.root_focus.is_focused(window)
                     {
-                        let on_logs_without_dialog = {
+                        let active_without_dialog = {
                             let g = this.app.lock().expect("app lock");
-                            g.active_dialog.is_none() && g.active_tab == NavTab::Logs
+                            g.active_dialog.is_none().then_some(g.active_tab)
                         };
-                        if on_logs_without_dialog {
+                        if active_without_dialog == Some(NavTab::Logs) {
                             this.log_search_input
-                                .update(cx, |inp, _| inp.focus(window));
+                                .update(cx, |inp, cx| inp.focus(window, cx));
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                        if active_without_dialog == Some(NavTab::Tasks) {
+                            this.task_search_input
+                                .update(cx, |inp, cx| inp.focus(window, cx));
                             cx.stop_propagation();
                             cx.notify();
                             return;
                         }
                     }
                     if ev.keystroke.key.as_str() == "escape" {
-                        let (closed_dialog, cleared_log_search) = {
+                        let (closed_dialog, cleared_search) = {
                             let mut g = this.app.lock().expect("app lock");
                             if g.close_topmost_dialog() {
                                 (true, false)
@@ -5055,17 +5002,20 @@ impl Render for WaldoGuiView {
                             } else if g.active_tab == NavTab::Logs && !g.log_search.is_empty() {
                                 g.log_search.clear();
                                 (false, true)
+                            } else if g.active_tab == NavTab::Tasks && !g.task_search.is_empty() {
+                                g.task_search.clear();
+                                (false, true)
                             } else {
                                 (false, false)
                             }
                         };
-                        if cleared_log_search {
+                        if cleared_search {
                             this.sync_inputs_from_app(wide, cx);
-                            window.focus(&this.root_focus);
+                            window.focus(&this.root_focus, cx);
                             cx.stop_propagation();
                             cx.notify();
                         } else if closed_dialog {
-                            window.focus(&this.root_focus);
+                            window.focus(&this.root_focus, cx);
                             cx.stop_propagation();
                             cx.notify();
                         }

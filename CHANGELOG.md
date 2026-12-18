@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.2.6 - 2026-12-18
+
+### Task-Scoped MCP Session Tracking & Configurable Multi-Agent Guidance
+- Added task-scoped MCP execution tracking (`src/tools/tasks.rs`, `src/tools/mod.rs`) with built-in **`start_task`** and **`finish_task`** tools plus optional **`task_id`** (`taskId` alias) routing across all file and shell workspace tools:
+  - Supports single-call batch fan-out (`start_task(..., subtasks = [...])`) so multi-agent hosts (Claude Code, Gemini, Codex, `omp`) can pre-register isolated child `task_id`s per parallel subagent without clobbering stateless `client_id` session bindings.
+  - Enforces strict authenticated client ownership, per-task `read_only: true` capability attenuation (clamping effective permissions on both Gateway and remote Worker tunnels via `hop_ceiling`), blocks cross-workspace drift when both `task_id` and mismatched `(node, workspace)` are supplied (`TASK_WORKSPACE_MISMATCH`), surfaces same-workspace active peer tasks with `recentTouchedFiles` (`activePeerTasks`) for lightweight collision awareness, and supports parent-to-child cascading completion (`finish_task(..., cascade = true)`).
+- Added hot-reloadable configuration switches under `[tools]` (`src/config.rs`, `waldo.example.toml`, and GPUI **Settings -> MCP Listener & Credentials**):
+  - `tools.task_tracking`: `"off"` (hides task tools and `task_id` schema fields for zero extra token cost), `"optional"` (default), `"mutations"` (requires an active `task_id` for `write` / `edit` / `bash` / `powershell`), and `"required"` (strict task gate across all workspace tools returning structured `TASK_REGISTRATION_REQUIRED` guidance).
+  - `tools.recommend_multi_agent` (`bool`, default `true`) and `tools.task_idle_ttl_secs` (`1800`s default): dynamically composes MCP `initialize.instructions` and `list_workspaces.multiAgentGuidance` to encourage parallel subagent task decomposition when enabled.
+- Propagated backward-compatible `TaskAuditMeta` (`task_id`, `parent_task_id`, `task_title`) across `AuditRecord` / `AuditEntry` (`src/audit.rs`) and `TunnelFrame::ToolCallRequest` (`src/cluster/{protocol,mod}.rs`), including cross-node relayed worker-hop deduplication for stateless `task_id`-correlated subagent calls.
+- Added a dedicated **`Tasks`** (`任务`, `Mod+4`) primary navigation page in GPUI Desktop (`src/gui/views/{mod,tabs}.rs`, `src/gui/mod.rs`, `src/i18n.rs`), with low-overhead cross-node real-time task lifecycle synchronization (`RemoteTrackedTaskDto` over `ManagementStateSync`, triggered strictly on `start_task` / `finish_task` / TTL expiration / teardown with zero wire traffic during intermediate tool calls):
+  - Displays a mesh-wide live active-task count badge on the sidebar/subnav item, focused search (`/`), status & cross-node scope filters, `Expand All / Collapse All`, `Clear Finished` session cleanup, minimal human-friendly empty states, and fixed-width spinner refresh buttons.
+  - Merges local `TaskRegistry` sessions, real-time peer `tracked_tasks` snapshots, and local/peer audit history into clean parent/subtask trees leading directly with human task titles, single-line metadata summaries, expandable `recentTouchedFiles` chips, and Command Palette (`Mod+K`) task navigation; retained **`List | By Task`** (`列表 | 按任务`) switching in **Activity Logs** (`Mod+5`).
+
+### Cross-Node Audit Log Inspection & Remote Peer Self-Update
+- Added cross-node audit log retrieval (`RemoteAdminAction::FetchAuditLogs`, `ClusterManager::fetch_all_peers_audit_logs`, and bounded 500-entry in-memory fallback ring in `AuditLogger` when disk logging is disabled), merging and deduplicating local and paired peer audit trails in **Activity Logs** and **Tasks** with per-node scope chips (`All Nodes`, `Local`, and online/offline peer filters).
+- Added `Ed25519`-signed remote peer self-update (`RemoteAdminAction::UpdateNode`, GPUI **Nodes** one-click peer upgrade button, and `waldo node update <target>` CLI command) with unattended preflight checks, GitHub Releases SHA-256 verification, atomic binary replacement, and graceful `systemd` / daemon / GUI restart handoff; propagated `hub_os`, `hub_arch`, and `hub_version` across `ManagementStateSync` so outbound nodes accurately display upstream peer versions.
+- Expanded in-app and CLI online self-update (`src/update/{macos,windows,mod}.rs`) to **macOS** (`Waldo.app` DMG mount + `plutil`/`codesign` verification + `osascript` privilege fallback, and Headless `tar.gz`) and **Windows** (`Portable ZIP` / `Headless ZIP` Central Directory CRC-32 extraction + `--after-update-pid` handoff, and `msi.dll`-detected `MSI` installer staging + `msiexec.exe` upgrade), while hardening `scripts/install-headless.sh` and `waldo update` against `systemd` `ExecStart` path mismatches and `PATH` binary shadowing.
+
+### GPUI `0.3.0` & Perch Suite UI Standardization
+- Upgraded `gpui` / `gpui_platform` to `=0.3.0` and `perch-ui` (`d0a0f379`), adopting the unified `920x640px` Master-Detail **Preferences Workbench** (`settings_workbench_modal`), 10 WCAG-validated `WaldoTheme` palettes (`ThemeDescriptor`), standardized `28px` micro-surface topbar trailing controls, optical bottom-aligned KPI numerals (`inline_kpi_item`), `580px` Spotlight Command Palette, `440px` Close Window Modal (`ui.json` `close_action`), 3-part width-capped System Tray menu, and macOS CI `hdiutil` Spotlight race retries.
+
 ## 0.2.5 - 2026-12-15
 
 ### Self-Healing P2P Mesh Auto-Peering & Transitive Trust

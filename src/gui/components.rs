@@ -12,7 +12,7 @@ use perch_ui::{
     Color,
     color::palette_color,
     components::{NavBadgeTone, WindowChromeLabels},
-    motion::{DURATION_FAST, animated_bool, ease_out_cubic},
+    motion::{DURATION_FAST, animated_bool, ease_out_cubic, spinning_icon},
     ui_length,
 };
 use std::rc::Rc;
@@ -24,14 +24,15 @@ pub use perch_ui::components::{
     animated_progress_bar as render_animated_progress_bar, apply_corners, apply_stateful_corners,
     button as waldo_button, button_with_spinner as waldo_button_with_spinner,
     ergonomic_switch_tile, hero_card_with_glow as render_hero_surface_with_glow, inline_kpi_item,
-    inline_kpi_numeral, inline_kpi_strip,
-    inline_link as render_inline_link, inner_window_corner_radii, key_hint,
-    modal_overlay as render_modal_overlay, progress_bar as render_progress_bar,
-    radio_option_card as render_permission_radio_card, resize_edge_cursor, settings_kv_row,
-    settings_nav_item, settings_page_header, settings_section_card, settings_trigger_button,
-    settings_workbench_modal, sidebar_footer_bar, status_dot as render_status_dot, surface_card,
-    surface_card_stretch, text_tooltip, theme_swatch_card, toast_overlay as render_toast_overlay,
-    toggle_chip as render_access_toggle_chip, unified_topbar, window_corner_radii,
+    inline_kpi_numeral, inline_kpi_strip, inline_link as render_inline_link,
+    inner_window_corner_radii, key_hint, modal_overlay as render_modal_overlay,
+    progress_bar as render_progress_bar, radio_option_card as render_permission_radio_card,
+    resize_edge_cursor, settings_kv_row, settings_nav_item, settings_page_header,
+    settings_section_card, settings_trigger_button, settings_workbench_modal, sidebar_footer_bar,
+    status_dot as render_status_dot, surface_card, surface_card_stretch, text_tooltip,
+    theme_swatch_card, toast_overlay as render_toast_overlay,
+    toggle_chip as render_access_toggle_chip, topbar_badge_button, topbar_icon_button,
+    topbar_search_trigger, topbar_window_controls_divider, unified_topbar, window_corner_radii,
     window_corner_radii_from_state, window_resize_handles as render_window_resize_handles,
 };
 
@@ -65,6 +66,75 @@ pub fn render_window_controls(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn render_custom_button_with_spinner(
+    id: impl Into<ElementId>,
+    is_dark: bool,
+    label: impl Into<SharedString>,
+    icon_start: Option<IconName>,
+    spin_start_icon: bool,
+    icon_end: Option<IconName>,
+    height: f32,
+    px_pad: f32,
+    radius: f32,
+    bg: Color,
+    hover_bg: Color,
+    border: Option<Color>,
+    fg: Color,
+    font_size: f32,
+    bold: bool,
+    disabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let el_id: ElementId = id.into();
+    let spin_id = (el_id.clone(), "waldo-custom-btn-spin");
+    let press_bg = if is_dark {
+        hover_bg.mix(Color::BLACK, 0.18)
+    } else {
+        hover_bg.mix(Color::BLACK, 0.10)
+    };
+    let label: SharedString = label.into();
+    div()
+        .id(el_id)
+        .flex_none()
+        .h(ui_length(height))
+        .px(ui_length(px_pad))
+        .gap(ui_length(7.0))
+        .rounded(ui_length(radius))
+        .bg(bg)
+        .when_some(border, |d, bc| d.border_1().border_color(bc.to_hsla()))
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(disabled, |d| d.opacity(0.5))
+        .when(!disabled, |d| {
+            d.cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .active(move |s| s.bg(press_bg))
+                .on_click(on_click)
+        })
+        .when_some(icon_start, |d, ic| {
+            if spin_start_icon {
+                d.child(spinning_icon(spin_id, true, ic.path(), 14.0, fg))
+            } else {
+                d.child(svg_icon(ic, 14.0, fg))
+            }
+        })
+        .child(
+            div()
+                .text_size(ui_length(font_size))
+                .font_weight(if bold {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(fg.to_hsla())
+                .whitespace_nowrap()
+                .child(label),
+        )
+        .when_some(icon_end, |d, ic| d.child(svg_icon(ic, 14.0, fg)))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn render_custom_button(
     id: impl Into<ElementId>,
     is_dark: bool,
@@ -83,48 +153,13 @@ pub fn render_custom_button(
     disabled: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let press_bg = if is_dark {
-        hover_bg.mix(Color::BLACK, 0.18)
-    } else {
-        hover_bg.mix(Color::BLACK, 0.10)
-    };
-    let label: SharedString = label.into();
-    div()
-        .id(id)
-        .flex_none()
-        .h(ui_length(height))
-        .px(ui_length(px_pad))
-        .gap(ui_length(7.0))
-        .rounded(ui_length(radius))
-        .bg(bg)
-        .when_some(border, |d, bc| d.border_1().border_color(bc.to_hsla()))
-        .flex()
-        .items_center()
-        .justify_center()
-        .when(disabled, |d| d.opacity(0.5))
-        .when(!disabled, |d| {
-            d.cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
-                .active(move |s| s.bg(press_bg))
-                .on_click(on_click)
-        })
-        .when_some(icon_start, |d, ic| d.child(svg_icon(ic, 14.0, fg)))
-        .child(
-            div()
-                .text_size(ui_length(font_size))
-                .font_weight(if bold {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(fg.to_hsla())
-                .whitespace_nowrap()
-                .child(label),
-        )
-        .when_some(icon_end, |d, ic| d.child(svg_icon(ic, 14.0, fg)))
+    render_custom_button_with_spinner(
+        id, is_dark, label, icon_start, false, icon_end, height, px_pad, radius, bg, hover_bg,
+        border, fg, font_size, bold, disabled, on_click,
+    )
 }
 
-/// Vertical 5-item sidebar navigation track with a gliding active capsule and glowing `3x18px` left emerald bar.
+/// Vertical 6-item sidebar navigation track with a gliding active capsule and glowing `3x18px` left emerald bar.
 pub fn render_sidebar_nav_track(
     t: &Theme,
     selected_idx: usize,

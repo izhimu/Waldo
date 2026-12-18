@@ -245,6 +245,15 @@ pub fn format_list_workspaces_output(
     active: Option<&WorkspaceCoordinate>,
     multi_node_active: bool,
 ) -> ToolOutput {
+    format_list_workspaces_output_with_guidance(authorized, active, multi_node_active, None)
+}
+
+pub fn format_list_workspaces_output_with_guidance(
+    authorized: &[ClusterWorkspaceEntry],
+    active: Option<&WorkspaceCoordinate>,
+    multi_node_active: bool,
+    multi_agent_guidance: Option<&str>,
+) -> ToolOutput {
     let effective_active: Option<WorkspaceCoordinate> =
         if !multi_node_active && authorized.len() == 1 {
             Some(authorized[0].coordinate())
@@ -288,7 +297,7 @@ pub fn format_list_workspaces_output(
         None
     };
 
-    let payload = json!({
+    let mut payload = json!({
         "totalAuthorized": authorized.len(),
         "multiNodeActive": multi_node_active,
         "activeNodeId": active_entry.map(|e| e.node_id.as_str()),
@@ -299,6 +308,14 @@ pub fn format_list_workspaces_output(
         "interactiveUiGuidance": guidance,
         "workspaces": items,
     });
+    if let Some(ma_note) = multi_agent_guidance
+        && let Value::Object(ref mut m) = payload
+    {
+        m.insert(
+            "multiAgentGuidance".to_string(),
+            Value::String(ma_note.to_string()),
+        );
+    }
 
     ToolOutput::text(serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string()))
 }

@@ -230,6 +230,8 @@ pub enum TunnelFrame {
         visited_node_ids: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hop_ceiling: Option<SecurityMode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_meta: Option<crate::tools::tasks::TaskAuditMeta>,
     },
     /// Tool execution outcome returned from Worker to Gateway.
     ToolCallResponse {
@@ -384,6 +386,33 @@ pub struct RemoteOAuthClientDto {
     pub active_refresh_tokens: usize,
 }
 
+/// Lightweight task lifecycle DTO synchronized over `ManagementStateSync` ONLY on task state
+/// transitions (`start_task`, `finish_task`, TTL expiration, or node/workspace teardown), capped
+/// to 32 recent entries so high-frequency `read`/`grep`/`edit` calls incur zero cross-node sync traffic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteTrackedTaskDto {
+    pub task_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_task_id: Option<String>,
+    pub title: String,
+    pub status: crate::tools::tasks::TaskStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    pub target_node_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target_node_alias: String,
+    pub workspace_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub workspace_alias: String,
+    #[serde(default)]
+    pub read_only: bool,
+    pub effective_mode: SecurityMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub created_epoch_secs: i64,
+}
+
 /// Full point-in-time management snapshot pushed in either direction between paired peer nodes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteHubManagementSnapshot {
@@ -438,6 +467,8 @@ pub struct RemoteHubManagementSnapshot {
     pub client_workspaces: std::collections::BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub client_mcp_nodes: std::collections::BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tracked_tasks: Vec<RemoteTrackedTaskDto>,
 }
 
 impl RemoteHubManagementSnapshot {

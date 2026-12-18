@@ -16,6 +16,45 @@ pub(crate) fn default_true() -> bool {
     true
 }
 
+/// Behavior when clicking the main window close button (`✕` or OS window close).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum CloseAction {
+    #[default]
+    Ask,
+    #[serde(
+        alias = "hide-to-tray",
+        alias = "hide_to_tray",
+        alias = "minimize_to_tray",
+        alias = "tray"
+    )]
+    MinimizeToTray,
+    Quit,
+}
+
+impl CloseAction {
+    pub const ALL: [Self; 3] = [Self::Ask, Self::MinimizeToTray, Self::Quit];
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Ask => 0,
+            Self::MinimizeToTray => 1,
+            Self::Quit => 2,
+        }
+    }
+
+    #[inline]
+    pub const fn label(self, lang: crate::i18n::Language) -> &'static str {
+        let tr = lang.tr();
+        match self {
+            Self::Ask => tr.close_action_ask,
+            Self::MinimizeToTray => tr.close_action_tray,
+            Self::Quit => tr.close_action_quit,
+        }
+    }
+}
+
 /// Desktop window geometry, appearance, and software update preferences persisted in `<config_dir>/ui.json`
 /// so user-dragged window sizes and update state survive restarts without rewriting `waldo.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -31,6 +70,8 @@ pub struct PersistedUiState {
     pub window_blur: bool,
     #[serde(default)]
     pub reduce_motion: bool,
+    #[serde(default)]
+    pub close_action: CloseAction,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -47,6 +88,7 @@ impl Default for PersistedUiState {
             language: crate::i18n::Language::default(),
             window_blur: true,
             reduce_motion: false,
+            close_action: CloseAction::Ask,
             auto_check_updates: true,
             skipped_update_version: None,
         }

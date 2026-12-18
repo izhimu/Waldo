@@ -31,7 +31,6 @@ pub enum UpdateStatusNote {
     CancellingDownload,
     WindowsManualHint,
     MacOsManualHint,
-    SourceBuildManualHint,
     Custom(String),
 }
 
@@ -47,7 +46,6 @@ impl UpdateStatusNote {
             Self::CancellingDownload => tr.update_note_cancelling.to_string(),
             Self::WindowsManualHint => tr.update_note_windows_hint.to_string(),
             Self::MacOsManualHint => tr.update_note_macos_hint.to_string(),
-            Self::SourceBuildManualHint => tr.update_note_source_build_hint.to_string(),
             Self::Custom(msg) => msg.clone(),
         }
     }
@@ -90,22 +88,21 @@ pub struct Updater {
 impl Default for Updater {
     fn default() -> Self {
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        let (installation, install_format, note) = match PlatformInstallation::detect() {
+        let (installation, install_format, supported, note) = match PlatformInstallation::detect() {
             Ok(value) => {
                 let fmt = value.install_format();
-                (Some(Arc::new(value)), Some(fmt), None)
+                (Some(Arc::new(value)), Some(fmt), true, None)
             }
-            Err(DetectError::SourceBuild) => {
-                (None, None, Some(UpdateStatusNote::SourceBuildManualHint))
-            }
+            Err(DetectError::SourceBuild) => (None, None, false, None),
             Err(DetectError::Invalid(error)) => (
                 None,
                 None,
+                false,
                 Some(UpdateStatusNote::Custom(format!("{error:#}"))),
             ),
         };
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-        let (install_format, note) = (None, Some(UpdateStatusNote::ManualUpgradeRequired));
+        let (install_format, supported, note) = (None, false, None);
 
         Self {
             state: Arc::new(Mutex::new(State {
@@ -113,7 +110,7 @@ impl Default for Updater {
                     current_version: VERSION.into(),
                     target_version: None,
                     install_format,
-                    supported: note.is_none(),
+                    supported,
                     phase: UpdatePhase::Idle,
                     downloaded_bytes: None,
                     total_bytes: None,

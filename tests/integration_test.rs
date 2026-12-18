@@ -6014,6 +6014,14 @@ async fn test_remote_admin_fetch_audit_logs_outbound_hub_version_and_update_node
     assert_eq!(hub_peer.version, env!("CARGO_PKG_VERSION"));
     assert_eq!(hub_peer.os, std::env::consts::OS);
     assert_eq!(hub_peer.arch, std::env::consts::ARCH);
+    let mcp_hub_worker = wk_cluster
+        .mcp_workers_snapshot()
+        .into_iter()
+        .find(|w| w.node_id == "vps-hub")
+        .expect("vps-hub in mcp_workers_snapshot");
+    assert_eq!(mcp_hub_worker.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(mcp_hub_worker.os, std::env::consts::OS);
+    assert_eq!(mcp_hub_worker.arch, std::env::consts::ARCH);
 
     // 2. Cross-node `fetch_all_peers_audit_logs` works in both directions and tags remote `node_id`
     let (pulled_from_worker, legacy_on_hub) = hub_cluster.fetch_all_peers_audit_logs(50).await;
@@ -6051,6 +6059,829 @@ async fn test_remote_admin_fetch_audit_logs_outbound_hub_version_and_update_node
     assert_eq!(pulled_again.len(), 1);
 
     wk_cluster.stop_background_tasks();
+    hub_cluster.stop_background_tasks();
+    let _ = stop_tx.send(());
+}
+
+#[tokio::test]
+async fn task_tracking_multi_agent_subtasks_isolation_readonly_clamp_and_audit() {
+    use waldo::audit::load_recent_audit_entries;
+    use waldo::config::{Config, TaskTrackingMode, WorkspaceProfile};
+
+    let tmp_alpha = TempDir::new().unwrap();
+    let tmp_beta = TempDir::new().unwrap();
+    let tmp_audit = TempDir::new().unwrap();
+    std::fs::create_dir_all(tmp_alpha.path().join(".git")).unwrap();
+    std::fs::create_dir_all(tmp_beta.path().join(".git")).unwrap();
+    std::fs::write(tmp_alpha.path().join("alpha.txt"), "alpha-v1\n").unwrap();
+    std::fs::write(tmp_beta.path().join("beta.txt"), "beta-v1\n").unwrap();
+
+    let audit_path = tmp_audit.path().join("task-audit.jsonl");
+    let mut cfg = Config::default();
+    cfg.tools.task_tracking = TaskTrackingMode::Optional;
+    cfg.tools.recommend_multi_agent = true;
+    cfg.workspaces = vec![
+        WorkspaceProfile {
+            id: "alpha".to_string(),
+            alias: "Alpha".to_string(),
+            path: tmp_alpha.path().to_path_buf(),
+            mode: SecurityMode::Full,
+            require_git_repo_for_write: true,
+        },
+        WorkspaceProfile {
+            id: "beta".to_string(),
+            alias: "Beta".to_string(),
+            path: tmp_beta.path().to_path_buf(),
+            mode: SecurityMode::Full,
+            require_git_repo_for_write: true,
+        },
+    ];
+
+    let reg = Arc::new(
+        ToolRegistry::from_config(&cfg, Arc::new(FileMutationQueue::new())).expect("registry"),
+    );
+    let audit = Arc::new(AuditLogger::new(Some(audit_path.clone())));
+    let dispatcher = McpDispatcher::new(reg.clone(), audit);
+
+    // 1. `initialize` includes both Task Tracking and Multi-Agent Delegation instructions
+    let init_resp = dispatcher
+        .handle_request_with_client(
+            serde_json::from_str(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
+                .unwrap(),
+            None,
+            Some("gemini-host"),
+        )
+        .await
+        .unwrap();
+    let init_val = serde_json::to_value(&init_resp).unwrap();
+    let instructions = init_val["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("Task Tracking:"));
+    assert!(instructions.contains("Multi-Agent Delegation:"));
+
+    // 2. `list_workspaces` includes JIT `multiAgentGuidance`
+    let lw_resp = dispatcher
+        .handle_request_with_client(
+            serde_json::from_str(
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_workspaces","arguments":{}}}"#,
+            )
+            .unwrap(),
+            None,
+            Some("gemini-host"),
+        )
+        .await
+        .unwrap();
+    let lw_val = serde_json::to_value(&lw_resp).unwrap();
+    let lw_payload: Value =
+        serde_json::from_str(lw_val["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(lw_payload["multiAgentGuidance"].as_str().is_some());
+
+    // 3. Lead agent batch-registers a parent task + 2 parallel subagent tasks across Alpha & Beta
+    //    (Subagent A is writable on Alpha; Subagent B is clamped to `read_only: true` on Beta)
+    let start_resp = dispatcher
+        .handle_request_with_client(
+            serde_json::from_value(json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "start_task",
+                    "arguments": {
+                        "title": "Cross-repo refactor & audit",
+                        "workspace": "Alpha",
+                        "subtasks": [
+                            { "title": "Update Alpha config", "workspace": "Alpha", "read_only": false },
+                            { "title": "Inspect Beta usage", "workspace": "Beta", "read_only": true }
+                        ]
+                    }
+                }
+            }))
+            .unwrap(),
+            None, // Stateless cloud MCP proxy omitting Mcp-Session-Id!
+            Some("gemini-host"),
+        )
+        .await
+        .unwrap();
+    let start_val = serde_json::to_value(&start_resp).unwrap();
+    let start_payload: Value =
+        serde_json::from_str(start_val["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let parent_id = start_payload["taskId"].as_str().unwrap().to_string();
+    let sub_a_id = start_payload["subtasks"][0]["taskId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let sub_b_id = start_payload["subtasks"][1]["taskId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        start_payload["subtasks"][1]["effectiveMode"].as_str(),
+        Some("read-only")
+    );
+
+    // 4. Stateless concurrent subagent calls without `node`/`workspace` or `Mcp-Session-Id` route
+    //    strictly by `task_id` without clobbering each other's shared `client_id`!
+    let sub_a_write = dispatcher
+        .handle_request_with_client(
+            serde_json::from_value(json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "write",
+                    "arguments": {
+                        "task_id": sub_a_id,
+                        "path": "alpha.txt",
+                        "content": "alpha-v2\n"
+                    }
+                }
+            }))
+            .unwrap(),
+            None,
+            Some("gemini-host"),
+        )
+        .await
+        .unwrap();
+    let sub_a_write_val = serde_json::to_value(&sub_a_write).unwrap();
+    assert!(sub_a_write_val["result"]["isError"].is_null());
+    assert_eq!(
+        std::fs::read_to_string(tmp_alpha.path().join("alpha.txt")).unwrap(),
+        "alpha-v2\n"
+    );
+
+    // Subagent B reads Beta via `task_id` alone
+    let sub_b_read = dispatcher
+        .handle_request_with_client(
+            serde_json::from_value(json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "read",
+                    "arguments": {
+                        "task_id": sub_b_id,
+                        "path": "beta.txt"
+                    }
+                }
+            }))
+            .unwrap(),
+            None,
+            Some("gemini-host"),
+        )
+        .await
+        .unwrap();
+    let sub_b_read_val = serde_json::to_value(&sub_b_read).unwrap();
+    assert!(
+        sub_b_read_val["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("beta-v1")
+    );
+
+    // Subagent B attempting `write` or `bash` on Full-mode Beta is DENIED by per-task `read_only` clamp!
+    let sub_b_write = dispatcher
+        .handle_request_with_client(
+            serde_json::from_value(json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "write",
+                    "arguments": {
+                        "task_id": sub_b_id,
+                        "path": "beta.txt",
+                        "content": "unauthorized\n"
+                    }
+                }
+            }))
+            .unwrap(),
+            None,
+            Some("gemini-host"),
+        )
+        .await
+        .unwrap();
+    let sub_b_write_val = serde_json::to_value(&sub_b_write).unwrap();
+    assert_eq!(sub_b_write_val["result"]["isError"], json!(true));
+    assert!(
+        sub_b_write_val["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("clamped to 'read-only'")
+    );
+
+    // Subagent B attempting to pass `workspace: "Alpha"` while carrying `sub_b_id` (bound to Beta)
+    // is blocked by `TASK_WORKSPACE_MISMATCH`!
+    let sub_b_drift = dispatcher
+        .handle_request_with_client(
+            serde_json::from_value(json!({
+                "jsonrpc": "2.0",
+                "id": 60,
+                "method": "tools/call",
+                "params": {
+                    "name": "read",
+                    "arguments": {
+                        "task_id": sub_b_id,
+                        "workspace": "Alpha",
+                        "path": "alpha.txt"
+                    }
+                }
+            }))
+            .unwrap(),
+            None,
+            Some("gemini-host"),
+        )
+        .await
+        .unwrap();
+    let sub_b_drift_val = serde_json::to_value(&sub_b_drift).unwrap();
+    assert_eq!(sub_b_drift_val["result"]["isError"], json!(true));
+    assert!(
+        sub_b_drift_val["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("TASK_WORKSPACE_MISMATCH")
+    );
+
+    // 5. Another sibling task (even from a second authenticated CLI client `codex-cli`) starting on Alpha
+    //    sees Subagent A and its `recentTouchedFiles` (`alpha.txt`), yet cannot hijack `sub_a_id`!
+    let hijack_attempt = dispatcher
+        .handle_request_with_client(
+            serde_json::from_value(json!({
+                "jsonrpc": "2.0",
+                "id": 61,
+                "method": "tools/call",
+                "params": {
+                    "name": "read",
+                    "arguments": {
+                        "task_id": sub_a_id,
+                        "path": "alpha.txt"
+                    }
+                }
+            }))
+            .unwrap(),
+            None,
+            Some("codex-cli"),
+        )
+        .await
+        .unwrap();
+    assert!(
+        serde_json::to_value(&hijack_attempt).unwrap()["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("TASK_CLIENT_MISMATCH")
+    );
+
+    // Anonymous (`client_id: None`) caller also cannot hijack an authenticated client's `task_id`
+    let anon_hijack_attempt = dispatcher
+        .handle_request_with_client(
+            serde_json::from_value(json!({
+                "jsonrpc": "2.0",
+                "id": 62,
+                "method": "tools/call",
+                "params": {
+                    "name": "read",
+                    "arguments": {
+                        "task_id": sub_a_id,
+                        "path": "alpha.txt"
+                    }
+                }
+            }))
+            .unwrap(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        serde_json::to_value(&anon_hijack_attempt).unwrap()["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("TASK_CLIENT_MISMATCH")
+    );
+
+    let peer_start = dispatcher
+        .handle_request_with_client(
+            serde_json::from_value(json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "start_task",
+                    "arguments": {
+                        "title": "Parallel terminal check on Alpha",
+                        "workspace": "Alpha"
+                    }
+                }
+            }))
+            .unwrap(),
+            None,
+            Some("codex-cli"),
+        )
+        .await
+        .unwrap();
+    let peer_payload: Value = serde_json::from_str(
+        serde_json::to_value(&peer_start).unwrap()["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let active_peers = peer_payload["activePeerTasks"].as_array().unwrap();
+    assert!(active_peers.iter().any(|p| {
+        p["taskId"].as_str() == Some(sub_a_id.as_str())
+            && p["recentTouchedFiles"]
+                .as_array()
+                .is_some_and(|files| files.contains(&json!("alpha.txt")))
+    }));
+
+    // 6. Nested grandchild subtask under `sub_a_id` (`parent_id -> sub_a_id -> grandchild_id`)
+    //    is ALSO closed transitively when `finish_task` runs with `cascade: true` on `parent_id`!
+    let gc_resp = dispatcher
+        .handle_request_with_client(
+            serde_json::from_value(json!({
+                "jsonrpc": "2.0",
+                "id": 79,
+                "method": "tools/call",
+                "params": {
+                    "name": "start_task",
+                    "arguments": {
+                        "title": "Grandchild nested verification",
+                        "parent_task_id": sub_a_id,
+                        "read_only": true
+                    }
+                }
+            }))
+            .unwrap(),
+            None,
+            Some("gemini-host"),
+        )
+        .await
+        .unwrap();
+    let gc_payload: Value = serde_json::from_str(
+        serde_json::to_value(&gc_resp).unwrap()["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let grandchild_id = gc_payload["taskId"].as_str().unwrap().to_string();
+    assert_eq!(gc_payload["qualifiedId"], json!("local/alpha"));
+
+    let finish_resp = dispatcher
+        .handle_request_with_client(
+            serde_json::from_value(json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {
+                    "name": "finish_task",
+                    "arguments": {
+                        "task_id": parent_id,
+                        "status": "completed",
+                        "summary": "Alpha updated and Beta verified",
+                        "cascade": true
+                    }
+                }
+            }))
+            .unwrap(),
+            None,
+            Some("gemini-host"),
+        )
+        .await
+        .unwrap();
+    let finish_payload: Value = serde_json::from_str(
+        serde_json::to_value(&finish_resp).unwrap()["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(finish_payload["status"], json!("completed"));
+    let cascaded_ids = finish_payload["cascadedSubtaskIds"].as_array().unwrap();
+    assert_eq!(cascaded_ids.len(), 3);
+    assert!(cascaded_ids.contains(&json!(grandchild_id)));
+
+    // Subsequent call with closed `sub_a_id` fails closed with `TASK_INACTIVE`
+    let after_close = dispatcher
+        .handle_request_with_client(
+            serde_json::from_value(json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "read",
+                    "arguments": {
+                        "task_id": sub_a_id,
+                        "path": "alpha.txt"
+                    }
+                }
+            }))
+            .unwrap(),
+            None,
+            Some("gemini-host"),
+        )
+        .await
+        .unwrap();
+    let after_close_val = serde_json::to_value(&after_close).unwrap();
+    assert_eq!(after_close_val["result"]["isError"], json!(true));
+    assert!(
+        after_close_val["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("TASK_INACTIVE")
+    );
+
+    // 7. Audit JSONL entries persist `task_id`, `parent_task_id`, `task_title`, and `spawned_subtasks`
+    let entries = load_recent_audit_entries(&audit_path, 25);
+    let write_audit = entries
+        .iter()
+        .find(|e| e.tool == "write" && e.status == "ok")
+        .expect("write audit record");
+    assert_eq!(write_audit.task_id.as_deref(), Some(sub_a_id.as_str()));
+    assert_eq!(
+        write_audit.parent_task_id.as_deref(),
+        Some(parent_id.as_str())
+    );
+    assert_eq!(
+        write_audit.task_title.as_deref(),
+        Some("Update Alpha config")
+    );
+    let root_start_audit = entries
+        .iter()
+        .find(|e| e.tool == "start_task" && e.task_id.as_deref() == Some(parent_id.as_str()))
+        .expect("root start_task audit record");
+    assert_eq!(
+        root_start_audit.arguments["spawned_subtasks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn task_tracking_modes_off_mutations_required_and_prompt_switches_hot_reload() {
+    use waldo::config::{Config, TaskTrackingMode, WorkspaceProfile};
+
+    let tmp = TempDir::new().unwrap();
+    std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
+    std::fs::write(tmp.path().join("hello.txt"), "hi\n").unwrap();
+
+    let mut cfg = Config::default();
+    cfg.tools.task_tracking = TaskTrackingMode::Off;
+    cfg.tools.recommend_multi_agent = false;
+    cfg.workspaces = vec![WorkspaceProfile {
+        id: "demo".to_string(),
+        alias: "Demo".to_string(),
+        path: tmp.path().to_path_buf(),
+        mode: SecurityMode::Full,
+        require_git_repo_for_write: true,
+    }];
+
+    let reg =
+        Arc::new(ToolRegistry::from_config(&cfg, Arc::new(FileMutationQueue::new())).unwrap());
+    let dispatcher = McpDispatcher::new(reg.clone(), Arc::new(AuditLogger::new(None)));
+
+    // 1. Mode `Off`: `start_task` / `finish_task` hidden, `read` schema has no `task_id`, instructions omit task/multi-agent clauses
+    let names_off = dispatcher.tool_names();
+    assert!(!names_off.contains(&"start_task".to_string()));
+    assert!(!names_off.contains(&"finish_task".to_string()));
+    assert!(!reg.mcp_instructions().contains("Task Tracking"));
+    assert!(!reg.mcp_instructions().contains("Multi-Agent Delegation"));
+    let read_desc_off = reg
+        .list()
+        .iter()
+        .find(|d| d.name == "read")
+        .cloned()
+        .unwrap();
+    assert!(
+        read_desc_off.input_schema["properties"]
+            .get("task_id")
+            .is_none()
+    );
+
+    // 2. Hot-reload to `Mutations` with `recommend_multi_agent = false`:
+    //    `read` succeeds without `task_id`, `write` without `task_id` returns `TASK_REGISTRATION_REQUIRED`!
+    cfg.tools.task_tracking = TaskTrackingMode::Mutations;
+    cfg.tools.recommend_multi_agent = false;
+    reg.reload_from_config(&cfg).unwrap();
+
+    assert!(dispatcher.tool_names().contains(&"start_task".to_string()));
+    assert!(
+        reg.mcp_instructions()
+            .contains("Task Tracking (Required for Mutations)")
+    );
+    assert!(!reg.mcp_instructions().contains("Multi-Agent Delegation"));
+
+    let read_ok = reg
+        .call("read", json!({ "path": "hello.txt" }))
+        .await
+        .unwrap();
+    assert!(read_ok.is_error.is_none());
+
+    let write_blocked = reg
+        .call("write", json!({ "path": "hello.txt", "content": "v2\n" }))
+        .await
+        .unwrap();
+    assert_eq!(write_blocked.is_error, Some(true));
+    assert!(first_text(&write_blocked).contains("TASK_REGISTRATION_REQUIRED"));
+
+    // 3. Hot-reload to `Required`: even `read` without `task_id` returns `TASK_REGISTRATION_REQUIRED`,
+    //    and succeeds immediately once `start_task` issues an active `task_id`!
+    cfg.tools.task_tracking = TaskTrackingMode::Required;
+    reg.reload_from_config(&cfg).unwrap();
+
+    let read_blocked = reg
+        .call("read", json!({ "path": "hello.txt" }))
+        .await
+        .unwrap();
+    assert_eq!(read_blocked.is_error, Some(true));
+    assert!(first_text(&read_blocked).contains("TASK_REGISTRATION_REQUIRED"));
+
+    let started = reg
+        .call(
+            "start_task",
+            json!({ "title": "Read file under strict gate" }),
+        )
+        .await
+        .unwrap();
+    let started_json: Value = serde_json::from_str(first_text(&started)).unwrap();
+    let tid = started_json["taskId"].as_str().unwrap();
+
+    let read_with_tid = reg
+        .call("read", json!({ "path": "hello.txt", "task_id": tid }))
+        .await
+        .unwrap();
+    assert!(read_with_tid.is_error.is_none());
+    assert!(first_text(&read_with_tid).contains("hi"));
+}
+
+#[tokio::test]
+async fn cross_node_realtime_task_lifecycle_sync_over_management_state_sync() {
+    use std::net::SocketAddr;
+    use std::time::Duration;
+    use waldo::cluster::ClusterManager;
+    use waldo::cluster::crypto::NodeIdentity;
+    use waldo::config::{Config, WorkspaceProfile};
+    use waldo::mcp::http::build_cluster_only_router;
+    use waldo::tools::tasks::TaskStatus;
+
+    let tmp = TempDir::new().unwrap();
+    let hub_ws = tmp.path().join("hub_ws");
+    let mgr_ws = tmp.path().join("mgr_ws");
+    std::fs::create_dir_all(hub_ws.join(".git")).unwrap();
+    std::fs::create_dir_all(mgr_ws.join(".git")).unwrap();
+    std::fs::write(hub_ws.join("lib.rs"), "pub fn run() {}\n").unwrap();
+
+    let hub_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hub_addr = hub_listener.local_addr().unwrap();
+
+    let mut hub_cfg = Config {
+        workspaces: vec![WorkspaceProfile {
+            id: "hub-code".to_string(),
+            alias: "HubCode".to_string(),
+            path: hub_ws,
+            mode: SecurityMode::WorkspaceWrite,
+            require_git_repo_for_write: false,
+        }],
+        ..Config::default()
+    };
+    hub_cfg.ensure_workspaces_populated();
+    hub_cfg.cluster.node_id = "vps-hub".to_string();
+    hub_cfg.cluster.node_alias = "VPS-Gateway".to_string();
+    hub_cfg.cluster.management_enabled = true;
+    hub_cfg.cluster.lan_discovery = false;
+    hub_cfg.cluster.cluster_bind = Some(hub_addr.to_string());
+
+    let hub_reg =
+        Arc::new(ToolRegistry::from_config(&hub_cfg, Arc::new(FileMutationQueue::new())).unwrap());
+    let hub_audit = Arc::new(AuditLogger::new(None));
+    let (hub_id, _) = NodeIdentity::from_pkcs8_b64_or_generate(None).unwrap();
+    let hub_cluster = ClusterManager::new(
+        &hub_cfg,
+        Arc::new(hub_id),
+        &[],
+        hub_reg.clone(),
+        hub_audit.clone(),
+    );
+    hub_reg.attach_cluster(Arc::downgrade(&hub_cluster));
+    let hub_dispatcher = McpDispatcher::new(hub_reg.clone(), hub_audit);
+
+    let invite = hub_cluster
+        .mint_enrollment_ticket_with_options(300, None, Some(SecurityMode::Full), true)
+        .unwrap();
+
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let hub_app = build_cluster_only_router(hub_cluster.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            hub_listener,
+            hub_app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async {
+            let _ = stop_rx.await;
+        })
+        .await;
+    });
+
+    let mut mgr_cfg = Config {
+        workspaces: vec![WorkspaceProfile {
+            id: "mgr-code".to_string(),
+            alias: "MgrCode".to_string(),
+            path: mgr_ws,
+            mode: SecurityMode::WorkspaceWrite,
+            require_git_repo_for_write: false,
+        }],
+        ..Config::default()
+    };
+    mgr_cfg.ensure_workspaces_populated();
+    mgr_cfg.cluster.node_id = "desktop-mgr".to_string();
+    mgr_cfg.cluster.node_alias = "Desktop-Manager".to_string();
+    mgr_cfg.cluster.management_enabled = true;
+    mgr_cfg.cluster.lan_discovery = false;
+
+    let mgr_reg =
+        Arc::new(ToolRegistry::from_config(&mgr_cfg, Arc::new(FileMutationQueue::new())).unwrap());
+    let (mgr_id, _) = NodeIdentity::from_pkcs8_b64_or_generate(None).unwrap();
+    let mgr_cluster = ClusterManager::new(
+        &mgr_cfg,
+        Arc::new(mgr_id),
+        &[],
+        mgr_reg.clone(),
+        Arc::new(AuditLogger::new(None)),
+    );
+    mgr_reg.attach_cluster(Arc::downgrade(&mgr_cluster));
+    mgr_cluster
+        .add_upstream_from_ticket(&invite.join_uri, Some("VPS-Gateway"), Vec::new())
+        .unwrap();
+
+    for _ in 0..80 {
+        if mgr_cluster
+            .snapshot()
+            .peer_hub_snapshots
+            .iter()
+            .any(|h| h.hub_node_id == "vps-hub")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 1. Agent directly connected to `vps-hub` calls `start_task` with 2 subtasks
+    let started_resp = hub_dispatcher
+        .handle_request_with_client(
+            serde_json::from_value(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "start_task",
+                    "arguments": {
+                        "title": "Audit VPS pipeline",
+                        "node": "local",
+                        "workspace": "HubCode",
+                        "subtasks": [
+                            { "title": "Inspect read paths", "read_only": true },
+                            { "title": "Patch handler" }
+                        ]
+                    }
+                }
+            }))
+            .unwrap(),
+            Some("sess-vps"),
+            Some("claude-code"),
+        )
+        .await
+        .unwrap();
+    let started_val = serde_json::to_value(&started_resp).unwrap();
+    assert!(started_val["result"]["isError"].is_null());
+    let payload: Value = serde_json::from_str(
+        started_val["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let parent_id = payload["taskId"].as_str().unwrap().to_string();
+    let sub_ro_id = payload["subtasks"][0]["taskId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. `desktop-mgr` receives all 3 active tasks in real time via `ManagementStateSync` without polling logs!
+    let mut synced_tasks = Vec::new();
+    for _ in 0..80 {
+        if let Some(hub_snap) = mgr_cluster
+            .snapshot()
+            .peer_hub_snapshots
+            .into_iter()
+            .find(|h| h.hub_node_id == "vps-hub")
+            && hub_snap.tracked_tasks.len() == 3
+        {
+            synced_tasks = hub_snap.tracked_tasks;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(synced_tasks.len(), 3);
+    assert!(synced_tasks.iter().all(|t| t.status == TaskStatus::Active));
+    let ro_dto = synced_tasks
+        .iter()
+        .find(|t| t.task_id == sub_ro_id)
+        .unwrap();
+    assert!(ro_dto.read_only);
+    assert_eq!(ro_dto.effective_mode, SecurityMode::ReadOnly);
+    assert_eq!(ro_dto.target_node_id, "vps-hub");
+    assert_eq!(ro_dto.workspace_alias, "HubCode");
+    assert_eq!(ro_dto.client_id.as_deref(), Some("claude-code"));
+
+    // 3. Intermediate `read` call does NOT alter the semantic DTO snapshot (zero steady-state wire churn)
+    let dto_before_read = hub_reg.sync_tasks_dto_snapshot("vps-hub", "VPS-Gateway");
+    let read_resp = hub_dispatcher
+        .handle_request_with_client(
+            serde_json::from_value(json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "read",
+                    "arguments": { "path": "lib.rs", "task_id": sub_ro_id }
+                }
+            }))
+            .unwrap(),
+            Some("sess-vps"),
+            Some("claude-code"),
+        )
+        .await
+        .unwrap();
+    assert!(serde_json::to_value(&read_resp).unwrap()["result"]["isError"].is_null());
+    let dto_after_read = hub_reg.sync_tasks_dto_snapshot("vps-hub", "VPS-Gateway");
+    assert_eq!(dto_before_read, dto_after_read);
+
+    // 4. `finish_task(cascade: true)` on `vps-hub` immediately transitions all 3 tasks to `Completed` on `desktop-mgr`
+    let finish_resp = hub_dispatcher
+        .handle_request_with_client(
+            serde_json::from_value(json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "finish_task",
+                    "arguments": {
+                        "task_id": parent_id,
+                        "status": "completed",
+                        "summary": "All checks clean",
+                        "cascade": true
+                    }
+                }
+            }))
+            .unwrap(),
+            Some("sess-vps"),
+            Some("claude-code"),
+        )
+        .await
+        .unwrap();
+    assert!(serde_json::to_value(&finish_resp).unwrap()["result"]["isError"].is_null());
+
+    let mut all_completed_synced = false;
+    for _ in 0..80 {
+        if let Some(hub_snap) = mgr_cluster
+            .snapshot()
+            .peer_hub_snapshots
+            .into_iter()
+            .find(|h| h.hub_node_id == "vps-hub")
+            && hub_snap.tracked_tasks.len() == 3
+            && hub_snap
+                .tracked_tasks
+                .iter()
+                .all(|t| t.status == TaskStatus::Completed)
+        {
+            let p_dto = hub_snap
+                .tracked_tasks
+                .iter()
+                .find(|t| t.task_id == parent_id)
+                .unwrap();
+            assert_eq!(p_dto.summary.as_deref(), Some("All checks clean"));
+            all_completed_synced = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(all_completed_synced);
+
+    // 5. Clearing terminal tasks on `vps-hub` syncs empty list cleanly
+    assert_eq!(hub_reg.clear_terminal_tasks(), 3);
+    let mut cleared_synced = false;
+    for _ in 0..80 {
+        if let Some(hub_snap) = mgr_cluster
+            .snapshot()
+            .peer_hub_snapshots
+            .into_iter()
+            .find(|h| h.hub_node_id == "vps-hub")
+            && hub_snap.tracked_tasks.is_empty()
+        {
+            cleared_synced = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(cleared_synced);
+
+    mgr_cluster.stop_background_tasks();
     hub_cluster.stop_background_tasks();
     let _ = stop_tx.send(());
 }

@@ -139,6 +139,16 @@ enabled = []
 default_command_timeout_secs = 60
 # 单次命令最大允许超时时间（秒）
 max_command_timeout_secs = 300
+# 任务级会话跟踪与审计归集模式:
+# - "off": 关闭任务机制，隐藏 start_task / finish_task 与 task_id 参数（零额外 Schema Token 开销）
+# - "optional" (默认): 暴露任务工具与可选 task_id 参数；单次查询可直接执行，多步/多代理工作推荐绑定 task_id
+# - "mutations": 仅对变更与命令执行（write / edit / bash / powershell）强制要求携带活跃 task_id
+# - "required": 所有文件与命令工具调用均须携带活跃 task_id，未携带时返回 TASK_REGISTRATION_REQUIRED 引导
+task_tracking = "optional"
+# 是否在 MCP 握手 instructions 与工作区发现响应中推荐上游 Agent 拆分子任务并使用多代理并行调用 Waldo
+recommend_multi_agent = true
+# 活跃任务未调用 finish_task 时的最大空闲保留时间（秒，默认 1800 = 30 分钟，超时自动归档）
+task_idle_ttl_secs = 1800
 
 [audit]
 # 审计日志输出路径（JSONL 格式，0600 私有权限，留空则仅输出到 tracing 日志）

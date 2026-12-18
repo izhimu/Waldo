@@ -491,9 +491,9 @@ fn try_main() -> Result<()> {
         Commands::Check { config } => {
             let (cfg, resolved_path, secrets, cfg_existed, secrets_existed) =
                 resolve_cli_config_and_secrets_readonly(config)?;
-            let _registry = ToolRegistry::from_config(&cfg, Arc::new(FileMutationQueue::new()))?;
+            let registry = ToolRegistry::from_config(&cfg, Arc::new(FileMutationQueue::new()))?;
             let workspaces = cfg.effective_workspaces();
-            let enabled = cfg.effective_enabled_tools();
+            let enabled: Vec<String> = registry.list().iter().map(|t| t.name.clone()).collect();
             let auth_status = match (
                 cfg.resolve_oauth_secrets_with_store(Some(&secrets)),
                 cfg.resolve_auth_token_with_store(Some(&secrets)),
@@ -584,6 +584,12 @@ fn try_main() -> Result<()> {
                 );
             }
             println!("  Enabled Tools : {}", enabled.join(", "));
+            println!(
+                "  Task Tracking : mode={} (recommend_multi_agent={}, idle_ttl={}s)",
+                cfg.tools.task_tracking.slug(),
+                cfg.tools.recommend_multi_agent,
+                cfg.tools.task_idle_ttl_secs
+            );
             println!(
                 "  Peer Node     : {} [id={}] (enabled={}, management={}, accept_workers={}, lan_discovery={})",
                 cfg.cluster.node_alias,

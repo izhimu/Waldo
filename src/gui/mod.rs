@@ -7,6 +7,7 @@ pub use assets as icons;
 pub mod components;
 pub mod shell;
 pub mod state;
+pub use state::CloseAction;
 pub mod theme;
 pub use theme::{SettingsThemeFilter, WaldoTheme};
 
@@ -18,6 +19,22 @@ pub enum SettingsTab {
     ServerAuth,
     Diagnostics,
     Updates,
+}
+
+/// Unified operational service posture across Sidebar Footer, Overview Hero, Settings Rail, and System Tray.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum NodeServicePosture {
+    /// Local Streamable HTTP MCP gateway (`POST /mcp`) is actively listening.
+    HttpMcpRunning,
+    /// HTTP MCP is disabled, while local Stdio MCP (`waldo stdio`) is active.
+    StdioReady,
+    /// Both local HTTP and Stdio MCP entries are disabled, while peer cluster listener
+    /// or outbound peer mesh tunnels are actively serving workspaces/management.
+    PeerNodeActive,
+    /// Service is genuinely stopped/paused (no local MCP and no active cluster/peer service).
+    Paused,
+    /// Listener encountered a bind or auth error.
+    Error,
 }
 
 impl SettingsTab {
@@ -51,9 +68,9 @@ use crate::cluster::{
 use crate::config::{
     Config, GuiWakeListener, InstanceLock, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
     PersistedOAuthClient, PersistedSecrets, PersistedUiState, SecurityConfig, SecurityMode,
-    WorkspaceProfile, clean_canonicalize, client_rules_allow_mcp_node, default_workspace_alias,
-    make_unique_workspace_id, secrets_path_for_config, try_wake_running_gui_instance,
-    ui_state_path_for_config, user_home_dir,
+    TaskTrackingMode, WorkspaceProfile, clean_canonicalize, client_rules_allow_mcp_node,
+    default_workspace_alias, make_unique_workspace_id, secrets_path_for_config,
+    try_wake_running_gui_instance, ui_state_path_for_config, user_home_dir,
 };
 use crate::file_queue::FileMutationQueue;
 use crate::gui::assets::waldo_assets;
@@ -88,10 +105,7 @@ use crate::update::{
 };
 use anyhow::{Context as AnyhowContext, Result};
 use chrono::{DateTime, Local, Utc};
-use gpui::{
-    App, AppContext, Application, Bounds, KeyBinding, WindowBounds, WindowOptions, actions, px,
-    size,
-};
+use gpui::{App, AppContext, Bounds, KeyBinding, WindowBounds, WindowOptions, actions, px, size};
 use similar::{ChangeTag, TextDiff};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -127,6 +141,7 @@ actions!(
         TabStatus,
         TabWorkspaces,
         TabNodes,
+        TabTasks,
         TabLogs,
         TabOAuth,
         TabSettings,
@@ -143,6 +158,7 @@ pub(crate) enum NavTab {
     Status,
     Workspaces,
     Nodes,
+    Tasks,
     Logs,
     OAuth,
 }
@@ -152,6 +168,7 @@ pub(crate) enum ActiveDialog {
     Settings,
     LogDetail,
     CommandPalette,
+    ClosePrompt,
     OAuthNewClient,
     OAuthRevokeAll,
     OAuthRemoveClient,
@@ -170,6 +187,22 @@ pub(crate) enum LogFilter {
     All,
     Mutations,
     Blocked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum LogViewMode {
+    #[default]
+    Stream,
+    Tasks,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum TaskStatusFilter {
+    #[default]
+    All,
+    Active,
+    Completed,
+    Issues,
 }
 
 /// Cross-thread wake signal that wakes both active GPUI window pollers and idle tray sleep loops.
@@ -267,6 +300,7 @@ pub(crate) struct CachedLogItem {
     pub entry: AuditEntry,
     pub effective_node_id: String,
     pub tool_label: gpui::SharedString,
+    pub task_badge: Option<gpui::SharedString>,
     pub target: gpui::SharedString,
     pub table_target: gpui::SharedString,
     pub search_haystack: String,
@@ -292,13 +326,23 @@ impl CachedLogItem {
         let is_mutation = entry.tool == "edit" || entry.tool == "write";
         let err_str = entry.error.as_deref().unwrap_or("");
         let client_str = entry.client_id.as_deref().unwrap_or("");
+        let task_id_str = entry
+            .task_id
+            .as_deref()
+            .or_else(|| entry.arguments.get("task_id").and_then(|v| v.as_str()))
+            .or_else(|| entry.arguments.get("taskId").and_then(|v| v.as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let task_title_str = entry.task_title.as_deref().unwrap_or("");
+        let parent_task_str = entry.parent_task_id.as_deref().unwrap_or("");
         let mut search_haystack = String::with_capacity(
             entry.tool.len()
                 + target_raw.len()
                 + err_str.len()
                 + client_str.len()
                 + effective_node_id.len()
-                + 8,
+                + task_title_str.len()
+                + 24,
         );
         search_haystack.push_str(&entry.tool.to_lowercase());
         search_haystack.push('\n');
@@ -317,12 +361,32 @@ impl CachedLogItem {
             search_haystack.push('\n');
             search_haystack.push_str(&err_str.to_lowercase());
         }
+        if let Some(tid) = task_id_str {
+            search_haystack.push('\n');
+            search_haystack.push_str(&tid.to_lowercase());
+        }
+        if !parent_task_str.is_empty() {
+            search_haystack.push('\n');
+            search_haystack.push_str(&parent_task_str.to_lowercase());
+        }
+        if !task_title_str.is_empty() {
+            search_haystack.push('\n');
+            search_haystack.push_str(&task_title_str.to_lowercase());
+        }
         let tool_label: gpui::SharedString = entry.tool.clone().into();
+        let task_badge = entry
+            .task_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(task_id_str)
+            .map(|s| gpui::SharedString::from(s.to_string()));
 
         Self {
             entry,
             effective_node_id,
             tool_label,
+            task_badge,
             target: target_raw.into(),
             table_target: table_target_raw.into(),
             search_haystack,
@@ -339,6 +403,7 @@ impl CachedLogItem {
 pub(crate) struct InspectedLogCache {
     pub title: String,
     pub description: String,
+    pub task_lineage: Option<String>,
     pub target: String,
     pub is_blocked: bool,
     pub error_reason: String,
@@ -372,12 +437,20 @@ impl InspectedLogCache {
             entry.duration_ms,
             Some(node_label),
             client_display.as_deref(),
-            entry.session_id.as_deref().unwrap_or("-"),
+            None,
         );
+        let task_lineage = entry
+            .task_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|t| t.to_string())
+            .or_else(|| entry.task_id.clone());
 
         Self {
             title,
             description,
+            task_lineage,
             target,
             is_blocked,
             error_reason,
@@ -685,6 +758,8 @@ pub struct WaldoGuiApp {
     tray_init_attempted: bool,
     tray: Option<tray_icon::TrayIcon>,
     tray_rx: Option<std::sync::mpsc::Receiver<TrayCommand>>,
+    last_tray_menu_state: Option<TrayMenuState>,
+    pub(crate) pending_input_sync: bool,
     pub(crate) ui_state_path: Option<PathBuf>,
     pub(crate) ui_state: PersistedUiState,
     pub(crate) ui_state_dirty_at: Option<Instant>,
@@ -721,8 +796,15 @@ pub struct WaldoGuiApp {
     pub(crate) blocked_log_count: usize,
     pub(crate) log_search: String,
     pub(crate) log_filter: LogFilter,
+    pub(crate) log_view_mode: LogViewMode,
+    pub(crate) expanded_task_ids: HashSet<String>,
+    pub(crate) task_search: String,
+    pub(crate) task_status_filter: TaskStatusFilter,
+    pub(crate) task_node_scope: AuditNodeScope,
     pub(crate) inspected_log: Option<InspectedLogCache>,
     pub(crate) command_query: String,
+    pub(crate) command_selected_index: usize,
+    pub(crate) close_remember_choice: bool,
 
     // Modal & settings forms
     pub(crate) new_client_form: NewClientForm,
@@ -941,6 +1023,8 @@ impl WaldoGuiApp {
             tray_init_attempted: false,
             tray: None,
             tray_rx: None,
+            last_tray_menu_state: None,
+            pending_input_sync: false,
             ui_state_path,
             ui_state,
             ui_state_dirty_at: None,
@@ -975,8 +1059,15 @@ impl WaldoGuiApp {
             blocked_log_count,
             log_search: String::new(),
             log_filter: LogFilter::All,
+            log_view_mode: LogViewMode::Stream,
+            expanded_task_ids: HashSet::new(),
+            task_search: String::new(),
+            task_status_filter: TaskStatusFilter::All,
+            task_node_scope: AuditNodeScope::All,
             inspected_log: None,
             command_query: String::new(),
+            command_selected_index: 0,
+            close_remember_choice: false,
             new_client_form: NewClientForm::default(),
             enable_oauth_form: EnableOAuthForm {
                 client_id: default_client_id,
@@ -1205,6 +1296,7 @@ impl WaldoGuiApp {
             self.refresh_cluster_snapshot();
             changed = true;
         }
+        self.sync_tray_menu();
         changed
     }
 
@@ -1239,12 +1331,7 @@ impl WaldoGuiApp {
         }
         self.language = lang;
         self.ui_state.language = lang;
-        if let Some(ref tray) = self.tray {
-            if let Some(menu) = build_tray_menu(lang) {
-                tray.set_menu(Some(Box::new(menu)));
-            }
-            let _ = tray.set_tooltip(Some(lang.tr().tray_tooltip));
-        }
+        self.sync_tray_menu();
         if let Some(prev) = self.inspected_log.take() {
             self.inspect_log_entry(&prev.entry);
         }
@@ -1275,6 +1362,11 @@ impl WaldoGuiApp {
 
     pub(crate) fn set_reduce_motion(&mut self, enabled: bool) {
         self.ui_state.reduce_motion = enabled;
+        self.flush_ui_state();
+    }
+
+    pub(crate) fn set_close_action(&mut self, action: CloseAction) {
+        self.ui_state.close_action = action;
         self.flush_ui_state();
     }
 
@@ -1544,12 +1636,142 @@ impl WaldoGuiApp {
         }
     }
 
+    pub(crate) fn needs_http_listener(&self) -> bool {
+        self.config.server.mcp_http_enabled
+            || (self.config.cluster.enabled
+                && (self.config.cluster.accept_workers
+                    || self.config.cluster.management_enabled
+                    || self
+                        .config
+                        .cluster
+                        .cluster_bind
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())))
+    }
+
+    pub(crate) fn has_online_peer_mesh(&self) -> bool {
+        self.config.cluster.enabled && self.cluster_snapshot.peers.iter().any(|p| p.online)
+    }
+
+    pub(crate) fn service_posture(&self) -> NodeServicePosture {
+        if matches!(self.server_status, ServerStatus::Error(_)) {
+            return NodeServicePosture::Error;
+        }
+        let is_running = matches!(self.server_status, ServerStatus::Running { .. });
+        if is_running && self.config.server.mcp_http_enabled {
+            NodeServicePosture::HttpMcpRunning
+        } else if !self.config.server.mcp_http_enabled && self.config.server.mcp_stdio_enabled {
+            NodeServicePosture::StdioReady
+        } else if !self.config.server.mcp_http_enabled
+            && !self.config.server.mcp_stdio_enabled
+            && (is_running || (!self.needs_http_listener() && self.has_online_peer_mesh()))
+        {
+            NodeServicePosture::PeerNodeActive
+        } else {
+            NodeServicePosture::Paused
+        }
+    }
+
+    pub(crate) fn current_tray_menu_state(&self) -> TrayMenuState {
+        let server_state = match self.service_posture() {
+            NodeServicePosture::HttpMcpRunning => TrayServerState::Running,
+            NodeServicePosture::StdioReady => TrayServerState::StdioReady,
+            NodeServicePosture::PeerNodeActive => TrayServerState::PeerActive,
+            NodeServicePosture::Paused => TrayServerState::Paused,
+            NodeServicePosture::Error => TrayServerState::Error,
+        };
+        let local_workspaces = if !self.config.workspaces.is_empty() {
+            self.config
+                .workspaces
+                .iter()
+                .map(|ws| TrayWorkspaceItem {
+                    alias: ws.alias.clone(),
+                    mode: ws.mode,
+                })
+                .collect()
+        } else {
+            self.allowed_roots
+                .iter()
+                .map(|root| TrayWorkspaceItem {
+                    alias: default_workspace_alias(root),
+                    mode: self.config.security.mode,
+                })
+                .collect()
+        };
+        let peers = self
+            .cluster_snapshot
+            .peers
+            .iter()
+            .map(|p| TrayPeerNodeItem {
+                alias: p.alias.clone(),
+                online: p.online,
+                rtt_ms: p.rtt_ms,
+                workspace_count: p.workspaces.len(),
+            })
+            .collect();
+        let oauth_pending = self
+            .oauth_snapshot
+            .as_ref()
+            .map(|s| s.pending_consents.len())
+            .unwrap_or(0);
+        let remote_pending: usize = self
+            .cluster_snapshot
+            .managed_hubs
+            .iter()
+            .map(|h| h.pending_airlocks.len() + h.pending_oauth_consents.len())
+            .sum();
+        let pending_approvals = oauth_pending
+            + self.cluster_snapshot.pending_airlocks.len()
+            + self.cluster_snapshot.pending_lan_knocks.len()
+            + remote_pending;
+        let update_available_version = match self.header_update_badge() {
+            Some(
+                UpdateBadgeState::Available { version }
+                | UpdateBadgeState::ReadyToRestart { version },
+            ) => Some(version),
+            _ => None,
+        };
+
+        TrayMenuState {
+            lang: self.language,
+            server_state,
+            listener_running: matches!(self.server_status, ServerStatus::Running { .. }),
+            needs_http_listener: self.needs_http_listener(),
+            mcp_http_enabled: self.config.server.mcp_http_enabled,
+            mcp_stdio_enabled: self.config.server.mcp_stdio_enabled,
+            endpoint_url: self.mcp_endpoint_url(),
+            active_sessions: self.sessions.active_count(),
+            security_mode: self.config.security.mode,
+            local_workspaces,
+            peers,
+            pending_approvals,
+            update_available_version,
+        }
+    }
+
+    pub(crate) fn sync_tray_menu(&mut self) {
+        let Some(ref tray) = self.tray else {
+            return;
+        };
+        let next = self.current_tray_menu_state();
+        if self.last_tray_menu_state.as_ref() == Some(&next) {
+            return;
+        }
+        if let Some(menu) = build_tray_menu(&next) {
+            tray.set_menu(Some(Box::new(menu)));
+        }
+        let _ = tray.set_tooltip(Some(format_tray_tooltip(&next)));
+        self.last_tray_menu_state = Some(next);
+    }
+
     pub(crate) fn ensure_tray_initialized(&mut self) -> bool {
         if !self.tray_init_attempted && self.auto_start_server {
             self.tray_init_attempted = true;
-            if let Some((tray, rx)) = spawn_tray(self.wake_signal.clone(), self.language) {
+            let initial_state = self.current_tray_menu_state();
+            if let Some((tray, rx)) = spawn_tray(self.wake_signal.clone(), &initial_state) {
                 self.tray = Some(tray);
                 self.tray_rx = Some(rx);
+                self.last_tray_menu_state = Some(initial_state);
             } else {
                 tracing::warn!("System tray unavailable; closing main window will exit process");
             }
@@ -1557,18 +1779,102 @@ impl WaldoGuiApp {
         self.tray.is_some()
     }
 
-    pub(crate) fn poll_tray_commands(&mut self) -> (bool, bool) {
+    /// Drains queued system tray commands, returning `(should_show_window, should_quit_process, state_changed)`.
+    pub(crate) fn poll_tray_commands(&mut self, window_is_open: bool) -> (bool, bool, bool) {
         let mut show = false;
         let mut quit = false;
+        let mut changed = false;
+        let mut cmds = Vec::new();
         if let Some(ref rx) = self.tray_rx {
             while let Ok(cmd) = rx.try_recv() {
-                match cmd {
-                    TrayCommand::Show => show = true,
-                    TrayCommand::Quit => quit = true,
-                }
+                cmds.push(cmd);
             }
         }
-        (show, quit)
+        if cmds.is_empty() {
+            return (false, false, false);
+        }
+        for cmd in cmds {
+            match cmd {
+                TrayCommand::Show => show = true,
+                TrayCommand::OpenTab(tab) => {
+                    self.active_tab = tab;
+                    self.active_dialog = None;
+                    show = true;
+                    changed = true;
+                }
+                TrayCommand::OpenSettings => {
+                    self.open_settings_dialog();
+                    self.pending_input_sync = true;
+                    show = true;
+                    changed = true;
+                }
+                TrayCommand::CheckUpdates => {
+                    self.open_settings_tab(SettingsTab::Updates);
+                    self.start_update_check(false);
+                    self.pending_input_sync = true;
+                    show = true;
+                    changed = true;
+                }
+                TrayCommand::ToggleServer => {
+                    let tr = self.language.tr();
+                    if matches!(self.server_status, ServerStatus::Running { .. }) {
+                        self.stop_server();
+                        self.show_toast(tr.toast_server_paused);
+                    } else {
+                        self.start_server();
+                        self.show_toast(tr.toast_server_started);
+                    }
+                    changed = true;
+                }
+                TrayCommand::RestartServer => {
+                    let tr = self.language.tr();
+                    self.stop_server();
+                    self.start_server();
+                    self.show_toast(tr.toast_server_started);
+                    changed = true;
+                }
+                TrayCommand::CopyEndpoint => {
+                    let ep = if self.config.server.mcp_http_enabled {
+                        self.mcp_endpoint_url()
+                    } else {
+                        "waldo stdio".to_string()
+                    };
+                    if window_is_open || !copy_text_to_system_clipboard_headless(&ep) {
+                        self.pending_clipboard_text = Some(ep);
+                    }
+                    self.endpoint_copied_at = Some(Instant::now());
+                    self.show_toast(self.language.tr().toast_endpoint_copied);
+                    changed = true;
+                }
+                TrayCommand::SetSecurityMode(SecurityMode::Full) => {
+                    self.active_tab = NavTab::Status;
+                    self.open_dialog(ActiveDialog::ConfirmFullControl);
+                    show = true;
+                    changed = true;
+                }
+                TrayCommand::SetSecurityMode(mode) => {
+                    if self.config.security.mode != mode {
+                        self.apply_security_mode(mode);
+                        let msg = self.language.fmt_mode_switched_toast(mode);
+                        self.show_toast(msg);
+                        changed = true;
+                    }
+                }
+                TrayCommand::ToggleAppearance => {
+                    self.toggle_appearance_internal();
+                    changed = true;
+                }
+                TrayCommand::ToggleLanguage => {
+                    let next = self.language.toggle();
+                    self.set_language_internal(next);
+                    self.pending_input_sync = true;
+                    changed = true;
+                }
+                TrayCommand::Quit => quit = true,
+            }
+        }
+        self.sync_tray_menu();
+        (show, quit, changed)
     }
 
     pub(crate) fn shutdown_all(&mut self) {
@@ -1581,6 +1887,7 @@ impl WaldoGuiApp {
         self.stop_server();
         self.tray = None;
         self.tray_rx = None;
+        self.last_tray_menu_state = None;
     }
 
     fn spawn_updater_init(&mut self) {
@@ -1924,17 +2231,7 @@ impl WaldoGuiApp {
         self.dispatcher.set_mcp_http_enabled(mcp_http_enabled);
         self.dispatcher.set_mcp_stdio_enabled(mcp_stdio_enabled);
 
-        let need_inbound_cluster = self.config.cluster.enabled
-            && (self.config.cluster.accept_workers
-                || self.config.cluster.management_enabled
-                || self
-                    .config
-                    .cluster
-                    .cluster_bind
-                    .as_deref()
-                    .is_some_and(|s| !s.trim().is_empty()));
-
-        if !mcp_http_enabled && !need_inbound_cluster {
+        if !self.needs_http_listener() {
             self.server_error_is_auth_unready = false;
             self.server_status = ServerStatus::Stopped;
             return;
@@ -2063,9 +2360,9 @@ impl WaldoGuiApp {
             Arc::new(SecurityGuard::from_config(&self.config.security).map_err(|e| e.to_string())?);
         self.allowed_roots = guard.allowed_roots().to_vec();
         self.security = guard;
-        let tools = self.config.effective_enabled_tools();
+        let tools = self.dispatcher.tool_names();
         if let Some(ref svc) = self.oauth {
-            svc.set_security_posture(self.config.security.mode, tools.clone());
+            svc.set_security_posture(self.registry.security_mode(), tools.clone());
         }
         self.enabled_tools = tools;
         self.persist_config().map_err(|e| e.to_string())?;
@@ -2523,13 +2820,22 @@ impl WaldoGuiApp {
                     .is_some_and(is_relayed_hop_client_id)
             })
             .filter_map(|rec| {
-                let sess = rec.entry.session_id.as_deref()?.trim();
-                if sess.is_empty() {
-                    return None;
-                }
+                let corr = rec
+                    .entry
+                    .session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        rec.entry
+                            .task_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })?;
                 Some(NonPeerAuditOrigin {
                     node_id_lower: rec.effective_node_id.to_ascii_lowercase(),
-                    session_id: sess.to_string(),
+                    session_id: corr.to_string(),
                     tool: rec.entry.tool.clone(),
                     status: rec.entry.status.clone(),
                     action_fp: audit_action_target_fingerprint(&rec.entry),
@@ -2549,14 +2855,26 @@ impl WaldoGuiApp {
             let alias_opt = rec.node_alias;
             let parsed_ts = rec.parsed_utc;
             let client_str = entry.client_id.as_deref().unwrap_or("");
-            let sess_str = entry.session_id.as_deref().unwrap_or("").trim();
+            let corr_str = entry
+                .session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    entry
+                        .task_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or("");
             let eff_nid_lower = eff_nid.to_ascii_lowercase();
             let action_fp = audit_action_target_fingerprint(&entry);
 
             // 1. Exact duplicate guard across local & remote reloads
             let exact_key = (
                 entry.timestamp.clone(),
-                sess_str.to_string(),
+                corr_str.to_string(),
                 client_str.to_string(),
                 eff_nid_lower.clone(),
                 entry.tool.clone(),
@@ -2567,13 +2885,14 @@ impl WaldoGuiApp {
             }
 
             // 2. Order-independent 1-to-1 relayed worker-hop deduplication (resilient to +-5s NTP clock skew):
-            // covers `peer:<alias>`, `<cid>@peer:<alias>`, `gw:<alias>`, and `<cid>@gw:<alias>` worker records.
+            // covers `peer:<alias>`, `<cid>@peer:<alias>`, `gw:<alias>`, and `<cid>@gw:<alias>` worker records
+            // across both stateful `session_id` and stateless `task_id` subagent calls.
             if is_relayed_hop_client_id(client_str)
-                && !sess_str.is_empty()
+                && !corr_str.is_empty()
                 && let Some(orig) = non_peer_origins.iter_mut().find(|orig| {
                     !orig.consumed
                         && orig.node_id_lower == eff_nid_lower
-                        && orig.session_id == sess_str
+                        && orig.session_id == corr_str
                         && orig.tool == entry.tool
                         && orig.status == entry.status
                         && orig.action_fp == action_fp
@@ -2955,15 +3274,25 @@ impl WaldoGuiApp {
 
         self.cluster_snapshot = snap;
         self.reconcile_peer_upgrade_trackers();
-        if !self.cluster_snapshot.peers.is_empty()
-            && let AuditNodeScope::Peer(ref selected_nid) = self.log_node_scope
-            && !self
-                .cluster_snapshot
-                .peers
-                .iter()
-                .any(|p| p.node_id.eq_ignore_ascii_case(selected_nid))
-        {
-            self.log_node_scope = AuditNodeScope::All;
+        if !self.cluster_snapshot.peers.is_empty() {
+            if let AuditNodeScope::Peer(ref selected_nid) = self.log_node_scope
+                && !self
+                    .cluster_snapshot
+                    .peers
+                    .iter()
+                    .any(|p| p.node_id.eq_ignore_ascii_case(selected_nid))
+            {
+                self.log_node_scope = AuditNodeScope::All;
+            }
+            if let AuditNodeScope::Peer(ref selected_nid) = self.task_node_scope
+                && !self
+                    .cluster_snapshot
+                    .peers
+                    .iter()
+                    .any(|p| p.node_id.eq_ignore_ascii_case(selected_nid))
+            {
+                self.task_node_scope = AuditNodeScope::All;
+            }
         }
         if mcp_http_changed {
             if matches!(self.server_status, ServerStatus::Running { .. }) {
@@ -2984,6 +3313,36 @@ impl WaldoGuiApp {
             .iter()
             .filter(|h| !h.hub_node_id.eq_ignore_ascii_case(local_nid))
             .map(|h| h.pending_airlocks.len() + h.pending_oauth_consents.len())
+            .sum();
+        local + remote
+    }
+
+    pub(crate) fn total_mesh_active_task_count(&self) -> usize {
+        let local = self.registry.active_task_count();
+        let local_nid = self.config.cluster.node_id.as_str();
+        let online_peer_ids: HashSet<&str> = self
+            .cluster_snapshot
+            .peers
+            .iter()
+            .filter(|p| p.online)
+            .map(|p| p.node_id.as_str())
+            .collect();
+        let remote: usize = self
+            .cluster_snapshot
+            .peer_hub_snapshots
+            .iter()
+            .filter(|h| {
+                !h.hub_node_id.eq_ignore_ascii_case(local_nid)
+                    && online_peer_ids
+                        .iter()
+                        .any(|id| id.eq_ignore_ascii_case(&h.hub_node_id))
+            })
+            .map(|h| {
+                h.tracked_tasks
+                    .iter()
+                    .filter(|t| t.status == crate::tools::tasks::TaskStatus::Active)
+                    .count()
+            })
             .sum();
         local + remote
     }
@@ -3009,25 +3368,14 @@ impl WaldoGuiApp {
             } else {
                 self.start_server();
             }
-        } else {
-            let need_inbound = self.config.cluster.enabled
-                && (self.config.cluster.accept_workers
-                    || self.config.cluster.management_enabled
-                    || self
-                        .config
-                        .cluster
-                        .cluster_bind
-                        .as_deref()
-                        .is_some_and(|s| !s.trim().is_empty()));
-            if need_inbound {
-                if matches!(self.server_status, ServerStatus::Running { .. }) {
-                    self.restart_server();
-                } else if matches!(self.server_status, ServerStatus::Error(_)) {
-                    self.start_server();
-                }
-            } else {
-                self.stop_server();
+        } else if self.needs_http_listener() {
+            if matches!(self.server_status, ServerStatus::Running { .. }) {
+                self.restart_server();
+            } else if matches!(self.server_status, ServerStatus::Error(_)) {
+                self.start_server();
             }
+        } else {
+            self.stop_server();
         }
     }
 
@@ -3054,6 +3402,46 @@ impl WaldoGuiApp {
             oauth.set_security_posture(self.registry.security_mode(), self.dispatcher.tool_names());
         }
         self.refresh_cluster_snapshot();
+    }
+
+    pub(crate) fn set_task_tracking_mode(&mut self, mode: TaskTrackingMode) {
+        if self.config.tools.task_tracking == mode {
+            return;
+        }
+        self.config.tools.task_tracking = mode;
+        let _ = self.registry.reload_from_config(&self.config);
+        {
+            let _enter = self.runtime.as_ref().map(|rt| rt.enter());
+            self.cluster.reload_config(&self.config);
+        }
+        if let Some(ref oauth) = self.oauth {
+            oauth.set_security_posture(self.registry.security_mode(), self.dispatcher.tool_names());
+        }
+        let _ = self.persist_config();
+        self.show_toast(self.language.tr().toast_task_settings_updated);
+    }
+
+    pub(crate) fn toggle_recommend_multi_agent(&mut self) {
+        self.config.tools.recommend_multi_agent = !self.config.tools.recommend_multi_agent;
+        let _ = self.registry.reload_from_config(&self.config);
+        {
+            let _enter = self.runtime.as_ref().map(|rt| rt.enter());
+            self.cluster.reload_config(&self.config);
+        }
+        let _ = self.persist_config();
+        self.show_toast(self.language.tr().toast_task_settings_updated);
+    }
+
+    pub(crate) fn toggle_task_group_expanded(&mut self, task_key: &str) {
+        if !self.expanded_task_ids.remove(task_key) {
+            self.expanded_task_ids.insert(task_key.to_string());
+        }
+    }
+
+    pub(crate) fn clear_finished_tasks_from_gui(&mut self) {
+        let cleared = self.registry.clear_terminal_tasks();
+        let msg = self.language.fmt_tasks_cleared_toast(cleared);
+        self.show_toast(msg);
     }
 
     pub(crate) fn toggle_management_feature(&mut self) {
@@ -4287,22 +4675,43 @@ pub fn waldo_light_theme() -> Theme {
     WaldoTheme::Light.palette()
 }
 
+fn secondary_key_binding<A: gpui::Action>(
+    keystrokes: &str,
+    action: A,
+    context: Option<&str>,
+    cx: &App,
+) -> KeyBinding {
+    let context_predicate =
+        context.map(|ctx| gpui::KeyBindingContextPredicate::parse(ctx).unwrap().into());
+    KeyBinding::load(
+        keystrokes,
+        Box::new(action),
+        context_predicate,
+        false,
+        None,
+        cx,
+    )
+    .unwrap()
+}
+
 fn bind_waldo_global_keys(cx: &mut App, initial_theme: WaldoTheme) {
     perch_ui::init(cx, initial_theme);
-    cx.bind_keys([
-        KeyBinding::new("secondary-1", TabStatus, None),
-        KeyBinding::new("secondary-2", TabWorkspaces, None),
-        KeyBinding::new("secondary-3", TabNodes, None),
-        KeyBinding::new("secondary-4", TabLogs, None),
-        KeyBinding::new("secondary-5", TabOAuth, None),
-        KeyBinding::new("secondary-6", TabSettings, None),
-        KeyBinding::new("secondary-,", TabSettings, None),
-        KeyBinding::new("secondary-d", ToggleTheme, None),
-        KeyBinding::new("secondary-l", ToggleLanguage, None),
-        KeyBinding::new("secondary-k", CommandPalette, None),
+    let bindings = [
+        secondary_key_binding("secondary-1", TabStatus, None, cx),
+        secondary_key_binding("secondary-2", TabWorkspaces, None, cx),
+        secondary_key_binding("secondary-3", TabNodes, None, cx),
+        secondary_key_binding("secondary-4", TabTasks, None, cx),
+        secondary_key_binding("secondary-5", TabLogs, None, cx),
+        secondary_key_binding("secondary-6", TabOAuth, None, cx),
+        secondary_key_binding("secondary-7", TabSettings, None, cx),
+        secondary_key_binding("secondary-,", TabSettings, None, cx),
+        secondary_key_binding("secondary-d", ToggleTheme, None, cx),
+        secondary_key_binding("secondary-l", ToggleLanguage, None, cx),
+        secondary_key_binding("secondary-k", CommandPalette, None, cx),
         KeyBinding::new("tab", FocusNext, None),
         KeyBinding::new("shift-tab", FocusPrev, None),
-    ]);
+    ];
+    cx.bind_keys(bindings);
 }
 
 fn open_waldo_main_window(
@@ -4338,19 +4747,22 @@ fn open_waldo_main_window(
         ..Default::default()
     };
 
-    let handle = cx
-        .open_window(window_options, move |window, cx| {
-            // Lock base rem_size to 16px so perch-ui `ui_length` (Rems) aligns 1:1 with Waldo `px(...)` chrome.
-            window.set_rem_size(px(perch_ui::theme::BASE_REM_SIZE));
-            cx.new(|cx| WaldoGuiView::new(app, explicit_quit, tray_available, window, cx))
-        })
-        .context("Failed to open Waldo desktop window")?;
-    let _ = handle.update(cx, |_, window, _| {
+    let opening = cx.open_window(window_options, move |window, cx| {
+        // Lock base rem_size to 16px so perch-ui `ui_length` (Rems) aligns 1:1 with Waldo `px(...)` chrome.
+        window.set_rem_size(px(perch_ui::theme::BASE_REM_SIZE));
         #[cfg(target_os = "windows")]
         ensure_windows_window_visible(window);
         window.activate_window();
+        cx.new(|cx| WaldoGuiView::new(app, explicit_quit, tray_available, window, cx))
     });
     cx.activate(true);
+    cx.spawn(async move |cx| {
+        if let Err(err) = opening.await {
+            tracing::error!("Failed to open Waldo desktop window: {err:#}");
+            cx.update(|cx| cx.quit());
+        }
+    })
+    .detach();
     Ok(())
 }
 
@@ -4517,7 +4929,7 @@ pub fn run_gui(config: Config, config_path: Option<PathBuf>) -> Result<()> {
         let app_for_reopen = app.clone();
         let quit_for_reopen = explicit_quit.clone();
         let open_err_for_run = open_err.clone();
-        let gpui_app = Application::new().with_assets(waldo_assets());
+        let gpui_app = gpui_platform::application().with_assets(waldo_assets());
         gpui_app.on_reopen(move |cx| {
             if cx.windows().is_empty() && !quit_for_reopen.load(Ordering::SeqCst) {
                 let _ = open_waldo_main_window(
@@ -4570,7 +4982,7 @@ pub fn run_gui(config: Config, config_path: Option<PathBuf>) -> Result<()> {
                         {
                             let mut g = app_bg.lock().expect("app lock");
                             g.drain_events();
-                            let (t_show, t_quit) = g.poll_tray_commands();
+                            let (t_show, t_quit, _) = g.poll_tray_commands(false);
                             if t_show || g.take_pending_window_wakeup() {
                                 reopen = true;
                             }
@@ -4594,7 +5006,7 @@ pub fn run_gui(config: Config, config_path: Option<PathBuf>) -> Result<()> {
                         }
                         false
                     });
-                    if should_stop.unwrap_or(true) {
+                    if should_stop {
                         break;
                     }
                 }
@@ -4618,7 +5030,7 @@ pub fn run_gui(config: Config, config_path: Option<PathBuf>) -> Result<()> {
             let quit_for_run = explicit_quit.clone();
             let tray_state_for_run = tray_available_state.clone();
             let open_err_for_run = open_err.clone();
-            Application::new()
+            gpui_platform::application()
                 .with_assets(waldo_assets())
                 .run(move |cx: &mut App| {
                     let (tray_ok, initial_theme, initial_reduce_motion) = {
@@ -4659,7 +5071,7 @@ pub fn run_gui(config: Config, config_path: Option<PathBuf>) -> Result<()> {
                 {
                     let mut g = app.lock().expect("app lock");
                     g.drain_events();
-                    let (t_show, t_quit) = g.poll_tray_commands();
+                    let (t_show, t_quit, _) = g.poll_tray_commands(false);
                     if t_show || g.take_pending_window_wakeup() {
                         reopen = true;
                     }
@@ -4830,7 +5242,15 @@ fn is_relayed_hop_client_id(client_id: &str) -> bool {
 
 fn audit_action_target_fingerprint(entry: &AuditEntry) -> String {
     let args = &entry.arguments;
-    for key in ["path", "command", "pattern", "workspace", "target"] {
+    for key in [
+        "path",
+        "command",
+        "pattern",
+        "title",
+        "task_id",
+        "workspace",
+        "target",
+    ] {
         if let Some(val) = args.get(key).and_then(|v| v.as_str()) {
             return format!("{key}={}", val.trim());
         }
@@ -4917,6 +5337,41 @@ fn extract_log_target_with_alias(entry: &AuditEntry, node_alias: Option<&str>) -
     let args = &entry.arguments;
     let ws_prefix = format_audit_scope_prefix_with_alias(entry, node_alias);
 
+    if entry.tool == "start_task" {
+        let title = args
+            .get("title")
+            .and_then(|v| v.as_str())
+            .or(entry.task_title.as_deref())
+            .unwrap_or("task");
+        let sub_cnt = args
+            .get("subtasks")
+            .and_then(|v| v.as_array())
+            .map(Vec::len)
+            .unwrap_or(0);
+        if sub_cnt > 0 {
+            return format!(
+                "{ws_prefix}{} (+{sub_cnt} subtasks)",
+                truncate_chars(title, 52)
+            );
+        }
+        return format!("{ws_prefix}{}", truncate_chars(title, 64));
+    }
+    if entry.tool == "finish_task" {
+        let status = args
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("completed");
+        let title = entry
+            .task_title
+            .as_deref()
+            .or_else(|| args.get("summary").and_then(|v| v.as_str()))
+            .unwrap_or("");
+        if title.is_empty() {
+            return format!("{ws_prefix}{status}");
+        }
+        return format!("{ws_prefix}{status} · {}", truncate_chars(title, 56));
+    }
+
     if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
         return format!("{ws_prefix}$ {}", truncate_chars(cmd, 68));
     }
@@ -4927,9 +5382,10 @@ fn extract_log_target_with_alias(entry: &AuditEntry, node_alias: Option<&str>) -
         (Some(p), None) => p.to_string(),
         (None, Some(pat)) => format!("\"{pat}\""),
         (None, None) => {
-            let has_non_ws = args
-                .as_object()
-                .is_some_and(|m| m.keys().any(|k| k != "workspace" && k != "node"));
+            let has_non_ws = args.as_object().is_some_and(|m| {
+                m.keys()
+                    .any(|k| !matches!(k.as_str(), "workspace" | "node" | "task_id" | "taskId"))
+            });
             if !has_non_ws {
                 ".".to_string()
             } else {
@@ -4944,6 +5400,41 @@ fn extract_table_log_target_with_alias(entry: &AuditEntry, node_alias: Option<&s
     let args = &entry.arguments;
     let ws_prefix = format_audit_scope_prefix_with_alias(entry, node_alias);
 
+    if entry.tool == "start_task" {
+        let title = args
+            .get("title")
+            .and_then(|v| v.as_str())
+            .or(entry.task_title.as_deref())
+            .unwrap_or("task");
+        let sub_cnt = args
+            .get("subtasks")
+            .and_then(|v| v.as_array())
+            .map(Vec::len)
+            .unwrap_or(0);
+        if sub_cnt > 0 {
+            return format!(
+                "{ws_prefix}{} (+{sub_cnt} subtasks)",
+                truncate_chars(title, 48)
+            );
+        }
+        return format!("{ws_prefix}{}", truncate_chars(title, 60));
+    }
+    if entry.tool == "finish_task" {
+        let status = args
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("completed");
+        let summary = args
+            .get("summary")
+            .and_then(|v| v.as_str())
+            .or(entry.task_title.as_deref())
+            .unwrap_or("");
+        if summary.is_empty() {
+            return format!("{ws_prefix}{status}");
+        }
+        return format!("{ws_prefix}{status} · {}", truncate_chars(summary, 52));
+    }
+
     if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
         return format!("{ws_prefix}$ {}", truncate_chars(cmd, 68));
     }
@@ -4954,9 +5445,10 @@ fn extract_table_log_target_with_alias(entry: &AuditEntry, node_alias: Option<&s
         (Some(pat), None) => format!("\"{}\"", truncate_chars(pat, 48)),
         (None, Some(p)) => p.to_string(),
         (None, None) => {
-            let has_non_ws = args
-                .as_object()
-                .is_some_and(|m| m.keys().any(|k| k != "workspace" && k != "node"));
+            let has_non_ws = args.as_object().is_some_and(|m| {
+                m.keys()
+                    .any(|k| !matches!(k.as_str(), "workspace" | "node" | "task_id" | "taskId"))
+            });
             if !has_non_ws {
                 ".".to_string()
             } else {
@@ -5105,6 +5597,9 @@ mod tests {
             client_id: Some("waldo-gemini".to_string()),
             node_id: None,
             tunnel_rtt_ms: None,
+            task_id: None,
+            parent_task_id: None,
+            task_title: None,
             tool: "edit".to_string(),
             arguments: json!({
                 "path": "src/oauth.rs",
@@ -5123,6 +5618,9 @@ mod tests {
             client_id: Some("waldo-chatgpt".to_string()),
             node_id: None,
             tunnel_rtt_ms: None,
+            task_id: None,
+            parent_task_id: None,
+            task_title: None,
             tool: "read".to_string(),
             arguments: json!({ "path": ".env.production" }),
             status: "denied".to_string(),
@@ -5352,6 +5850,9 @@ mod tests {
             client_id: Some("waldo-gemini".to_string()),
             node_id: None,
             tunnel_rtt_ms: None,
+            task_id: None,
+            parent_task_id: None,
+            task_title: None,
             tool: "edit".to_string(),
             arguments: json!({ "path": "src/i18n.rs" }),
             status: "denied".to_string(),
@@ -5371,7 +5872,7 @@ mod tests {
             matches!(&app.server_status, ServerStatus::Error(msg) if msg.contains("Authentication"))
         );
         let en_log = app.inspected_log.as_ref().unwrap();
-        assert!(en_log.description.contains("Duration 5 ms"));
+        assert!(en_log.description.contains("5 ms"));
         assert!(
             en_log
                 .error_reason
@@ -5614,6 +6115,48 @@ mod tests {
         assert!(disk_after_swap.server.mcp_http_enabled);
         assert!(!disk_after_swap.server.mcp_stdio_enabled);
 
+        // Simulate active listener across HTTP, Stdio-only, Peer-only, and Paused postures
+        app.server_status = ServerStatus::Running {
+            started_at: Utc::now(),
+        };
+        assert_eq!(app.service_posture(), NodeServicePosture::HttpMcpRunning);
+        assert_eq!(
+            app.current_tray_menu_state().server_state,
+            TrayServerState::Running
+        );
+
+        // Both HTTP & Stdio MCP disabled while cluster service is running -> PeerNodeActive (NOT Paused!)
+        app.config.server.mcp_http_enabled = false;
+        app.config.server.mcp_stdio_enabled = false;
+        app.config.cluster.enabled = true;
+        app.config.cluster.accept_workers = true;
+        app.server_status = ServerStatus::Running {
+            started_at: Utc::now(),
+        };
+        assert!(app.needs_http_listener());
+        assert_eq!(app.service_posture(), NodeServicePosture::PeerNodeActive);
+        assert_eq!(
+            app.current_tray_menu_state().server_state,
+            TrayServerState::PeerActive
+        );
+
+        // Explicitly pausing the listener transitions cleanly to Paused while keeping needs_http_listener true
+        app.stop_server();
+        assert_eq!(app.service_posture(), NodeServicePosture::Paused);
+        assert!(app.needs_http_listener());
+        assert_eq!(
+            app.current_tray_menu_state().server_state,
+            TrayServerState::Paused
+        );
+
+        // Enabling Stdio MCP transitions to StdioReady
+        app.config.server.mcp_stdio_enabled = true;
+        assert_eq!(app.service_posture(), NodeServicePosture::StdioReady);
+        assert_eq!(
+            app.current_tray_menu_state().server_state,
+            TrayServerState::StdioReady
+        );
+
         app.shutdown_all();
     }
 
@@ -5756,6 +6299,9 @@ mod tests {
                 client_id: Some("claude-desktop".to_string()),
                 node_id: Some("223-bot".to_string()),
                 tunnel_rtt_ms: Some(42),
+                task_id: None,
+                parent_task_id: None,
+                task_title: None,
                 tool: "read".to_string(),
                 arguments: json!({ "workspace": "bot-work", "path": "Cargo.toml" }),
                 status: "ok".to_string(),
@@ -5769,6 +6315,9 @@ mod tests {
                 client_id: Some("claude-desktop".to_string()),
                 node_id: Some("local".to_string()),
                 tunnel_rtt_ms: None,
+                task_id: None,
+                parent_task_id: None,
+                task_title: None,
                 tool: "ls".to_string(),
                 arguments: json!({ "workspace": "perch-rs", "path": "." }),
                 status: "ok".to_string(),
@@ -5785,6 +6334,9 @@ mod tests {
                 client_id: Some("gemini-cloud".to_string()),
                 node_id: Some("223-bot".to_string()),
                 tunnel_rtt_ms: None,
+                task_id: None,
+                parent_task_id: None,
+                task_title: None,
                 tool: "bash".to_string(),
                 arguments: json!({ "workspace": "bot-work", "command": "cargo check" }),
                 status: "denied".to_string(),
@@ -5798,6 +6350,9 @@ mod tests {
                 client_id: Some("claude-desktop@gw:Laptop".to_string()),
                 node_id: Some("223-bot".to_string()),
                 tunnel_rtt_ms: None,
+                task_id: None,
+                parent_task_id: None,
+                task_title: None,
                 tool: "read".to_string(),
                 arguments: json!({ "workspace": "bot-work", "path": "Cargo.toml" }),
                 status: "ok".to_string(),
@@ -5812,6 +6367,9 @@ mod tests {
                 client_id: Some("claude-desktop@peer:Laptop".to_string()),
                 node_id: Some("223-bot".to_string()),
                 tunnel_rtt_ms: None,
+                task_id: None,
+                parent_task_id: None,
+                task_title: None,
                 tool: "read".to_string(),
                 arguments: json!({ "workspace": "bot-work", "path": "README.md" }),
                 status: "ok".to_string(),
@@ -5861,6 +6419,58 @@ mod tests {
         let modal = app.inspected_log.as_ref().expect("inspected log");
         assert!(modal.description.contains("223-bot"));
         assert!(modal.target.starts_with("[223-bot/bot-work] "));
+
+        // Stateless subagent calls (`session_id = None`, `task_id = Some(...)`) deduplicate across Gateway & Worker
+        let stateless_gw = AuditEntry {
+            timestamp: "2026-12-15T10:01:00Z".to_string(),
+            session_id: None,
+            client_id: Some("gemini-cloud".to_string()),
+            node_id: Some("223-bot".to_string()),
+            tunnel_rtt_ms: Some(38),
+            task_id: Some("tsk-sub01".to_string()),
+            parent_task_id: Some("tsk-root0".to_string()),
+            task_title: Some("Audit worker crate".to_string()),
+            tool: "grep".to_string(),
+            arguments: json!({ "workspace": "bot-work", "pattern": "tokio::spawn" }),
+            status: "ok".to_string(),
+            duration_ms: 45,
+            error: None,
+        };
+        let stateless_worker_shadow = AuditEntry {
+            timestamp: "2026-12-15T10:01:01Z".to_string(),
+            session_id: None,
+            client_id: Some("gemini-cloud@gw:Laptop".to_string()),
+            node_id: Some("223-bot".to_string()),
+            tunnel_rtt_ms: None,
+            task_id: Some("tsk-sub01".to_string()),
+            parent_task_id: Some("tsk-root0".to_string()),
+            task_title: Some("Audit worker crate".to_string()),
+            tool: "grep".to_string(),
+            arguments: json!({ "workspace": "bot-work", "pattern": "tokio::spawn" }),
+            status: "ok".to_string(),
+            duration_ms: 9,
+            error: None,
+        };
+        app.merge_cross_node_logs(
+            Some(vec![stateless_gw]),
+            vec![stateless_worker_shadow],
+            HashSet::new(),
+        );
+        assert_eq!(
+            app.logs.len(),
+            1,
+            "Stateless subagent call carrying task_id must deduplicate 1-to-1 across Gateway and Worker logs"
+        );
+        assert_eq!(
+            app.logs[0].task_badge.as_deref(),
+            Some("Audit worker crate")
+        );
+        app.inspect_log_entry(&app.logs[0].entry.clone());
+        let task_modal = app.inspected_log.as_ref().unwrap();
+        assert_eq!(
+            task_modal.task_lineage.as_deref(),
+            Some("Audit worker crate")
+        );
 
         app.shutdown_all();
     }

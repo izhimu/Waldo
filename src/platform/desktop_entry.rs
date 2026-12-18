@@ -19,8 +19,8 @@ const APP_ICON_SVG: &[u8] = include_bytes!("../../assets/logo.svg");
 const DESKTOP_ENTRY_TEMPLATE: &str = include_str!("../../packaging/linux/io.waldo.mcp.desktop");
 
 pub fn install() -> Result<()> {
-    let executable =
-        crate::platform::paths::executable_path().context("Unable to resolve Waldo executable path")?;
+    let executable = crate::platform::paths::executable_path()
+        .context("Unable to resolve Waldo executable path")?;
     let executable = executable
         .to_str()
         .context("Waldo executable path must be valid UTF-8")?;
@@ -133,7 +133,6 @@ fn install_file(path: &Path, contents: &[u8], mode: u32) -> Result<()> {
         .with_context(|| format!("Failed to persist {}", path.display()))?;
     Ok(())
 }
-
 
 use crate::platform::fs::clean_canonicalize;
 use crate::platform::paths::user_home_dir;

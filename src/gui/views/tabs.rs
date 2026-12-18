@@ -1,11 +1,11 @@
 //! Tab 2 (Workspaces), Tab 3 (Activity Logs), Tab 4 (Access & OAuth 2.1),
 //! Tab 5 (Settings & Software Updates), Audit Table/Row renderers, and all 8 Modals/Alert Dialogs.
 
-use crate::config::{SecurityMode, generate_random_secret};
+use crate::config::{SecurityMode, TaskTrackingMode, generate_random_secret};
 use crate::gui::assets::{IconName, svg_icon};
 use crate::gui::components::{
-    ButtonSize, ButtonVariant, SettingsWorkbenchFooter, ToggleBadgeTone, key_hint,
-    render_access_toggle_chip, render_alert_dialog_overlay, render_animated_progress_bar,
+    ButtonSize, ButtonVariant, SettingsWorkbenchFooter, ToggleBadgeTone, apply_stateful_corners,
+    key_hint, render_access_toggle_chip, render_alert_dialog_overlay, render_animated_progress_bar,
     render_hero_surface_with_glow, render_modal_overlay, render_pill_item,
     render_sliding_pill_group, render_status_dot, render_toggle_option_card, render_waldo_logo,
     settings_kv_row, settings_nav_item, settings_page_header, settings_section_card,
@@ -14,30 +14,59 @@ use crate::gui::components::{
 };
 use crate::gui::views::WaldoGuiView;
 use crate::gui::{
-    ActiveDialog, CachedLogItem, LogFilter, NavTab, NewClientForm, ServerStatus, SettingsTab,
-    SettingsThemeFilter, Theme, WaldoTheme, WorkspaceEditorForm, client_monogram_char,
+    ActiveDialog, AuditNodeScope, CachedLogItem, CloseAction, LogFilter, LogViewMode, NavTab,
+    NewClientForm, ServerStatus, SettingsTab, SettingsThemeFilter, TaskStatusFilter, Theme,
+    WaldoTheme, WorkspaceEditorForm, client_monogram_char, format_client_display_name,
     mod_shortcut_prefix, shorten_home_path, theme_color,
 };
 use crate::i18n::Language;
 use crate::oauth::OAuthService;
+use crate::tools::tasks::TaskStatus;
 use crate::update::{
     UpdateBadgeState, UpdatePhase, UpdateStatusNote, describe_download_progress, open_releases_page,
 };
 use chrono::{DateTime, Utc};
 use gpui::{
-    AnyElement, ClipboardItem, Context, Corners, ElementId, FontWeight, Pixels, TextAlign, div,
-    prelude::*, px,
+    AnyElement, ClipboardItem, Context, Corners, ElementId, FontWeight, MouseButton, Pixels,
+    SharedString, TextAlign, Window, div, prelude::*, px,
 };
 use perch_ui::{
     Color, ThemeDescriptor,
     motion::{
         DURATION_FAST, animated_enter, animated_presence_with_cx, ease_out_cubic,
-        env_reduce_motion, is_reduced, lerp_px, set_reduced,
+        env_reduce_motion, is_reduced, lerp_px, set_reduced, with_focus_visible,
     },
     ui_length,
 };
 use similar::ChangeTag;
 use std::time::Duration;
+
+#[derive(Clone, Debug)]
+pub(crate) enum WaldoPaletteAction {
+    SwitchTab(NavTab),
+    OpenSettings,
+    ToggleServer { is_running: bool },
+    CopyEndpoint,
+    SetSecurityMode(SecurityMode),
+    ToggleTheme,
+    ToggleLanguage,
+    CheckUpdates,
+    JumpWorkspace,
+    JumpNode(String),
+    JumpTask(String),
+    SearchLogs(String),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct WaldoPaletteEntry {
+    pub id: String,
+    pub label: String,
+    pub category: &'static str,
+    pub detail: String,
+    pub shortcut: Option<String>,
+    pub icon: IconName,
+    pub action: WaldoPaletteAction,
+}
 
 impl WaldoGuiView {
     // =========================================================================
@@ -97,7 +126,8 @@ impl WaldoGuiView {
                         g.open_dialog(ActiveDialog::WorkspaceEditor);
                     }
                     this.sync_inputs_from_app(wide, cx);
-                    this.ws_path_input.read(cx).focus(window);
+                    this.ws_path_input
+                        .update(cx, |inp, cx| inp.focus(window, cx));
                     cx.notify();
                 }),
             ));
@@ -295,17 +325,6 @@ impl WaldoGuiView {
                                                         )
                                                         .child(
                                                             div()
-                                                                .px(px(6.0))
-                                                                .py(px(1.0))
-                                                                .rounded(px(5.0))
-                                                                .bg(t.secondary)
-                                                                .font_family("monospace")
-                                                                .text_size(px(10.5))
-                                                                .text_color(t.muted.to_hsla())
-                                                                .child(format!("#{}", ws.id)),
-                                                        )
-                                                        .child(
-                                                            div()
                                                                 .px(px(7.0))
                                                                 .py(px(2.0))
                                                                 .gap(px(4.0))
@@ -406,7 +425,8 @@ impl WaldoGuiView {
                                                     g.open_dialog(ActiveDialog::WorkspaceEditor);
                                                 }
                                                 this.sync_inputs_from_app(wide, cx);
-                                                this.ws_path_input.read(cx).focus(window);
+                                                this.ws_path_input
+                                                    .update(cx, |inp, cx| inp.focus(window, cx));
                                                 cx.notify();
                                             }),
                                         ))
@@ -469,6 +489,1441 @@ impl WaldoGuiView {
     }
 
     // =========================================================================
+    // View 3A: Dedicated Task Management Center (Live Session Registry + Audit Tree)
+    // =========================================================================
+
+    pub(crate) fn render_tasks_view(
+        &mut self,
+        t: &Theme,
+        wide: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        struct ManagedTaskNode {
+            task_id: String,
+            parent_task_id: Option<String>,
+            title: String,
+            status_slug: String,
+            cascaded_finish: bool,
+            summary: Option<String>,
+            node_id: String,
+            node_alias: String,
+            workspace_alias: String,
+            read_only: bool,
+            client_label: Option<String>,
+            recent_touched_files: Vec<String>,
+            latest_clock: SharedString,
+            latest_utc: Option<DateTime<Utc>>,
+            calls: usize,
+            mutations: usize,
+            blocked: usize,
+            total_ms: u128,
+            first_seen_order: usize,
+            rows: Vec<(usize, std::sync::Arc<CachedLogItem>, String)>,
+            child_ids: Vec<String>,
+        }
+
+        let (
+            lang,
+            task_tracking_mode,
+            task_status_filter,
+            task_node_scope,
+            task_search_raw,
+            expanded_task_ids,
+            syncing_remote,
+            local_node_id,
+            local_node_alias,
+            peer_scopes,
+            remote_hub_snapshots,
+            live_tasks,
+            all_log_rows,
+        ) = {
+            let mut g = self.app.lock().expect("app lock");
+            g.maybe_auto_sync_remote_logs();
+            let live = g.registry.tasks_snapshot();
+            let rows: Vec<_> = g
+                .logs
+                .iter()
+                .enumerate()
+                .map(|(idx, item)| {
+                    let cl = g.resolve_log_client_label(item);
+                    (idx, std::sync::Arc::clone(item), cl)
+                })
+                .collect();
+
+            let mut peers: Vec<(String, String, bool)> = g
+                .cluster_snapshot
+                .peers
+                .iter()
+                .map(|p| (p.node_id.clone(), p.alias.clone(), p.online))
+                .collect();
+            for rec in &live {
+                if !rec.coordinate.node_id.eq_ignore_ascii_case("local")
+                    && !peers
+                        .iter()
+                        .any(|(nid, _, _)| nid.eq_ignore_ascii_case(&rec.coordinate.node_id))
+                {
+                    peers.push((
+                        rec.coordinate.node_id.clone(),
+                        rec.node_alias.clone(),
+                        false,
+                    ));
+                }
+            }
+            for hub in &g.cluster_snapshot.peer_hub_snapshots {
+                if !hub
+                    .hub_node_id
+                    .eq_ignore_ascii_case(&g.config.cluster.node_id)
+                    && !peers
+                        .iter()
+                        .any(|(nid, _, _)| nid.eq_ignore_ascii_case(&hub.hub_node_id))
+                {
+                    peers.push((hub.hub_node_id.clone(), hub.hub_alias.clone(), false));
+                }
+            }
+            for (_, item, _) in &rows {
+                if !item.effective_node_id.eq_ignore_ascii_case("local")
+                    && !peers
+                        .iter()
+                        .any(|(nid, _, _)| nid.eq_ignore_ascii_case(&item.effective_node_id))
+                {
+                    peers.push((
+                        item.effective_node_id.clone(),
+                        item.effective_node_id.clone(),
+                        false,
+                    ));
+                }
+            }
+
+            (
+                g.language,
+                g.config.tools.task_tracking,
+                g.task_status_filter,
+                g.task_node_scope.clone(),
+                g.task_search.trim().to_lowercase(),
+                g.expanded_task_ids.clone(),
+                g.remote_logs_syncing,
+                g.config.cluster.node_id.clone(),
+                g.config.cluster.node_alias.clone(),
+                peers,
+                g.cluster_snapshot.peer_hub_snapshots.clone(),
+                live,
+                rows,
+            )
+        };
+
+        let tr = lang.tr();
+        let peer_alias_lookup = |nid: &str| -> String {
+            if nid.eq_ignore_ascii_case("local") {
+                if local_node_alias.trim().is_empty() {
+                    tr.logs_scope_local_node.to_string()
+                } else {
+                    local_node_alias.trim().to_string()
+                }
+            } else {
+                peer_scopes
+                    .iter()
+                    .find(|(id, _, _)| id.eq_ignore_ascii_case(nid))
+                    .map(|(_, alias, _)| alias.clone())
+                    .unwrap_or_else(|| nid.to_string())
+            }
+        };
+
+        // 1. Merge local live TaskRegistry + real-time synced peer `tracked_tasks` + historical audit logs
+        let mut nodes: std::collections::HashMap<String, ManagedTaskNode> =
+            std::collections::HashMap::with_capacity(live_tasks.len() + 48);
+        let mut has_terminal_live_tasks = false;
+        let mut next_seed_order = 0usize;
+
+        for rec in &live_tasks {
+            if rec.status != TaskStatus::Active {
+                has_terminal_live_tasks = true;
+            }
+            let clock_str = rec
+                .last_active_wall_utc
+                .with_timezone(&chrono::Local)
+                .format("%H:%M:%S")
+                .to_string();
+            let client_lbl = rec
+                .client_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(format_client_display_name)
+                .or_else(|| {
+                    rec.session_id
+                        .as_deref()
+                        .is_some_and(|s| s == "stdio" || s.starts_with("stdio:"))
+                        .then(|| "Stdio".to_string())
+                });
+            nodes.insert(
+                rec.task_id.clone(),
+                ManagedTaskNode {
+                    task_id: rec.task_id.clone(),
+                    parent_task_id: rec.parent_task_id.clone(),
+                    title: rec.title.clone(),
+                    status_slug: rec.status.slug().to_string(),
+                    cascaded_finish: false,
+                    summary: rec.summary.clone(),
+                    node_id: rec.coordinate.node_id.clone(),
+                    node_alias: if rec.node_alias.trim().is_empty() {
+                        peer_alias_lookup(&rec.coordinate.node_id)
+                    } else {
+                        rec.node_alias.clone()
+                    },
+                    workspace_alias: rec.workspace_alias.clone(),
+                    read_only: rec.read_only,
+                    client_label: client_lbl,
+                    recent_touched_files: rec.recent_touched_files.clone(),
+                    latest_clock: SharedString::from(clock_str),
+                    latest_utc: Some(rec.last_active_wall_utc),
+                    calls: 0,
+                    mutations: 0,
+                    blocked: 0,
+                    total_ms: 0,
+                    first_seen_order: next_seed_order,
+                    rows: Vec::new(),
+                    child_ids: Vec::new(),
+                },
+            );
+            next_seed_order += 1;
+        }
+
+        // Merge real-time `ManagementStateSync` task DTOs pushed from online peer nodes
+        for hub in &remote_hub_snapshots {
+            if hub.hub_node_id.eq_ignore_ascii_case(&local_node_id) {
+                continue;
+            }
+            for dto in &hub.tracked_tasks {
+                if nodes.contains_key(&dto.task_id) {
+                    continue;
+                }
+                let eff_nid = if dto.target_node_id.eq_ignore_ascii_case(&local_node_id)
+                    || dto.target_node_id.eq_ignore_ascii_case("local")
+                {
+                    if dto.target_node_id.eq_ignore_ascii_case("local") {
+                        hub.hub_node_id.clone()
+                    } else {
+                        "local".to_string()
+                    }
+                } else if dto.target_node_id.trim().is_empty() {
+                    hub.hub_node_id.clone()
+                } else {
+                    dto.target_node_id.clone()
+                };
+                let eff_nalias = if !dto.target_node_alias.trim().is_empty() {
+                    dto.target_node_alias.clone()
+                } else if !hub.hub_alias.trim().is_empty()
+                    && eff_nid.eq_ignore_ascii_case(&hub.hub_node_id)
+                {
+                    hub.hub_alias.clone()
+                } else {
+                    peer_alias_lookup(&eff_nid)
+                };
+                let created_utc =
+                    chrono::DateTime::<Utc>::from_timestamp(dto.created_epoch_secs, 0);
+                let clock_str = created_utc
+                    .map(|dt| {
+                        dt.with_timezone(&chrono::Local)
+                            .format("%H:%M:%S")
+                            .to_string()
+                    })
+                    .unwrap_or_else(|| "--:--:--".to_string());
+                let client_lbl = dto
+                    .client_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(format_client_display_name);
+
+                nodes.insert(
+                    dto.task_id.clone(),
+                    ManagedTaskNode {
+                        task_id: dto.task_id.clone(),
+                        parent_task_id: dto.parent_task_id.clone(),
+                        title: dto.title.clone(),
+                        status_slug: dto.status.slug().to_string(),
+                        cascaded_finish: false,
+                        summary: dto.summary.clone(),
+                        node_id: eff_nid,
+                        node_alias: eff_nalias,
+                        workspace_alias: dto.workspace_alias.clone(),
+                        read_only: dto.read_only,
+                        client_label: client_lbl,
+                        recent_touched_files: Vec::new(),
+                        latest_clock: SharedString::from(clock_str),
+                        latest_utc: created_utc,
+                        calls: 0,
+                        mutations: 0,
+                        blocked: 0,
+                        total_ms: 0,
+                        first_seen_order: next_seed_order,
+                        rows: Vec::new(),
+                        child_ids: Vec::new(),
+                    },
+                );
+                next_seed_order += 1;
+            }
+        }
+
+        let mut order_offset = next_seed_order;
+        for (row_order, (log_idx, item, client_label)) in all_log_rows.iter().enumerate() {
+            let tid_opt = item
+                .entry
+                .task_id
+                .as_deref()
+                .or_else(|| item.entry.arguments.get("task_id").and_then(|v| v.as_str()))
+                .or_else(|| item.entry.arguments.get("taskId").and_then(|v| v.as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(tid) = tid_opt else {
+                continue;
+            };
+            order_offset = order_offset.max(next_seed_order);
+            let ws_arg = item
+                .entry
+                .arguments
+                .get("workspace")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|raw| {
+                    raw.rsplit_once('/')
+                        .map(|(_, w)| w.trim())
+                        .unwrap_or(raw)
+                        .to_string()
+                });
+            let ro_arg = item
+                .entry
+                .arguments
+                .get("read_only")
+                .or_else(|| item.entry.arguments.get("readOnly"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+            let node_entry = nodes
+                .entry(tid.to_string())
+                .or_insert_with(|| ManagedTaskNode {
+                    task_id: tid.to_string(),
+                    parent_task_id: item.entry.parent_task_id.clone(),
+                    title: item
+                        .entry
+                        .task_title
+                        .clone()
+                        .unwrap_or_else(|| tid.to_string()),
+                    status_slug: "active".to_string(),
+                    cascaded_finish: false,
+                    summary: None,
+                    node_id: item.effective_node_id.clone(),
+                    node_alias: peer_alias_lookup(&item.effective_node_id),
+                    workspace_alias: ws_arg.clone().unwrap_or_default(),
+                    read_only: ro_arg,
+                    client_label: Some(client_label.clone()),
+                    recent_touched_files: Vec::new(),
+                    latest_clock: item.clock_time.clone(),
+                    latest_utc: item.parsed_utc,
+                    calls: 0,
+                    mutations: 0,
+                    blocked: 0,
+                    total_ms: 0,
+                    first_seen_order: order_offset + row_order,
+                    rows: Vec::new(),
+                    child_ids: Vec::new(),
+                });
+
+            if node_entry.parent_task_id.is_none() && item.entry.parent_task_id.is_some() {
+                node_entry.parent_task_id = item.entry.parent_task_id.clone();
+            }
+            if (node_entry.title == node_entry.task_id || node_entry.title.is_empty())
+                && let Some(ref title) = item.entry.task_title
+                && !title.trim().is_empty()
+            {
+                node_entry.title = title.clone();
+            }
+            if node_entry.workspace_alias.is_empty()
+                && let Some(ws_name) = ws_arg
+            {
+                node_entry.workspace_alias = ws_name;
+            }
+            if node_entry.client_label.is_none() && !client_label.is_empty() {
+                node_entry.client_label = Some(client_label.clone());
+            }
+            if ro_arg && !node_entry.read_only {
+                node_entry.read_only = true;
+            }
+            if let Some(ts) = item.parsed_utc
+                && node_entry.latest_utc.is_none_or(|cur| ts > cur)
+            {
+                node_entry.latest_utc = Some(ts);
+                node_entry.latest_clock = item.clock_time.clone();
+            }
+            if item.is_mutation
+                && let Some(path_str) = item
+                    .entry
+                    .arguments
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                && !node_entry
+                    .recent_touched_files
+                    .iter()
+                    .any(|p| p == path_str)
+                && node_entry.recent_touched_files.len() < 8
+            {
+                node_entry.recent_touched_files.push(path_str.to_string());
+            }
+
+            if item.entry.tool == "finish_task" && !item.is_blocked {
+                let st = item
+                    .entry
+                    .arguments
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("completed")
+                    .to_ascii_lowercase();
+                if node_entry.status_slug == "active" {
+                    node_entry.status_slug = st;
+                }
+                if item
+                    .entry
+                    .arguments
+                    .get("cascade")
+                    .and_then(|v| v.as_bool())
+                    == Some(true)
+                {
+                    node_entry.cascaded_finish = true;
+                }
+                if node_entry.summary.is_none()
+                    && let Some(sum) = item.entry.arguments.get("summary").and_then(|v| v.as_str())
+                    && !sum.trim().is_empty()
+                {
+                    node_entry.summary = Some(sum.trim().to_string());
+                }
+            }
+
+            node_entry.calls += 1;
+            if item.is_mutation {
+                node_entry.mutations += 1;
+            }
+            if item.is_blocked {
+                node_entry.blocked += 1;
+            }
+            node_entry.total_ms = node_entry.total_ms.saturating_add(item.entry.duration_ms);
+            node_entry
+                .rows
+                .push((*log_idx, std::sync::Arc::clone(item), client_label.clone()));
+
+            // Pre-seed batch `spawned_subtasks` from historical `start_task` logs when evicted from memory
+            if item.entry.tool == "start_task"
+                && !item.is_blocked
+                && let Some(spawned) = item
+                    .entry
+                    .arguments
+                    .get("spawned_subtasks")
+                    .and_then(|v| v.as_array())
+            {
+                let parent_id_owned = tid.to_string();
+                let parent_clock = item.clock_time.clone();
+                let parent_utc = item.parsed_utc;
+                let parent_nid = item.effective_node_id.clone();
+                let parent_nalias = peer_alias_lookup(&parent_nid);
+                let parent_ws = node_entry.workspace_alias.clone();
+                let parent_client = node_entry.client_label.clone();
+
+                for sub_val in spawned {
+                    let Some(sub_tid) = sub_val
+                        .get("task_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let sub_title = sub_val
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(sub_tid);
+                    let sub_entry =
+                        nodes
+                            .entry(sub_tid.to_string())
+                            .or_insert_with(|| ManagedTaskNode {
+                                task_id: sub_tid.to_string(),
+                                parent_task_id: Some(parent_id_owned.clone()),
+                                title: sub_title.to_string(),
+                                status_slug: "active".to_string(),
+                                cascaded_finish: false,
+                                summary: None,
+                                node_id: parent_nid.clone(),
+                                node_alias: parent_nalias.clone(),
+                                workspace_alias: parent_ws.clone(),
+                                read_only: false,
+                                client_label: parent_client.clone(),
+                                recent_touched_files: Vec::new(),
+                                latest_clock: parent_clock.clone(),
+                                latest_utc: parent_utc,
+                                calls: 0,
+                                mutations: 0,
+                                blocked: 0,
+                                total_ms: 0,
+                                first_seen_order: order_offset + row_order,
+                                rows: Vec::new(),
+                                child_ids: Vec::new(),
+                            });
+                    if sub_entry.parent_task_id.is_none() {
+                        sub_entry.parent_task_id = Some(parent_id_owned.clone());
+                    }
+                    if sub_entry.title == sub_entry.task_id {
+                        sub_entry.title = sub_title.to_string();
+                    }
+                }
+            }
+        }
+
+        // For live tasks whose rows might have been rotated out of logs, preserve `rec.call_count` floor
+        for rec in &live_tasks {
+            if let Some(n) = nodes.get_mut(&rec.task_id) {
+                n.calls = n.calls.max(rec.call_count as usize);
+            }
+        }
+
+        // 2. Link parent <-> child hierarchy and propagate `finish_task(cascade: true)` transitively
+        struct ChildLinkSeed {
+            cid: String,
+            pid: String,
+            order_idx: usize,
+            clock: SharedString,
+            utc_opt: Option<DateTime<Utc>>,
+            nid: String,
+            nalias: String,
+        }
+
+        let child_links: Vec<ChildLinkSeed> = nodes
+            .values()
+            .filter_map(|n| {
+                n.parent_task_id.as_ref().map(|pid| ChildLinkSeed {
+                    cid: n.task_id.clone(),
+                    pid: pid.clone(),
+                    order_idx: n.first_seen_order,
+                    clock: n.latest_clock.clone(),
+                    utc_opt: n.latest_utc,
+                    nid: n.node_id.clone(),
+                    nalias: n.node_alias.clone(),
+                })
+            })
+            .collect();
+
+        for link in child_links {
+            if link.cid == link.pid {
+                continue;
+            }
+            let parent = nodes
+                .entry(link.pid.clone())
+                .or_insert_with(|| ManagedTaskNode {
+                    task_id: link.pid.clone(),
+                    parent_task_id: None,
+                    title: link.pid.clone(),
+                    status_slug: "active".to_string(),
+                    cascaded_finish: false,
+                    summary: None,
+                    node_id: link.nid,
+                    node_alias: link.nalias,
+                    workspace_alias: String::new(),
+                    read_only: false,
+                    client_label: None,
+                    recent_touched_files: Vec::new(),
+                    latest_clock: link.clock,
+                    latest_utc: link.utc_opt,
+                    calls: 0,
+                    mutations: 0,
+                    blocked: 0,
+                    total_ms: 0,
+                    first_seen_order: link.order_idx,
+                    rows: Vec::new(),
+                    child_ids: Vec::new(),
+                });
+            if link.order_idx < parent.first_seen_order {
+                parent.first_seen_order = link.order_idx;
+            }
+            if !parent.child_ids.contains(&link.cid) {
+                parent.child_ids.push(link.cid);
+            }
+        }
+
+        let mut cascade_queue: std::collections::VecDeque<(String, String)> = nodes
+            .values()
+            .filter(|n| n.cascaded_finish && n.status_slug != "active")
+            .map(|n| (n.task_id.clone(), n.status_slug.clone()))
+            .collect();
+        let mut cascade_visited: std::collections::HashSet<String> =
+            cascade_queue.iter().map(|(id, _)| id.clone()).collect();
+        while let Some((cur_id, inherited_status)) = cascade_queue.pop_front() {
+            let children = nodes
+                .get(&cur_id)
+                .map(|n| n.child_ids.clone())
+                .unwrap_or_default();
+            for cid in children {
+                if let Some(child) = nodes.get_mut(&cid) {
+                    let next_status = if child.status_slug == "active" {
+                        child.status_slug = inherited_status.clone();
+                        inherited_status.clone()
+                    } else {
+                        child.status_slug.clone()
+                    };
+                    if cascade_visited.insert(cid.clone()) {
+                        cascade_queue.push_back((cid, next_status));
+                    }
+                }
+            }
+        }
+
+        // 3. Filter matching tasks (and retain ancestors/descendants of matched tasks so tree lineage stays coherent)
+        let matches_predicates = |n: &ManagedTaskNode| -> bool {
+            if !task_node_scope.matches(&n.node_id) {
+                return false;
+            }
+            let status_ok = match task_status_filter {
+                TaskStatusFilter::All => true,
+                TaskStatusFilter::Active => n.status_slug == "active",
+                TaskStatusFilter::Completed => n.status_slug == "completed",
+                TaskStatusFilter::Issues => matches!(
+                    n.status_slug.as_str(),
+                    "failed" | "cancelled" | "canceled" | "expired"
+                ),
+            };
+            if !status_ok {
+                return false;
+            }
+            if task_search_raw.is_empty() {
+                return true;
+            }
+            n.task_id.to_lowercase().contains(&task_search_raw)
+                || n.title.to_lowercase().contains(&task_search_raw)
+                || n.workspace_alias.to_lowercase().contains(&task_search_raw)
+                || n.node_alias.to_lowercase().contains(&task_search_raw)
+                || n.client_label
+                    .as_deref()
+                    .is_some_and(|c| c.to_lowercase().contains(&task_search_raw))
+                || n.summary
+                    .as_deref()
+                    .is_some_and(|s| s.to_lowercase().contains(&task_search_raw))
+                || n.recent_touched_files
+                    .iter()
+                    .any(|f| f.to_lowercase().contains(&task_search_raw))
+        };
+
+        let direct_matches: std::collections::HashSet<String> = nodes
+            .values()
+            .filter(|n| matches_predicates(n))
+            .map(|n| n.task_id.clone())
+            .collect();
+
+        let mut visible_ids = direct_matches.clone();
+        // Pull ancestors of matching subtasks so tree context is preserved
+        for mid in &direct_matches {
+            let mut cur_parent = nodes.get(mid).and_then(|n| n.parent_task_id.clone());
+            let mut hops = 0usize;
+            while let Some(pid) = cur_parent {
+                if hops > 16 || !nodes.contains_key(&pid) {
+                    break;
+                }
+                visible_ids.insert(pid.clone());
+                cur_parent = nodes.get(&pid).and_then(|p| p.parent_task_id.clone());
+                hops += 1;
+            }
+        }
+        // When searching by parent title/ID (with status filter All), include its children too
+        if !task_search_raw.is_empty() && task_status_filter == TaskStatusFilter::All {
+            let mut desc_queue: std::collections::VecDeque<String> =
+                direct_matches.iter().cloned().collect();
+            while let Some(cur) = desc_queue.pop_front() {
+                if let Some(n) = nodes.get(&cur) {
+                    for cid in &n.child_ids {
+                        if visible_ids.insert(cid.clone()) {
+                            desc_queue.push_back(cid.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        let first_seen_map: std::collections::HashMap<String, usize> = nodes
+            .iter()
+            .map(|(k, n)| (k.clone(), n.first_seen_order))
+            .collect();
+        let latest_utc_map: std::collections::HashMap<String, Option<DateTime<Utc>>> = nodes
+            .iter()
+            .map(|(k, n)| (k.clone(), n.latest_utc))
+            .collect();
+        for n in nodes.values_mut() {
+            n.child_ids.sort_by(|a, b| {
+                let ua = latest_utc_map.get(a).copied().flatten();
+                let ub = latest_utc_map.get(b).copied().flatten();
+                ub.cmp(&ua).then_with(|| {
+                    first_seen_map
+                        .get(a)
+                        .copied()
+                        .unwrap_or(usize::MAX)
+                        .cmp(&first_seen_map.get(b).copied().unwrap_or(usize::MAX))
+                })
+            });
+        }
+
+        let mut root_ids: Vec<String> = visible_ids
+            .iter()
+            .filter(|id| {
+                nodes.get(*id).is_some_and(|n| {
+                    n.parent_task_id
+                        .as_ref()
+                        .is_none_or(|pid| pid == &n.task_id || !visible_ids.contains(pid))
+                })
+            })
+            .cloned()
+            .collect();
+        root_ids.sort_by(|a, b| {
+            let aa = nodes.get(a).is_some_and(|n| n.status_slug == "active");
+            let ab = nodes.get(b).is_some_and(|n| n.status_slug == "active");
+            ab.cmp(&aa)
+                .then_with(|| {
+                    let ua = nodes.get(a).and_then(|x| x.latest_utc);
+                    let ub = nodes.get(b).and_then(|x| x.latest_utc);
+                    ub.cmp(&ua)
+                })
+                .then_with(|| {
+                    first_seen_map
+                        .get(a)
+                        .copied()
+                        .unwrap_or(usize::MAX)
+                        .cmp(&first_seen_map.get(b).copied().unwrap_or(usize::MAX))
+                })
+        });
+
+        // 4. Toolbar: Search + Status Filter Pills + Expand/Collapse + Clear Finished + Refresh
+        let radius = if wide { 15.0 } else { 18.0 };
+        let status_filter_idx = match task_status_filter {
+            TaskStatusFilter::All => 0,
+            TaskStatusFilter::Active => 1,
+            TaskStatusFilter::Completed => 2,
+            TaskStatusFilter::Issues => 3,
+        };
+        let status_filter_pills = [
+            ("tsk_flt_all", tr.tasks_filter_all, TaskStatusFilter::All),
+            (
+                "tsk_flt_act",
+                tr.tasks_filter_active,
+                TaskStatusFilter::Active,
+            ),
+            (
+                "tsk_flt_done",
+                tr.tasks_filter_completed,
+                TaskStatusFilter::Completed,
+            ),
+            (
+                "tsk_flt_err",
+                tr.tasks_filter_issues,
+                TaskStatusFilter::Issues,
+            ),
+        ]
+        .into_iter()
+        .map(|(id, label, flt)| {
+            render_pill_item(
+                t,
+                id,
+                label,
+                task_status_filter == flt,
+                None,
+                9.0,
+                6.0,
+                12.0,
+                cx.listener(move |this, _, _, cx| {
+                    this.app.lock().expect("app lock").task_status_filter = flt;
+                    cx.notify();
+                }),
+            )
+        })
+        .collect();
+        let status_pills_track = render_sliding_pill_group(
+            t,
+            "tasks_status_filter_slot",
+            status_filter_idx,
+            status_filter_pills,
+        );
+
+        let all_visible_vec: Vec<String> = visible_ids.iter().cloned().collect();
+        let all_expanded = !all_visible_vec.is_empty()
+            && all_visible_vec
+                .iter()
+                .all(|id| expanded_task_ids.contains(id));
+        let toolbar_btn_size = if wide {
+            ButtonSize::Normal
+        } else {
+            ButtonSize::Small
+        };
+        let expand_toggle_btn = (!all_visible_vec.is_empty()).then(|| {
+            let ids_for_click = all_visible_vec.clone();
+            waldo_button(
+                "tasks-expand-toggle-btn",
+                t,
+                if all_expanded {
+                    tr.tasks_btn_collapse_all
+                } else {
+                    tr.tasks_btn_expand_all
+                },
+                ButtonVariant::Outline,
+                toolbar_btn_size,
+                Some(if all_expanded {
+                    IconName::CollapseAll
+                } else {
+                    IconName::ExpandAll
+                }),
+                false,
+                false,
+                None,
+                cx.listener(move |this, _, _, cx| {
+                    let mut g = this.app.lock().expect("app lock");
+                    if all_expanded {
+                        for id in &ids_for_click {
+                            g.expanded_task_ids.remove(id);
+                        }
+                    } else {
+                        for id in &ids_for_click {
+                            g.expanded_task_ids.insert(id.clone());
+                        }
+                    }
+                    drop(g);
+                    cx.notify();
+                }),
+            )
+        });
+
+        let clear_finished_btn = has_terminal_live_tasks.then(|| {
+            waldo_button(
+                "tasks-clear-finished-btn",
+                t,
+                tr.tasks_btn_clear_finished,
+                ButtonVariant::Outline,
+                toolbar_btn_size,
+                Some(IconName::Trash),
+                false,
+                false,
+                None,
+                cx.listener(|this, _, _, cx| {
+                    this.app
+                        .lock()
+                        .expect("app lock")
+                        .clear_finished_tasks_from_gui();
+                    cx.notify();
+                }),
+            )
+        });
+
+        let refresh_btn = waldo_button_with_spinner(
+            "tasks-refresh-btn",
+            t,
+            tr.btn_refresh,
+            ButtonVariant::Outline,
+            toolbar_btn_size,
+            Some(IconName::Refresh),
+            syncing_remote,
+            false,
+            syncing_remote,
+            syncing_remote.then(|| tr.logs_syncing_remote_badge.into()),
+            cx.listener(|this, _, _, cx| {
+                let mut g = this.app.lock().expect("app lock");
+                let lang = g.language;
+                match g.request_log_reload() {
+                    Some(count) => g.show_toast(lang.fmt_synced_logs_toast(count)),
+                    None => g.show_toast(lang.tr().toast_syncing_logs),
+                }
+                drop(g);
+                cx.notify();
+            }),
+        );
+
+        let toolbar: AnyElement = if wide {
+            div()
+                .w_full()
+                .gap(px(10.0))
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(self.task_search_input.clone()),
+                )
+                .child(div().w(px(272.0)).flex_none().child(status_pills_track))
+                .when_some(expand_toggle_btn, |row, btn| row.child(btn))
+                .when_some(clear_finished_btn, |row, btn| row.child(btn))
+                .child(refresh_btn)
+                .into_any_element()
+        } else {
+            div()
+                .w_full()
+                .gap(px(10.0))
+                .flex()
+                .flex_col()
+                .child(self.task_search_input.clone())
+                .child(status_pills_track)
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .when_some(expand_toggle_btn, |row, btn| row.child(btn))
+                        .when_some(clear_finished_btn, |row, btn| row.child(btn))
+                        .child(refresh_btn),
+                )
+                .into_any_element()
+        };
+
+        let node_scope_bar: Option<AnyElement> = (!peer_scopes.is_empty()).then(|| {
+            let local_chip_label = if local_node_alias.trim().is_empty() {
+                tr.logs_scope_local_node.to_string()
+            } else {
+                format!("{} ({})", tr.logs_scope_local_node, local_node_alias.trim())
+            };
+            let mk_scope_chip = |chip_id: ElementId,
+                                 label: String,
+                                 active: bool,
+                                 online_dot: Option<bool>,
+                                 target_scope: AuditNodeScope,
+                                 cx: &mut Context<Self>|
+             -> AnyElement {
+                let bg = if active { t.selection } else { t.panel };
+                let bd = if active { t.accent } else { t.border };
+                let fg = if active { t.accent } else { t.muted };
+                div()
+                    .id(chip_id)
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(8.0))
+                    .bg(bg)
+                    .border_1()
+                    .border_color(bd.to_hsla())
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let mut g = this.app.lock().expect("app lock");
+                        g.task_node_scope = target_scope.clone();
+                        if !matches!(g.task_node_scope, AuditNodeScope::Local) {
+                            g.maybe_auto_sync_remote_logs();
+                        }
+                        drop(g);
+                        cx.notify();
+                    }))
+                    .when_some(online_dot, |row, is_online| {
+                        row.child(render_status_dot(
+                            if is_online { t.success } else { t.muted },
+                            None,
+                            is_online,
+                        ))
+                    })
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(fg.to_hsla())
+                            .child(label),
+                    )
+                    .into_any_element()
+            };
+
+            let mut chips: Vec<AnyElement> = Vec::with_capacity(peer_scopes.len() + 2);
+            chips.push(mk_scope_chip(
+                "tasks-node-scope-all".into(),
+                tr.logs_scope_all_nodes.to_string(),
+                task_node_scope == AuditNodeScope::All,
+                None,
+                AuditNodeScope::All,
+                cx,
+            ));
+            chips.push(mk_scope_chip(
+                "tasks-node-scope-local".into(),
+                local_chip_label,
+                task_node_scope == AuditNodeScope::Local,
+                Some(true),
+                AuditNodeScope::Local,
+                cx,
+            ));
+            for (idx, (p_nid, p_alias, p_online)) in peer_scopes.into_iter().enumerate() {
+                let is_active = matches!(
+                    &task_node_scope,
+                    AuditNodeScope::Peer(cur) if cur.eq_ignore_ascii_case(&p_nid)
+                );
+                chips.push(mk_scope_chip(
+                    ("tasks-node-scope-peer", idx).into(),
+                    p_alias,
+                    is_active,
+                    Some(p_online),
+                    AuditNodeScope::Peer(p_nid),
+                    cx,
+                ));
+            }
+
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(7.0))
+                .children(chips)
+                .into_any_element()
+        });
+
+        // 7. Clean minimal empty state (1-line message, matching Activity Logs) or Disabled CTA
+        if visible_ids.is_empty() {
+            let show_disabled_cta = !task_tracking_mode.is_enabled() && nodes.is_empty();
+            let is_filtered = !task_search_raw.is_empty()
+                || task_status_filter != TaskStatusFilter::All
+                || task_node_scope != AuditNodeScope::All;
+            let empty_card = if show_disabled_cta {
+                surface_card(
+                    t,
+                    radius,
+                    t.border,
+                    div()
+                        .w_full()
+                        .py(px(40.0))
+                        .px(px(28.0))
+                        .gap(px(8.0))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text.to_hsla())
+                                .child(tr.tasks_disabled_title),
+                        )
+                        .child(
+                            div()
+                                .max_w(px(420.0))
+                                .text_align(TextAlign::Center)
+                                .text_size(px(12.5))
+                                .text_color(t.muted.to_hsla())
+                                .child(tr.tasks_disabled_sub),
+                        )
+                        .child(div().pt(px(4.0)).child(waldo_button(
+                            "tasks-enable-optional-cta",
+                            t,
+                            tr.tasks_btn_enable_optional,
+                            ButtonVariant::Primary,
+                            ButtonSize::Small,
+                            Some(IconName::Check),
+                            false,
+                            false,
+                            None,
+                            cx.listener(|this, _, _, cx| {
+                                this.app
+                                    .lock()
+                                    .expect("app lock")
+                                    .set_task_tracking_mode(TaskTrackingMode::Optional);
+                                cx.notify();
+                            }),
+                        ))),
+                )
+            } else {
+                let empty_text = if is_filtered {
+                    tr.tasks_empty_sub
+                } else {
+                    tr.tasks_empty_title
+                };
+                surface_card(
+                    t,
+                    radius,
+                    t.border,
+                    div()
+                        .w_full()
+                        .py(px(40.0))
+                        .px(px(20.0))
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .text_color(t.muted.to_hsla())
+                                .child(empty_text),
+                        ),
+                )
+            };
+
+            return div()
+                .w_full()
+                .gap(px(14.0))
+                .flex()
+                .flex_col()
+                .child(toolbar)
+                .when_some(node_scope_bar, |col, bar| col.child(bar))
+                .child(empty_card);
+        }
+
+        // 8. Iterative DFS plan across `visible_ids` with cycle safety
+        let mut rendered_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::with_capacity(visible_ids.len());
+        let mut render_plan: Vec<(String, usize, bool, bool)> =
+            Vec::with_capacity(visible_ids.len());
+
+        let mut fallback_ids: Vec<String> = visible_ids.iter().cloned().collect();
+        fallback_ids.sort_by_key(|id| first_seen_map.get(id).copied().unwrap_or(usize::MAX));
+        let mut seed_queue: Vec<(String, bool)> = root_ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (id.clone(), i == 0))
+            .collect();
+        for fid in fallback_ids {
+            seed_queue.push((fid, false));
+        }
+
+        for (seed_id, is_first_root) in seed_queue {
+            if rendered_ids.contains(&seed_id) || !visible_ids.contains(&seed_id) {
+                continue;
+            }
+            let add_top_divider = !render_plan.is_empty();
+            let mut first_emitted = false;
+            let mut stack: Vec<(String, usize, bool)> = vec![(seed_id, 0usize, is_first_root)];
+            while let Some((cur_id, depth, on_first_spine)) = stack.pop() {
+                if !visible_ids.contains(&cur_id) || !rendered_ids.insert(cur_id.clone()) {
+                    continue;
+                }
+                let Some(cur_node) = nodes.get(&cur_id) else {
+                    continue;
+                };
+                let divider = !first_emitted && add_top_divider;
+                first_emitted = true;
+                let visible_children: Vec<&String> = cur_node
+                    .child_ids
+                    .iter()
+                    .filter(|cid| visible_ids.contains(*cid))
+                    .collect();
+                let auto_expand = on_first_spine && visible_children.is_empty();
+                render_plan.push((cur_id, depth, auto_expand, divider));
+                for (child_idx, cid) in visible_children.into_iter().enumerate().rev() {
+                    if !rendered_ids.contains(cid) {
+                        stack.push((cid.clone(), depth + 1, on_first_spine && child_idx == 0));
+                    }
+                }
+            }
+        }
+
+        let mut task_rows_elements: Vec<AnyElement> = Vec::with_capacity(render_plan.len() * 2 + 2);
+        for (id, depth, auto_expand, divider) in render_plan {
+            let Some(cur_node) = nodes.get(&id) else {
+                continue;
+            };
+            if divider {
+                task_rows_elements.push(
+                    div()
+                        .w_full()
+                        .px(px(22.0))
+                        .child(div().w_full().h(px(1.0)).bg(t.border))
+                        .into_any_element(),
+                );
+            }
+
+            let indent_px = (depth.min(4) as f32) * 22.0;
+            let is_expanded = if expanded_task_ids.is_empty() {
+                auto_expand
+            } else {
+                expanded_task_ids.contains(&cur_node.task_id)
+            };
+            let (status_label, status_fg, status_bg) = match cur_node.status_slug.as_str() {
+                "completed" => (tr.task_status_completed, t.success, t.success.alpha(0.14)),
+                "failed" => (tr.task_status_failed, t.danger, t.danger.alpha(0.14)),
+                "cancelled" | "canceled" => {
+                    (tr.task_status_cancelled, t.warning, t.warning.alpha(0.14))
+                }
+                "expired" => (tr.task_status_expired, t.muted, t.border.alpha(0.45)),
+                _ => (tr.task_status_active, t.accent, t.accent.alpha(0.14)),
+            };
+
+            let scope_label = match (
+                cur_node.node_alias.trim().is_empty(),
+                cur_node.workspace_alias.trim().is_empty(),
+            ) {
+                (false, false) => format!("{}/{}", cur_node.node_alias, cur_node.workspace_alias),
+                (false, true) => cur_node.node_alias.clone(),
+                (true, false) => cur_node.workspace_alias.clone(),
+                (true, true) => String::new(),
+            };
+            let stats_str = lang.fmt_task_group_stats(
+                cur_node.calls,
+                cur_node.mutations,
+                cur_node.blocked,
+                cur_node.total_ms,
+            );
+            let child_count = cur_node.child_ids.len();
+            let hover_bg = theme_color(
+                t,
+                Color::hex(0x09090b).alpha(0.03),
+                Color::hex(0xffffff).alpha(0.035),
+            );
+            let chevron = if is_expanded { "▾" } else { "▸" };
+            let tid_for_expand = cur_node.task_id.clone();
+
+            let mut meta_parts: Vec<String> = Vec::with_capacity(3);
+            if !scope_label.is_empty() {
+                meta_parts.push(scope_label);
+            }
+            if let Some(ref cl) = cur_node.client_label
+                && !cl.is_empty()
+            {
+                meta_parts.push(cl.clone());
+            }
+            meta_parts.push(stats_str);
+            let meta_line = meta_parts.join(" · ");
+
+            let header_row = div()
+                .id(SharedString::from(format!(
+                    "managed-task-hdr-{}",
+                    cur_node.task_id
+                )))
+                .w_full()
+                .pl(px(20.0 + indent_px))
+                .pr(px(20.0))
+                .py(px(12.0))
+                .gap(px(10.0))
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.app
+                        .lock()
+                        .expect("app lock")
+                        .toggle_task_group_expanded(&tid_for_expand);
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .w(px(14.0))
+                        .flex_none()
+                        .text_size(px(12.0))
+                        .text_color(t.muted.to_hsla())
+                        .child(chevron),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(8.0))
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text.to_hsla())
+                                .truncate()
+                                .child(cur_node.title.clone()),
+                        )
+                        .when(child_count > 0, |row| {
+                            row.child(
+                                div()
+                                    .px(px(6.5))
+                                    .py(px(1.5))
+                                    .rounded(px(6.0))
+                                    .bg(t.panel)
+                                    .border_1()
+                                    .border_color(t.border.to_hsla())
+                                    .text_size(px(11.0))
+                                    .text_color(t.muted.to_hsla())
+                                    .flex_none()
+                                    .child(lang.fmt_task_subtasks_badge(child_count)),
+                            )
+                        })
+                        .when(cur_node.read_only, |row| {
+                            row.child(
+                                div()
+                                    .px(px(6.5))
+                                    .py(px(1.5))
+                                    .rounded(px(6.0))
+                                    .bg(t.warning.alpha(0.13))
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.warning.to_hsla())
+                                    .flex_none()
+                                    .child(tr.tasks_badge_readonly),
+                            )
+                        }),
+                )
+                .when(wide, |row| {
+                    row.child(
+                        div()
+                            .max_w(px(320.0))
+                            .flex_none()
+                            .text_size(px(12.0))
+                            .text_color(t.muted.to_hsla())
+                            .truncate()
+                            .child(meta_line.clone()),
+                    )
+                })
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded(px(999.0))
+                        .bg(status_bg)
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(status_fg.to_hsla())
+                        .flex_none()
+                        .child(status_label),
+                )
+                .child(
+                    div()
+                        .w(px(68.0))
+                        .flex_none()
+                        .text_align(TextAlign::Right)
+                        .font_family("monospace")
+                        .text_size(px(12.0))
+                        .text_color(t.muted.to_hsla())
+                        .child(cur_node.latest_clock.clone()),
+                );
+
+            let mut block = div().w_full().flex().flex_col().child(header_row);
+            if !wide {
+                block = block.child(
+                    div()
+                        .w_full()
+                        .pl(px(44.0 + indent_px))
+                        .pr(px(20.0))
+                        .pb(px(8.0))
+                        .text_size(px(12.0))
+                        .text_color(t.muted.to_hsla())
+                        .child(meta_line),
+                );
+            }
+
+            if let Some(ref sum) = cur_node.summary {
+                block = block.child(
+                    div()
+                        .w_full()
+                        .pl(px(44.0 + indent_px))
+                        .pr(px(22.0))
+                        .pb(px(8.0))
+                        .text_size(px(12.0))
+                        .text_color(t.muted.to_hsla())
+                        .child(sum.clone()),
+                );
+            }
+
+            if is_expanded && !cur_node.recent_touched_files.is_empty() {
+                let file_chips: Vec<AnyElement> = cur_node
+                    .recent_touched_files
+                    .iter()
+                    .take(6)
+                    .map(|fp| {
+                        div()
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(5.0))
+                            .bg(t.panel)
+                            .border_1()
+                            .border_color(t.border.to_hsla())
+                            .font_family("monospace")
+                            .text_size(px(11.0))
+                            .text_color(t.text.alpha(0.88).to_hsla())
+                            .child(fp.clone())
+                            .into_any_element()
+                    })
+                    .collect();
+
+                block = block.child(
+                    div()
+                        .w_full()
+                        .pl(px(44.0 + indent_px))
+                        .pr(px(22.0))
+                        .pb(px(10.0))
+                        .gap(px(6.0))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(t.muted.to_hsla())
+                                .child(format!("{}:", tr.tasks_touched_files_label)),
+                        )
+                        .children(file_chips),
+                );
+            }
+
+            if is_expanded && !cur_node.rows.is_empty() {
+                let row_bg = theme_color(
+                    t,
+                    Color::hex(0x09090b).alpha(0.018),
+                    Color::hex(0xffffff).alpha(0.02),
+                );
+                block = block.child(
+                    div()
+                        .w_full()
+                        .pl(px(18.0 + indent_px))
+                        .bg(row_bg)
+                        .flex()
+                        .flex_col()
+                        .children(cur_node.rows.iter().map(|(log_idx, item, client_label)| {
+                            if wide {
+                                self.render_audit_table_row_with_task_badge(
+                                    t,
+                                    ("managed-task-call", *log_idx),
+                                    item,
+                                    client_label,
+                                    lang,
+                                    None,
+                                    false,
+                                    cx,
+                                )
+                            } else {
+                                self.render_compact_activity_row_with_task_badge(
+                                    t,
+                                    ("managed-task-call-compact", *log_idx),
+                                    item,
+                                    Utc::now(),
+                                    lang,
+                                    false,
+                                    cx,
+                                )
+                            }
+                        })),
+                );
+            }
+
+            task_rows_elements.push(block.into_any_element());
+        }
+
+        let tasks_card = surface_card(
+            t,
+            radius,
+            t.border,
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .children(task_rows_elements),
+        );
+
+        div()
+            .w_full()
+            .gap(px(14.0))
+            .flex()
+            .flex_col()
+            .child(toolbar)
+            .when_some(node_scope_bar, |col, bar| col.child(bar))
+            .child(tasks_card)
+    }
+
+    // =========================================================================
     // View 3: Activity Logs — Adaptive 5-Column Table (Wide) / Badge Stream (Compact)
     // =========================================================================
 
@@ -483,6 +1938,8 @@ impl WaldoGuiView {
             total,
             blocked,
             log_filter,
+            log_view_mode,
+            expanded_task_ids,
             log_node_scope,
             syncing_remote,
             local_node_alias,
@@ -558,6 +2015,8 @@ impl WaldoGuiView {
                 scoped_total,
                 scoped_blocked,
                 g.log_filter,
+                g.log_view_mode,
+                g.expanded_task_ids.clone(),
                 g.log_node_scope.clone(),
                 g.remote_logs_syncing,
                 g.config.cluster.node_alias.clone(),
@@ -570,15 +2029,12 @@ impl WaldoGuiView {
         let tr = lang.tr();
         let now_utc = Utc::now();
 
+        let view_mode_pills = self.render_log_view_mode_pills(t, log_view_mode, lang, cx);
         let filter_pills = self.render_log_filter_pills(t, log_filter, lang, cx);
         let refresh_btn = waldo_button_with_spinner(
             "logs-refresh-btn",
             t,
-            if syncing_remote {
-                tr.logs_syncing_remote_badge
-            } else {
-                tr.btn_refresh
-            },
+            tr.btn_refresh,
             ButtonVariant::Outline,
             if wide {
                 ButtonSize::Normal
@@ -589,7 +2045,7 @@ impl WaldoGuiView {
             syncing_remote,
             false,
             syncing_remote,
-            None,
+            syncing_remote.then(|| tr.logs_syncing_remote_badge.into()),
             cx.listener(|this, _, _, cx| {
                 let mut g = this.app.lock().expect("app lock");
                 let lang = g.language;
@@ -714,7 +2170,8 @@ impl WaldoGuiView {
                         .min_w_0()
                         .child(self.log_search_input.clone()),
                 )
-                .child(div().w(px(260.0)).flex_none().child(filter_pills))
+                .child(div().w(px(144.0)).flex_none().child(view_mode_pills))
+                .child(div().w(px(248.0)).flex_none().child(filter_pills))
                 .child(refresh_btn)
                 .into_any_element()
         } else {
@@ -752,9 +2209,36 @@ impl WaldoGuiView {
                         .child(refresh_btn),
                 )
                 .child(self.log_search_input.clone())
-                .child(filter_pills)
+                .child(
+                    div()
+                        .w_full()
+                        .gap(px(8.0))
+                        .flex()
+                        .items_center()
+                        .child(div().w(px(136.0)).flex_none().child(view_mode_pills))
+                        .child(div().flex_1().min_w_0().child(filter_pills)),
+                )
                 .into_any_element()
         };
+
+        if log_view_mode == LogViewMode::Tasks {
+            let tasks_card = self.render_audit_tasks_tree_card(
+                t,
+                &visible_rows,
+                &expanded_task_ids,
+                lang,
+                wide,
+                cx,
+            );
+            return div()
+                .w_full()
+                .gap(px(14.0))
+                .flex()
+                .flex_col()
+                .child(toolbar)
+                .when_some(node_scope_bar, |col, bar| col.child(bar))
+                .child(tasks_card);
+        }
 
         let table_body: AnyElement = if visible_rows.is_empty() {
             div()
@@ -840,6 +2324,628 @@ impl WaldoGuiView {
                     .when(wide, |d| d.child(self.render_audit_table_header(t, lang)))
                     .child(table_body),
             ))
+    }
+
+    fn render_log_view_mode_pills(
+        &self,
+        t: &Theme,
+        current: LogViewMode,
+        lang: Language,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let tr = lang.tr();
+        let mode_idx = match current {
+            LogViewMode::Stream => 0,
+            LogViewMode::Tasks => 1,
+        };
+        let items = [
+            ("log_view_stream", tr.logs_view_stream, LogViewMode::Stream),
+            ("log_view_tasks", tr.logs_view_tasks, LogViewMode::Tasks),
+        ]
+        .into_iter()
+        .map(|(id, label, vm)| {
+            render_pill_item(
+                t,
+                id,
+                label,
+                current == vm,
+                None,
+                10.0,
+                6.0,
+                12.5,
+                cx.listener(move |this, _, _, cx| {
+                    this.app.lock().expect("app lock").log_view_mode = vm;
+                    cx.notify();
+                }),
+            )
+        })
+        .collect();
+        render_sliding_pill_group(t, "log_view_mode_slot", mode_idx, items)
+    }
+
+    fn render_audit_tasks_tree_card(
+        &self,
+        t: &Theme,
+        visible_rows: &[(usize, std::sync::Arc<CachedLogItem>, String)],
+        expanded_task_ids: &std::collections::HashSet<String>,
+        lang: Language,
+        wide: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        struct TaskBucket {
+            task_id: String,
+            parent_task_id: Option<String>,
+            title: String,
+            status_slug: String,
+            cascaded_finish: bool,
+            summary: Option<String>,
+            latest_clock: SharedString,
+            calls: usize,
+            mutations: usize,
+            blocked: usize,
+            total_ms: u128,
+            first_seen_order: usize,
+            rows: Vec<(usize, std::sync::Arc<CachedLogItem>, String)>,
+            child_ids: Vec<String>,
+        }
+
+        let tr = lang.tr();
+        let mut buckets: std::collections::HashMap<String, TaskBucket> =
+            std::collections::HashMap::new();
+        let mut untracked_rows: Vec<(usize, std::sync::Arc<CachedLogItem>, String)> = Vec::new();
+
+        for (order_idx, (log_idx, item, client_label)) in visible_rows.iter().enumerate() {
+            let tid_opt = item
+                .entry
+                .task_id
+                .as_deref()
+                .or_else(|| item.entry.arguments.get("task_id").and_then(|v| v.as_str()))
+                .or_else(|| item.entry.arguments.get("taskId").and_then(|v| v.as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let Some(tid) = tid_opt else {
+                untracked_rows.push((*log_idx, std::sync::Arc::clone(item), client_label.clone()));
+                continue;
+            };
+
+            let bucket = buckets
+                .entry(tid.to_string())
+                .or_insert_with(|| TaskBucket {
+                    task_id: tid.to_string(),
+                    parent_task_id: item.entry.parent_task_id.clone(),
+                    title: item
+                        .entry
+                        .task_title
+                        .clone()
+                        .unwrap_or_else(|| tid.to_string()),
+                    status_slug: "active".to_string(),
+                    cascaded_finish: false,
+                    summary: None,
+                    latest_clock: item.clock_time.clone(),
+                    calls: 0,
+                    mutations: 0,
+                    blocked: 0,
+                    total_ms: 0,
+                    first_seen_order: order_idx,
+                    rows: Vec::new(),
+                    child_ids: Vec::new(),
+                });
+
+            if bucket.parent_task_id.is_none() && item.entry.parent_task_id.is_some() {
+                bucket.parent_task_id = item.entry.parent_task_id.clone();
+            }
+            if (bucket.title == bucket.task_id || bucket.title.is_empty())
+                && let Some(ref title) = item.entry.task_title
+                && !title.trim().is_empty()
+            {
+                bucket.title = title.clone();
+            }
+            if item.entry.tool == "finish_task"
+                && !item.is_blocked
+                && bucket.status_slug == "active"
+            {
+                let st = item
+                    .entry
+                    .arguments
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("completed");
+                bucket.status_slug = st.to_ascii_lowercase();
+                if item
+                    .entry
+                    .arguments
+                    .get("cascade")
+                    .and_then(|v| v.as_bool())
+                    == Some(true)
+                {
+                    bucket.cascaded_finish = true;
+                }
+                if bucket.summary.is_none()
+                    && let Some(sum) = item.entry.arguments.get("summary").and_then(|v| v.as_str())
+                    && !sum.trim().is_empty()
+                {
+                    bucket.summary = Some(sum.trim().to_string());
+                }
+            }
+
+            bucket.calls += 1;
+            if item.is_mutation {
+                bucket.mutations += 1;
+            }
+            if item.is_blocked {
+                bucket.blocked += 1;
+            }
+            bucket.total_ms = bucket.total_ms.saturating_add(item.entry.duration_ms);
+            bucket
+                .rows
+                .push((*log_idx, std::sync::Arc::clone(item), client_label.clone()));
+
+            // Pre-seed batch `spawned_subtasks` emitted by `start_task` so dispatched subagent subtasks
+            // appear immediately under their parent task even before their first tool call arrives.
+            if item.entry.tool == "start_task"
+                && !item.is_blocked
+                && let Some(spawned) = item
+                    .entry
+                    .arguments
+                    .get("spawned_subtasks")
+                    .and_then(|v| v.as_array())
+            {
+                let parent_id_owned = tid.to_string();
+                let parent_clock = item.clock_time.clone();
+                for sub_val in spawned {
+                    let Some(sub_tid) = sub_val
+                        .get("task_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let sub_title = sub_val
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(sub_tid);
+                    let sub_bucket =
+                        buckets
+                            .entry(sub_tid.to_string())
+                            .or_insert_with(|| TaskBucket {
+                                task_id: sub_tid.to_string(),
+                                parent_task_id: Some(parent_id_owned.clone()),
+                                title: sub_title.to_string(),
+                                status_slug: "active".to_string(),
+                                cascaded_finish: false,
+                                summary: None,
+                                latest_clock: parent_clock.clone(),
+                                calls: 0,
+                                mutations: 0,
+                                blocked: 0,
+                                total_ms: 0,
+                                first_seen_order: order_idx,
+                                rows: Vec::new(),
+                                child_ids: Vec::new(),
+                            });
+                    if sub_bucket.parent_task_id.is_none() {
+                        sub_bucket.parent_task_id = Some(parent_id_owned.clone());
+                    }
+                    if sub_bucket.title == sub_bucket.task_id {
+                        sub_bucket.title = sub_title.to_string();
+                    }
+                }
+            }
+        }
+
+        if buckets.is_empty() {
+            return surface_card(
+                t,
+                if wide { 15.0 } else { 20.0 },
+                t.border,
+                div()
+                    .w_full()
+                    .py(px(40.0))
+                    .px(px(24.0))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(t.muted.to_hsla())
+                            .child(tr.logs_tasks_empty),
+                    ),
+            )
+            .into_any_element();
+        }
+
+        // Link child subtasks to parent tasks when parent exists in `buckets`; synthesize placeholder parent if only children exist in current filter window.
+        let child_to_parent: Vec<(String, String, usize, SharedString)> = buckets
+            .values()
+            .filter_map(|b| {
+                b.parent_task_id.as_ref().map(|pid| {
+                    (
+                        b.task_id.clone(),
+                        pid.clone(),
+                        b.first_seen_order,
+                        b.latest_clock.clone(),
+                    )
+                })
+            })
+            .collect();
+
+        for (cid, pid, order_idx, clock) in child_to_parent {
+            if cid == pid {
+                continue;
+            }
+            let parent = buckets.entry(pid.clone()).or_insert_with(|| TaskBucket {
+                task_id: pid.clone(),
+                parent_task_id: None,
+                title: pid.clone(),
+                status_slug: "active".to_string(),
+                cascaded_finish: false,
+                summary: None,
+                latest_clock: clock,
+                calls: 0,
+                mutations: 0,
+                blocked: 0,
+                total_ms: 0,
+                first_seen_order: order_idx,
+                rows: Vec::new(),
+                child_ids: Vec::new(),
+            });
+            if order_idx < parent.first_seen_order {
+                parent.first_seen_order = order_idx;
+            }
+            parent.child_ids.push(cid);
+        }
+
+        // Propagate terminal status transitively to all still-active descendants when an ancestor ran `finish_task(cascade: true)`
+        let mut cascade_queue: std::collections::VecDeque<(String, String)> = buckets
+            .values()
+            .filter(|b| b.cascaded_finish && b.status_slug != "active")
+            .map(|b| (b.task_id.clone(), b.status_slug.clone()))
+            .collect();
+        let mut cascade_visited: std::collections::HashSet<String> =
+            cascade_queue.iter().map(|(id, _)| id.clone()).collect();
+        while let Some((cur_id, inherited_status)) = cascade_queue.pop_front() {
+            let children = buckets
+                .get(&cur_id)
+                .map(|b| b.child_ids.clone())
+                .unwrap_or_default();
+            for cid in children {
+                if let Some(child) = buckets.get_mut(&cid) {
+                    let next_status = if child.status_slug == "active" {
+                        child.status_slug = inherited_status.clone();
+                        inherited_status.clone()
+                    } else {
+                        child.status_slug.clone()
+                    };
+                    if cascade_visited.insert(cid.clone()) {
+                        cascade_queue.push_back((cid, next_status));
+                    }
+                }
+            }
+        }
+
+        let first_seen_map: std::collections::HashMap<String, usize> = buckets
+            .iter()
+            .map(|(k, c)| (k.clone(), c.first_seen_order))
+            .collect();
+        for b in buckets.values_mut() {
+            b.child_ids
+                .sort_by_key(|cid| first_seen_map.get(cid).copied().unwrap_or(usize::MAX));
+        }
+
+        let mut root_ids: Vec<String> = buckets
+            .values()
+            .filter(|b| {
+                b.parent_task_id
+                    .as_ref()
+                    .is_none_or(|pid| pid == &b.task_id || !buckets.contains_key(pid))
+            })
+            .map(|b| b.task_id.clone())
+            .collect();
+        root_ids.sort_by_key(|id| {
+            buckets
+                .get(id)
+                .map(|b| b.first_seen_order)
+                .unwrap_or(usize::MAX)
+        });
+
+        let render_bucket_block = |bucket: &TaskBucket,
+                                   indent_px: f32,
+                                   auto_expand_default: bool,
+                                   cx: &mut Context<Self>|
+         -> AnyElement {
+            let key = bucket.task_id.clone();
+            let is_expanded = if expanded_task_ids.is_empty() {
+                auto_expand_default
+            } else {
+                expanded_task_ids.contains(&key)
+            };
+            let (status_label, status_fg, status_bg) = match bucket.status_slug.as_str() {
+                "completed" => (tr.task_status_completed, t.success, t.success.alpha(0.14)),
+                "failed" => (tr.task_status_failed, t.danger, t.danger.alpha(0.14)),
+                "cancelled" | "canceled" => {
+                    (tr.task_status_cancelled, t.warning, t.warning.alpha(0.14))
+                }
+                _ => (tr.task_status_active, t.accent, t.accent.alpha(0.14)),
+            };
+            let stats_str = lang.fmt_task_group_stats(
+                bucket.calls,
+                bucket.mutations,
+                bucket.blocked,
+                bucket.total_ms,
+            );
+            let hover_bg = theme_color(
+                t,
+                Color::hex(0x09090b).alpha(0.03),
+                Color::hex(0xffffff).alpha(0.035),
+            );
+            let chevron = if is_expanded { "▾" } else { "▸" };
+            let key_for_click = key.clone();
+
+            let header = div()
+                .id(SharedString::from(format!("task-grp-hdr-{key}")))
+                .w_full()
+                .pl(px(20.0 + indent_px))
+                .pr(px(22.0))
+                .py(px(11.0))
+                .gap(px(10.0))
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.app
+                        .lock()
+                        .expect("app lock")
+                        .toggle_task_group_expanded(&key_for_click);
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .w(px(14.0))
+                        .flex_none()
+                        .text_size(px(12.0))
+                        .text_color(t.muted.to_hsla())
+                        .child(chevron),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text.to_hsla())
+                        .truncate()
+                        .child(bucket.title.clone()),
+                )
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded(px(999.0))
+                        .bg(status_bg)
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(status_fg.to_hsla())
+                        .flex_none()
+                        .child(status_label),
+                )
+                .when(wide, |row| {
+                    row.child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(t.muted.to_hsla())
+                            .flex_none()
+                            .child(stats_str),
+                    )
+                })
+                .child(
+                    div()
+                        .w(px(74.0))
+                        .flex_none()
+                        .text_align(TextAlign::Right)
+                        .font_family("monospace")
+                        .text_size(px(12.0))
+                        .text_color(t.muted.to_hsla())
+                        .child(bucket.latest_clock.clone()),
+                );
+
+            let mut block = div().w_full().flex().flex_col().child(header);
+            if let Some(ref sum) = bucket.summary {
+                block = block.child(
+                    div()
+                        .w_full()
+                        .pl(px(44.0 + indent_px))
+                        .pr(px(22.0))
+                        .pb(px(8.0))
+                        .text_size(px(12.0))
+                        .text_color(t.muted.to_hsla())
+                        .child(sum.clone()),
+                );
+            }
+            if is_expanded && !bucket.rows.is_empty() {
+                let row_bg = theme_color(
+                    t,
+                    Color::hex(0x09090b).alpha(0.018),
+                    Color::hex(0xffffff).alpha(0.02),
+                );
+                block = block.child(
+                    div()
+                        .w_full()
+                        .pl(px(18.0 + indent_px))
+                        .bg(row_bg)
+                        .flex()
+                        .flex_col()
+                        .children(bucket.rows.iter().map(|(log_idx, item, client_label)| {
+                            self.render_audit_table_row_with_task_badge(
+                                t,
+                                ("task-tree-call", *log_idx),
+                                item,
+                                client_label,
+                                lang,
+                                None,
+                                false,
+                                cx,
+                            )
+                        })),
+                );
+            }
+            block.into_any_element()
+        };
+
+        // Iterative depth-first tree plan supporting arbitrary subtask nesting depth with cycle protection
+        let mut rendered_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::with_capacity(buckets.len());
+        let mut render_plan: Vec<(String, usize, bool, bool)> = Vec::with_capacity(buckets.len());
+
+        let mut all_ids_ordered: Vec<String> = buckets.keys().cloned().collect();
+        all_ids_ordered.sort_by_key(|id| first_seen_map.get(id).copied().unwrap_or(usize::MAX));
+        let mut seed_queue: Vec<(String, bool)> = root_ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (id.clone(), i == 0))
+            .collect();
+        for fallback_id in all_ids_ordered {
+            seed_queue.push((fallback_id, false));
+        }
+
+        for (seed_id, is_first_root) in seed_queue {
+            if rendered_ids.contains(&seed_id) {
+                continue;
+            }
+            let add_top_divider = !render_plan.is_empty();
+            let mut first_emitted = false;
+            let mut stack: Vec<(String, usize, bool)> = vec![(seed_id, 0usize, is_first_root)];
+            while let Some((cur_id, depth, on_first_spine)) = stack.pop() {
+                if !rendered_ids.insert(cur_id.clone()) {
+                    continue;
+                }
+                let Some(cur_bucket) = buckets.get(&cur_id) else {
+                    continue;
+                };
+                let divider = !first_emitted && add_top_divider;
+                first_emitted = true;
+                let auto_expand = on_first_spine && cur_bucket.child_ids.is_empty();
+                render_plan.push((cur_id, depth, auto_expand, divider));
+                for (child_idx, cid) in cur_bucket.child_ids.iter().enumerate().rev() {
+                    if !rendered_ids.contains(cid) {
+                        stack.push((cid.clone(), depth + 1, on_first_spine && child_idx == 0));
+                    }
+                }
+            }
+        }
+
+        let mut group_elements: Vec<AnyElement> = Vec::with_capacity(render_plan.len() * 2 + 2);
+        for (id, depth, auto_expand, divider) in render_plan {
+            let Some(cur_bucket) = buckets.get(&id) else {
+                continue;
+            };
+            if divider {
+                group_elements.push(
+                    div()
+                        .w_full()
+                        .px(px(22.0))
+                        .child(div().w_full().h(px(1.0)).bg(t.border))
+                        .into_any_element(),
+                );
+            }
+            let indent = (depth.min(4) as f32) * 20.0;
+            group_elements.push(render_bucket_block(cur_bucket, indent, auto_expand, cx));
+        }
+
+        if !untracked_rows.is_empty() {
+            let untrk_key = "__untracked__";
+            let is_exp = expanded_task_ids.contains(untrk_key);
+            let untrk_chevron = if is_exp { "▾" } else { "▸" };
+            let untrk_stats = lang.fmt_task_group_stats(
+                untracked_rows.len(),
+                untracked_rows
+                    .iter()
+                    .filter(|(_, i, _)| i.is_mutation)
+                    .count(),
+                untracked_rows
+                    .iter()
+                    .filter(|(_, i, _)| i.is_blocked)
+                    .count(),
+                untracked_rows
+                    .iter()
+                    .map(|(_, i, _)| i.entry.duration_ms)
+                    .sum(),
+            );
+            group_elements.push(
+                div()
+                    .w_full()
+                    .px(px(22.0))
+                    .child(div().w_full().h(px(1.0)).bg(t.border))
+                    .into_any_element(),
+            );
+            group_elements.push(
+                div()
+                    .id("task-grp-untracked")
+                    .w_full()
+                    .px(px(20.0))
+                    .py(px(11.0))
+                    .gap(px(10.0))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.app
+                            .lock()
+                            .expect("app lock")
+                            .toggle_task_group_expanded("__untracked__");
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .w(px(14.0))
+                            .flex_none()
+                            .text_size(px(12.0))
+                            .text_color(t.muted.to_hsla())
+                            .child(untrk_chevron),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.muted.to_hsla())
+                            .child(tr.logs_untracked_group_title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(t.muted.to_hsla())
+                            .child(untrk_stats),
+                    )
+                    .into_any_element(),
+            );
+            if is_exp {
+                for (log_idx, item, client_label) in &untracked_rows {
+                    group_elements.push(self.render_audit_table_row(
+                        t,
+                        ("task-untrk-call", *log_idx),
+                        item,
+                        client_label,
+                        lang,
+                        None,
+                        cx,
+                    ));
+                }
+            }
+        }
+
+        surface_card(
+            t,
+            if wide { 15.0 } else { 20.0 },
+            t.border,
+            div().w_full().flex().flex_col().children(group_elements),
+        )
+        .into_any_element()
     }
 
     fn render_log_filter_pills(
@@ -957,6 +3063,30 @@ impl WaldoGuiView {
         bottom_radius: Option<f32>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.render_audit_table_row_with_task_badge(
+            t,
+            id,
+            item,
+            client_label,
+            lang,
+            bottom_radius,
+            true,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_audit_table_row_with_task_badge(
+        &self,
+        t: &Theme,
+        id: impl Into<ElementId>,
+        item: &std::sync::Arc<CachedLogItem>,
+        client_label: &str,
+        lang: Language,
+        bottom_radius: Option<f32>,
+        show_task_badge: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let tr = lang.tr();
         let item_for_click = std::sync::Arc::clone(item);
         let hover_bg = theme_color(
@@ -1019,11 +3149,38 @@ impl WaldoGuiView {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .font_family("monospace")
-                    .text_size(px(12.5))
-                    .text_color(t.text.to_hsla())
-                    .truncate()
-                    .child(item.table_target.clone()),
+                    .gap(px(8.0))
+                    .flex()
+                    .items_center()
+                    .when_some(
+                        item.task_badge.clone().filter(|_| show_task_badge),
+                        |row, badge| {
+                            row.child(
+                                div()
+                                    .max_w(px(140.0))
+                                    .px(px(6.5))
+                                    .py(px(1.5))
+                                    .rounded(px(5.0))
+                                    .bg(t.selection)
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.accent.to_hsla())
+                                    .flex_none()
+                                    .truncate()
+                                    .child(badge),
+                            )
+                        },
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family("monospace")
+                            .text_size(px(12.5))
+                            .text_color(t.text.to_hsla())
+                            .truncate()
+                            .child(item.table_target.clone()),
+                    ),
             )
             .child(
                 div()
@@ -1064,6 +3221,20 @@ impl WaldoGuiView {
         item: &std::sync::Arc<CachedLogItem>,
         now_utc: DateTime<Utc>,
         lang: Language,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.render_compact_activity_row_with_task_badge(t, id, item, now_utc, lang, true, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_compact_activity_row_with_task_badge(
+        &self,
+        t: &Theme,
+        id: impl Into<ElementId>,
+        item: &std::sync::Arc<CachedLogItem>,
+        now_utc: DateTime<Utc>,
+        lang: Language,
+        show_task_badge: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tr = lang.tr();
@@ -1158,10 +3329,35 @@ impl WaldoGuiView {
                             .flex_col()
                             .child(
                                 div()
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.text.to_hsla())
-                                    .child(row_title),
+                                    .gap(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.text.to_hsla())
+                                            .child(row_title),
+                                    )
+                                    .when_some(
+                                        item.task_badge.clone().filter(|_| show_task_badge),
+                                        |row, badge| {
+                                            row.child(
+                                                div()
+                                                    .max_w(px(120.0))
+                                                    .px(px(5.5))
+                                                    .py(px(1.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(t.selection)
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(t.accent.to_hsla())
+                                                    .flex_none()
+                                                    .truncate()
+                                                    .child(badge),
+                                            )
+                                        },
+                                    ),
                             )
                             .child(
                                 div()
@@ -1296,7 +3492,8 @@ impl WaldoGuiView {
                                     g.open_dialog(ActiveDialog::OAuthNewClient);
                                 }
                                 this.sync_inputs_from_app(wide, cx);
-                                this.new_client_cid_input.read(cx).focus(window);
+                                this.new_client_cid_input
+                                    .update(cx, |inp, cx| inp.focus(window, cx));
                                 cx.notify();
                             }),
                         ))
@@ -1326,7 +3523,8 @@ impl WaldoGuiView {
                                 g.open_dialog(ActiveDialog::OAuthNewClient);
                             }
                             this.sync_inputs_from_app(wide, cx);
-                            this.new_client_cid_input.read(cx).focus(window);
+                            this.new_client_cid_input
+                                .update(cx, |inp, cx| inp.focus(window, cx));
                             cx.notify();
                         }),
                     ))
@@ -2144,6 +4342,7 @@ impl WaldoGuiView {
             window_blur_pref,
             compositor_blur_supported,
             reduce_motion_pref,
+            close_action_pref,
         ) = {
             let g = self.app.lock().expect("app lock");
             (
@@ -2153,6 +4352,7 @@ impl WaldoGuiView {
                 g.ui_state.window_blur,
                 g.compositor_supports_window_blur(),
                 g.ui_state.reduce_motion,
+                g.ui_state.close_action,
             )
         };
         let tr = lang.tr();
@@ -2185,8 +4385,12 @@ impl WaldoGuiView {
                 )
             })
             .collect();
-        let filter_bar =
-            render_sliding_pill_group(t, "waldo-theme-filter-slot", theme_filter.index(), filter_items);
+        let filter_bar = render_sliding_pill_group(
+            t,
+            "waldo-theme-filter-slot",
+            theme_filter.index(),
+            filter_items,
+        );
 
         let filtered_themes: Vec<WaldoTheme> = WaldoTheme::ALL
             .into_iter()
@@ -2446,7 +4650,73 @@ impl WaldoGuiView {
                             set_reduced(cx, next);
                             cx.notify();
                         }),
-                    )),
+                    ))
+                    .child(div().w_full().h(px(1.0)).bg(t.border_subtle))
+                    .child(
+                        div()
+                            .w_full()
+                            .py(ui_length(2.0))
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(ui_length(14.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(ui_length(3.0))
+                                    .child(
+                                        div()
+                                            .text_size(ui_length(13.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.text.to_hsla())
+                                            .child(tr.settings_close_action_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(ui_length(11.8))
+                                            .text_color(t.muted.to_hsla())
+                                            .child(tr.settings_close_action_hint),
+                                    ),
+                            )
+                            .child(render_sliding_pill_group(
+                                t,
+                                "waldo-close-action-slot",
+                                close_action_pref.index(),
+                                CloseAction::ALL
+                                    .into_iter()
+                                    .map(|act| {
+                                        let pill_id = match act {
+                                            CloseAction::Ask => "waldo-close-action-ask",
+                                            CloseAction::MinimizeToTray => {
+                                                "waldo-close-action-tray"
+                                            }
+                                            CloseAction::Quit => "waldo-close-action-quit",
+                                        };
+                                        render_pill_item(
+                                            t,
+                                            pill_id,
+                                            act.label(lang),
+                                            close_action_pref == act,
+                                            None,
+                                            10.0,
+                                            4.5,
+                                            12.0,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.app
+                                                    .lock()
+                                                    .expect("app lock")
+                                                    .set_close_action(act);
+                                                cx.notify();
+                                            }),
+                                        )
+                                    })
+                                    .collect(),
+                            )),
+                    ),
             )
             // Card 3: Keyboard Navigation Reference
             .child(
@@ -2470,7 +4740,7 @@ impl WaldoGuiView {
                             ))
                             .child(key_hint(
                                 t,
-                                format!("{mod_prefix}1..5"),
+                                format!("{mod_prefix}1..6"),
                                 if zh { "切换主导航视图" } else { "Switch Views" },
                             ))
                             .child(key_hint(
@@ -2481,7 +4751,7 @@ impl WaldoGuiView {
                             .child(key_hint(
                                 t,
                                 "/",
-                                if zh { "聚焦活动日志搜索" } else { "Focus Log Search" },
+                                if zh { "聚焦任务或日志搜索" } else { "Focus Task / Log Search" },
                             ))
                             .child(key_hint(
                                 t,
@@ -2502,6 +4772,8 @@ impl WaldoGuiView {
             lang,
             mcp_http_enabled,
             mcp_stdio_enabled,
+            task_tracking_mode,
+            recommend_multi_agent,
             auth_token_env,
             bearer_val,
             allow_unauth,
@@ -2512,6 +4784,8 @@ impl WaldoGuiView {
                 g.language,
                 g.config.server.mcp_http_enabled,
                 g.config.server.mcp_stdio_enabled,
+                g.config.tools.task_tracking,
+                g.config.tools.recommend_multi_agent,
                 g.config.server.auth_token_env.clone(),
                 g.settings_draft.auth_token.clone(),
                 g.settings_draft.allow_unauthenticated,
@@ -2520,6 +4794,55 @@ impl WaldoGuiView {
         };
         let tr = lang.tr();
         let zh = lang == Language::ZhCn;
+        let task_mode_pills = [
+            (
+                "st_task_off",
+                tr.settings_task_mode_off,
+                TaskTrackingMode::Off,
+            ),
+            (
+                "st_task_opt",
+                tr.settings_task_mode_optional,
+                TaskTrackingMode::Optional,
+            ),
+            (
+                "st_task_mut",
+                tr.settings_task_mode_mutations,
+                TaskTrackingMode::Mutations,
+            ),
+            (
+                "st_task_req",
+                tr.settings_task_mode_required,
+                TaskTrackingMode::Required,
+            ),
+        ]
+        .into_iter()
+        .map(|(id, label, mode)| {
+            render_pill_item(
+                t,
+                id,
+                label,
+                task_tracking_mode == mode,
+                None,
+                10.0,
+                6.0,
+                12.5,
+                cx.listener(move |this, _, _, cx| {
+                    this.app
+                        .lock()
+                        .expect("app lock")
+                        .set_task_tracking_mode(mode);
+                    cx.notify();
+                }),
+            )
+        })
+        .collect();
+        let task_mode_track = render_sliding_pill_group(
+            t,
+            "settings_task_tracking_slot",
+            task_tracking_mode.index(),
+            task_mode_pills,
+        );
         let env_token_override = std::env::var(&auth_token_env)
             .ok()
             .is_some_and(|v| !v.trim().is_empty());
@@ -2534,14 +4857,14 @@ impl WaldoGuiView {
             .child(settings_page_header(
                 t,
                 if zh {
-                    "服务监听与接入凭证"
+                    "服务与接入设置"
                 } else {
-                    "MCP Listener & Credentials"
+                    "Access & Credentials"
                 },
                 if zh {
-                    "管理 Streamable HTTP 与 Stdio 传输开关、监听地址及静态兼容凭证。"
+                    "管理远程网络与本机连接方式、任务追踪及备用访问密钥。"
                 } else {
-                    "Manage Streamable HTTP and Stdio transports, listen address, and static fallback credentials."
+                    "Manage remote and local connection modes, task tracking, and fallback credentials."
                 },
                 None,
             ))
@@ -2576,6 +4899,47 @@ impl WaldoGuiView {
                             cx.notify();
                         }),
                     )),
+            )
+            .child(
+                settings_section_card(t, tr.settings_task_section)
+                    .child(
+                        div()
+                            .w_full()
+                            .gap(ui_length(6.0))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(ui_length(12.0))
+                                    .text_color(t.muted.to_hsla())
+                                    .child(tr.settings_task_mode_label),
+                            )
+                            .child(task_mode_track)
+                            .child(
+                                div()
+                                    .text_size(ui_length(12.0))
+                                    .text_color(t.muted.to_hsla())
+                                    .child(lang.task_tracking_desc(task_tracking_mode)),
+                            ),
+                    )
+                    .when(task_tracking_mode.is_enabled(), |card| {
+                        card.child(render_toggle_option_card(
+                            t,
+                            "settings_recommend_multi_agent_card",
+                            recommend_multi_agent,
+                            tr.settings_multi_agent_title,
+                            Some((tr.settings_multi_agent_badge, ToggleBadgeTone::Success)),
+                            tr.settings_multi_agent_desc,
+                            None,
+                            cx.listener(|this, _, _, cx| {
+                                this.app
+                                    .lock()
+                                    .expect("app lock")
+                                    .toggle_recommend_multi_agent();
+                                cx.notify();
+                            }),
+                        ))
+                    }),
             )
             .child(
                 settings_section_card(t, tr.settings_server_card)
@@ -2771,16 +5135,8 @@ impl WaldoGuiView {
         ) = {
             let g = self.app.lock().expect("app lock");
             let total_peers = g.cluster_snapshot.peers.len();
-            let online_peers = g
-                .cluster_snapshot
-                .peers
-                .iter()
-                .filter(|p| p.online)
-                .count();
-            let oauth_cnt = g
-                .oauth_snapshot
-                .as_ref()
-                .map_or(0, |s| s.clients.len());
+            let online_peers = g.cluster_snapshot.peers.iter().filter(|p| p.online).count();
+            let oauth_cnt = g.oauth_snapshot.as_ref().map_or(0, |s| s.clients.len());
             (
                 g.language,
                 g.server_status.clone(),
@@ -2841,34 +5197,35 @@ impl WaldoGuiView {
         )
         .into_any_element();
 
-        let make_path_copy = |btn_id: &'static str, raw_opt: Option<String>, cx: &mut Context<Self>| {
-            raw_opt.map(|raw| {
-                waldo_button(
-                    btn_id,
-                    t,
-                    tr.btn_copy_short,
-                    ButtonVariant::Outline,
-                    ButtonSize::Small,
-                    Some(IconName::Copy),
-                    false,
-                    false,
-                    None,
-                    cx.listener(move |this, _, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(raw.clone()));
-                        let mut g = this.app.lock().expect("app lock");
-                        let msg = if g.language == Language::ZhCn {
-                            "路径已复制到剪贴板"
-                        } else {
-                            "Path copied to clipboard"
-                        };
-                        g.show_toast(msg);
-                        drop(g);
-                        cx.notify();
-                    }),
-                )
-                .into_any_element()
-            })
-        };
+        let make_path_copy =
+            |btn_id: &'static str, raw_opt: Option<String>, cx: &mut Context<Self>| {
+                raw_opt.map(|raw| {
+                    waldo_button(
+                        btn_id,
+                        t,
+                        tr.btn_copy_short,
+                        ButtonVariant::Outline,
+                        ButtonSize::Small,
+                        Some(IconName::Copy),
+                        false,
+                        false,
+                        None,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(raw.clone()));
+                            let mut g = this.app.lock().expect("app lock");
+                            let msg = if g.language == Language::ZhCn {
+                                "路径已复制到剪贴板"
+                            } else {
+                                "Path copied to clipboard"
+                            };
+                            g.show_toast(msg);
+                            drop(g);
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element()
+                })
+            };
 
         let cfg_display = cfg_path
             .as_deref()
@@ -2881,7 +5238,14 @@ impl WaldoGuiView {
         let audit_display = audit_path
             .as_deref()
             .map(shorten_home_path)
-            .unwrap_or_else(|| if zh { "仅内存环形缓冲" } else { "In-memory ring buffer" }.to_string());
+            .unwrap_or_else(|| {
+                if zh {
+                    "仅内存环形缓冲"
+                } else {
+                    "In-memory ring buffer"
+                }
+                .to_string()
+            });
 
         let cfg_copy_btn = make_path_copy(
             "diag-copy-cfg",
@@ -3061,13 +5425,6 @@ impl WaldoGuiView {
             .as_ref()
             .map(|s| s.current_version.clone())
             .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
-        let channel_text = match &snap {
-            Some(s) => s
-                .install_format
-                .map(|f| f.label())
-                .unwrap_or(tr.update_channel_source_build),
-            None => tr.update_detecting_install,
-        };
         let target_ver_opt = snap
             .as_ref()
             .and_then(|s| s.target_version.as_deref())
@@ -3076,16 +5433,9 @@ impl WaldoGuiView {
         let phase_feedback_and_actions: AnyElement = match (&snap, phase) {
             (None, _) => div()
                 .w_full()
-                .gap(ui_length(10.0))
                 .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .text_size(ui_length(12.0))
-                        .text_color(t.muted.to_hsla())
-                        .child(tr.update_detecting_install),
-                )
-                .child(div().w_full().flex().gap(ui_length(8.0)).child(waldo_button(
+                .gap(ui_length(8.0))
+                .child(waldo_button(
                     "upd-open-releases-init",
                     t,
                     tr.update_btn_open_releases,
@@ -3098,7 +5448,7 @@ impl WaldoGuiView {
                     |_, _, _| {
                         let _ = open_releases_page();
                     },
-                )))
+                ))
                 .into_any_element(),
             (Some(s), Some(ph)) => {
                 let cancelling = matches!(s.note, Some(UpdateStatusNote::CancellingDownload));
@@ -3271,9 +5621,7 @@ impl WaldoGuiView {
                         let checking = ph == UpdatePhase::Checking;
                         let can_check =
                             !in_flight && !restarting && (ph != UpdatePhase::Failed || s.retryable);
-                        let check_label = if checking {
-                            tr.update_btn_checking
-                        } else if ph == UpdatePhase::Failed && s.retryable {
+                        let check_label = if ph == UpdatePhase::Failed && s.retryable {
                             tr.update_btn_retry
                         } else {
                             tr.update_btn_check
@@ -3297,7 +5645,7 @@ impl WaldoGuiView {
                                     checking,
                                     false,
                                     !can_check,
-                                    None,
+                                    checking.then(|| tr.update_btn_checking.into()),
                                     cx.listener(|this, _, _, cx| {
                                         this.app
                                             .lock()
@@ -3379,9 +5727,7 @@ impl WaldoGuiView {
                     }
                     UpdatePhase::Verifying | UpdatePhase::Installing => None,
                     UpdatePhase::ReadyToRestart => {
-                        let restart_label = if restarting {
-                            tr.update_btn_restarting
-                        } else if s.retryable {
+                        let restart_label = if s.retryable {
                             tr.update_btn_retry_restart
                         } else {
                             tr.update_btn_restart_now
@@ -3402,7 +5748,7 @@ impl WaldoGuiView {
                                     restarting,
                                     false,
                                     restarting,
-                                    None,
+                                    restarting.then(|| tr.update_btn_restarting.into()),
                                     cx.listener(|this, _, _, cx| {
                                         this.app.lock().expect("app lock").start_update_restart();
                                         cx.notify();
@@ -3425,23 +5771,21 @@ impl WaldoGuiView {
             _ => div().into_any_element(),
         };
 
-        let mut version_card =
-            settings_section_card(t, if zh { "版本信息" } else { "Version Information" })
-                .child(settings_kv_row(
-                    t,
-                    tr.update_current_version_label,
-                    format!("Waldo v{current_ver}"),
-                    true,
-                    None,
-                ))
-                .child(div().w_full().h(px(1.0)).bg(t.border_subtle))
-                .child(settings_kv_row(
-                    t,
-                    tr.update_channel_label,
-                    channel_text,
-                    false,
-                    None,
-                ));
+        let mut version_card = settings_section_card(
+            t,
+            if zh {
+                "版本信息"
+            } else {
+                "Version Information"
+            },
+        )
+        .child(settings_kv_row(
+            t,
+            tr.update_current_version_label,
+            format!("Waldo v{current_ver}"),
+            true,
+            None,
+        ));
         if let Some(target_ver) = target_ver_opt {
             version_card = version_card
                 .child(div().w_full().h(px(1.0)).bg(t.border_subtle))
@@ -3637,6 +5981,9 @@ impl WaldoGuiView {
             ActiveDialog::CommandPalette => {
                 self.render_command_palette_modal(t, wide, progress, interactive, scrim_corners, cx)
             }
+            ActiveDialog::ClosePrompt => {
+                self.render_close_prompt_modal(t, progress, interactive, scrim_corners, cx)
+            }
             ActiveDialog::OAuthNewClient => self.render_oauth_new_client_modal(
                 t,
                 wide,
@@ -3697,26 +6044,17 @@ impl WaldoGuiView {
         scrim_corners: Corners<Pixels>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (
-            lang,
-            settings_tab,
-            server_status,
-            mcp_http_enabled,
-            mcp_stdio_enabled,
-            ws_count,
-            update_badge,
-        ) = {
+        let (lang, settings_tab, posture, ws_count, update_badge) = {
             let g = self.app.lock().expect("app lock");
             (
                 g.language,
                 g.settings_tab,
-                g.server_status.clone(),
-                g.config.server.mcp_http_enabled,
-                g.config.server.mcp_stdio_enabled,
+                g.service_posture(),
                 g.config.workspaces.len(),
                 g.header_update_badge(),
             )
         };
+        let tr = lang.tr();
         let zh = lang == Language::ZhCn;
         let reduced = is_reduced(cx);
 
@@ -3738,7 +6076,11 @@ impl WaldoGuiView {
             (
                 SettingsTab::ServerAuth,
                 IconName::Sliders,
-                if zh { "服务与凭证" } else { "Server & Auth" },
+                if zh {
+                    "服务与凭证"
+                } else {
+                    "Server & Auth"
+                },
                 None,
             ),
             (
@@ -3782,26 +6124,37 @@ impl WaldoGuiView {
             })
             .collect();
 
-        let (status_color, status_pulse, status_text) = match server_status {
-            ServerStatus::Running { .. } => (
+        let (status_color, status_pulse, status_text) = match posture {
+            crate::gui::NodeServicePosture::HttpMcpRunning => (
                 t.success_bright,
                 (!reduced).then_some(0.65),
-                if zh { "服务运行中" } else { "Server Running" },
+                if zh {
+                    "服务运行中"
+                } else {
+                    "Server Running"
+                },
             ),
-            ServerStatus::Error(_) => (
+            crate::gui::NodeServicePosture::StdioReady => {
+                (t.success_bright, None, tr.sidebar_stdio_ready)
+            }
+            crate::gui::NodeServicePosture::PeerNodeActive => (
+                t.success_bright,
+                (!reduced).then_some(0.65),
+                tr.sidebar_peer_running,
+            ),
+            crate::gui::NodeServicePosture::Error => (
                 t.danger,
                 None,
                 if zh { "监听异常" } else { "Listener Error" },
             ),
-            ServerStatus::Stopped if !mcp_http_enabled && mcp_stdio_enabled => (
-                t.success_bright,
-                None,
-                if zh { "Stdio 就绪" } else { "Stdio Ready" },
-            ),
-            ServerStatus::Stopped => (
+            crate::gui::NodeServicePosture::Paused => (
                 t.muted,
                 None,
-                if zh { "服务已暂停" } else { "Server Paused" },
+                if zh {
+                    "服务已暂停"
+                } else {
+                    "Server Paused"
+                },
             ),
         };
 
@@ -3862,7 +6215,7 @@ impl WaldoGuiView {
                     .lock()
                     .expect("app lock")
                     .close_dialog(ActiveDialog::Settings);
-                window.focus(&this.root_focus);
+                window.focus(&this.root_focus, cx);
                 cx.notify();
             }),
         )
@@ -3900,6 +6253,19 @@ impl WaldoGuiView {
                     .text_color(t.muted.to_hsla())
                     .child(cached.description),
             )
+            .when_some(cached.task_lineage, |col, lineage| {
+                col.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(8.0))
+                        .bg(t.selection)
+                        .font_family("monospace")
+                        .text_size(px(12.0))
+                        .text_color(t.accent.to_hsla())
+                        .child(lineage),
+                )
+            })
             .child(
                 div()
                     .font_family("monospace")
@@ -4048,7 +6414,7 @@ impl WaldoGuiView {
                                 .lock()
                                 .expect("app lock")
                                 .close_dialog(ActiveDialog::LogDetail);
-                            window.focus(&this.root_focus);
+                            window.focus(&this.root_focus, cx);
                             cx.notify();
                         }),
                     )),
@@ -4067,11 +6433,461 @@ impl WaldoGuiView {
                     .lock()
                     .expect("app lock")
                     .close_dialog(ActiveDialog::LogDetail);
-                window.focus(&this.root_focus);
+                window.focus(&this.root_focus, cx);
                 cx.notify();
             }),
         )
         .into_any_element()
+    }
+
+    pub(crate) fn collect_command_palette_entries(&self) -> Vec<WaldoPaletteEntry> {
+        let (
+            lang,
+            is_running,
+            is_dark,
+            theme_name,
+            endpoint,
+            raw_query,
+            local_node_id,
+            workspaces,
+            peers,
+            remote_hubs,
+            live_tasks,
+        ) = {
+            let mut g = self.app.lock().expect("app lock");
+            g.config.ensure_workspaces_populated();
+            (
+                g.language,
+                matches!(g.server_status, ServerStatus::Running { .. }),
+                g.is_dark,
+                g.theme.display_name(g.language),
+                g.mcp_endpoint_url(),
+                g.command_query.trim().to_string(),
+                g.config.cluster.node_id.clone(),
+                g.config.workspaces.clone(),
+                g.cluster_snapshot.peers.clone(),
+                g.cluster_snapshot.peer_hub_snapshots.clone(),
+                g.registry.tasks_snapshot(),
+            )
+        };
+        let tr = lang.tr();
+        let zh = lang == Language::ZhCn;
+        let mod_p = mod_shortcut_prefix();
+        let q = raw_query.to_lowercase();
+
+        let cat_nav = if zh { "导航" } else { "Navigate" };
+        let cat_action = if zh { "快捷操作" } else { "Action" };
+        let cat_workspace = if zh { "工作区" } else { "Workspace" };
+        let cat_node = if zh { "节点" } else { "Node" };
+        let cat_logs = if zh { "日志检索" } else { "Log Search" };
+
+        let mut all: Vec<WaldoPaletteEntry> = Vec::with_capacity(24);
+
+        if !raw_query.is_empty() {
+            all.push(WaldoPaletteEntry {
+                id: "cmd-search-in-logs".into(),
+                label: lang.fmt_search_in_logs(&raw_query),
+                category: cat_logs,
+                detail: if zh {
+                    "跳转到活动记录并按该关键字过滤工具调用日志".into()
+                } else {
+                    "Jump to Activity Logs and filter tool audit records by keyword".into()
+                },
+                shortcut: Some("Enter".into()),
+                icon: IconName::Search,
+                action: WaldoPaletteAction::SearchLogs(raw_query.clone()),
+            });
+        }
+
+        all.extend([
+            WaldoPaletteEntry {
+                id: "nav-overview".into(),
+                label: tr.cmd_goto_overview.into(),
+                category: cat_nav,
+                detail: if zh {
+                    "本地 MCP 服务状态、接入地址与安全权限概览".into()
+                } else {
+                    "Local MCP gateway health, endpoint URL, and permission overview".into()
+                },
+                shortcut: Some(format!("{mod_p}1")),
+                icon: IconName::Home,
+                action: WaldoPaletteAction::SwitchTab(NavTab::Status),
+            },
+            WaldoPaletteEntry {
+                id: "nav-workspaces".into(),
+                label: tr.cmd_goto_workspaces.into(),
+                category: cat_nav,
+                detail: if zh {
+                    "管理授权项目目录与独立读写安全边界".into()
+                } else {
+                    "Manage authorized project roots and per-workspace guardrails".into()
+                },
+                shortcut: Some(format!("{mod_p}2")),
+                icon: IconName::Folders,
+                action: WaldoPaletteAction::SwitchTab(NavTab::Workspaces),
+            },
+            WaldoPaletteEntry {
+                id: "nav-nodes".into(),
+                label: tr.cmd_goto_nodes.into(),
+                category: cat_nav,
+                detail: if zh {
+                    "管理对等工作节点、远程工作区与 6 位 SAS 配对".into()
+                } else {
+                    "Manage peer worker nodes, remote workspaces, and SAS pairing".into()
+                },
+                shortcut: Some(format!("{mod_p}3")),
+                icon: IconName::Flow,
+                action: WaldoPaletteAction::SwitchTab(NavTab::Nodes),
+            },
+            WaldoPaletteEntry {
+                id: "nav-tasks".into(),
+                label: tr.cmd_goto_tasks.into(),
+                category: cat_nav,
+                detail: tr.cmd_detail_tasks.into(),
+                shortcut: Some(format!("{mod_p}4")),
+                icon: IconName::Layers,
+                action: WaldoPaletteAction::SwitchTab(NavTab::Tasks),
+            },
+            WaldoPaletteEntry {
+                id: "nav-logs".into(),
+                label: tr.cmd_goto_logs.into(),
+                category: cat_nav,
+                detail: if zh {
+                    "查看本机与跨节点 MCP 工具调用审计日志".into()
+                } else {
+                    "Inspect local and cross-node MCP tool audit logs".into()
+                },
+                shortcut: Some(format!("{mod_p}5")),
+                icon: IconName::List,
+                action: WaldoPaletteAction::SwitchTab(NavTab::Logs),
+            },
+            WaldoPaletteEntry {
+                id: "nav-oauth".into(),
+                label: tr.cmd_goto_oauth.into(),
+                category: cat_nav,
+                detail: if zh {
+                    "管理 OAuth 2.1 客户端、访问令牌与配对审批".into()
+                } else {
+                    "Manage OAuth 2.1 clients, active tokens, and pairing approvals".into()
+                },
+                shortcut: Some(format!("{mod_p}6")),
+                icon: IconName::Key,
+                action: WaldoPaletteAction::SwitchTab(NavTab::OAuth),
+            },
+            WaldoPaletteEntry {
+                id: "nav-settings".into(),
+                label: tr.cmd_goto_settings.into(),
+                category: cat_nav,
+                detail: if zh {
+                    "主题外观、服务监听、鉴权凭证与软件更新".into()
+                } else {
+                    "Appearance themes, server bind, authentication, and updates".into()
+                },
+                shortcut: Some(format!("{mod_p},")),
+                icon: IconName::Settings,
+                action: WaldoPaletteAction::OpenSettings,
+            },
+            WaldoPaletteEntry {
+                id: "cmd-toggle-server".into(),
+                label: (if is_running {
+                    tr.cmd_pause_server
+                } else {
+                    tr.cmd_start_server
+                })
+                .into(),
+                category: cat_action,
+                detail: endpoint.clone(),
+                shortcut: None,
+                icon: if is_running {
+                    IconName::Pause
+                } else {
+                    IconName::Play
+                },
+                action: WaldoPaletteAction::ToggleServer { is_running },
+            },
+            WaldoPaletteEntry {
+                id: "cmd-copy-endpoint".into(),
+                label: tr.cmd_copy_endpoint.into(),
+                category: cat_action,
+                detail: endpoint,
+                shortcut: None,
+                icon: IconName::Copy,
+                action: WaldoPaletteAction::CopyEndpoint,
+            },
+            WaldoPaletteEntry {
+                id: "cmd-mode-ro".into(),
+                label: tr.cmd_mode_readonly.into(),
+                category: cat_action,
+                detail: lang.mode_guardrail_line(SecurityMode::ReadOnly).into(),
+                shortcut: None,
+                icon: IconName::Lock,
+                action: WaldoPaletteAction::SetSecurityMode(SecurityMode::ReadOnly),
+            },
+            WaldoPaletteEntry {
+                id: "cmd-mode-rw".into(),
+                label: tr.cmd_mode_workspace_write.into(),
+                category: cat_action,
+                detail: lang
+                    .mode_guardrail_line(SecurityMode::WorkspaceWrite)
+                    .into(),
+                shortcut: None,
+                icon: IconName::ShieldCheck,
+                action: WaldoPaletteAction::SetSecurityMode(SecurityMode::WorkspaceWrite),
+            },
+            WaldoPaletteEntry {
+                id: "cmd-toggle-theme".into(),
+                label: tr.cmd_toggle_theme.into(),
+                category: cat_action,
+                detail: theme_name.into(),
+                shortcut: Some(format!("{mod_p}D")),
+                icon: if is_dark {
+                    IconName::Sun
+                } else {
+                    IconName::Moon
+                },
+                action: WaldoPaletteAction::ToggleTheme,
+            },
+            WaldoPaletteEntry {
+                id: "cmd-toggle-lang".into(),
+                label: tr.cmd_toggle_language.into(),
+                category: cat_action,
+                detail: lang.display_name().into(),
+                shortcut: Some(format!("{mod_p}L")),
+                icon: IconName::Globe,
+                action: WaldoPaletteAction::ToggleLanguage,
+            },
+            WaldoPaletteEntry {
+                id: "cmd-check-updates".into(),
+                label: tr.cmd_check_updates.into(),
+                category: cat_action,
+                detail: if zh {
+                    "打开软件更新页并检查 GitHub Releases 最新版本".into()
+                } else {
+                    "Open Software Updates and check GitHub Releases".into()
+                },
+                shortcut: None,
+                icon: IconName::Refresh,
+                action: WaldoPaletteAction::CheckUpdates,
+            },
+        ]);
+
+        for ws in workspaces {
+            all.push(WaldoPaletteEntry {
+                id: format!("ws-{}", ws.id),
+                label: ws.alias.clone(),
+                category: cat_workspace,
+                detail: format!(
+                    "{} · {}",
+                    lang.mode_short(ws.mode),
+                    shorten_home_path(&ws.path)
+                ),
+                shortcut: None,
+                icon: IconName::Folders,
+                action: WaldoPaletteAction::JumpWorkspace,
+            });
+        }
+
+        for peer in peers {
+            let state_lbl = if peer.online {
+                if zh { "在线" } else { "Online" }
+            } else if zh {
+                "离线"
+            } else {
+                "Offline"
+            };
+            all.push(WaldoPaletteEntry {
+                id: format!("peer-{}", peer.node_id),
+                label: peer.alias.clone(),
+                category: cat_node,
+                detail: if zh {
+                    format!("{state_lbl} · {} 个远程工作区", peer.workspaces.len())
+                } else {
+                    format!(
+                        "{state_lbl} · {} remote workspace(s)",
+                        peer.workspaces.len()
+                    )
+                },
+                shortcut: None,
+                icon: IconName::Flow,
+                action: WaldoPaletteAction::JumpNode(peer.node_id),
+            });
+        }
+
+        let mut seen_palette_tids = std::collections::HashSet::new();
+        for tsk in live_tasks.into_iter().take(12) {
+            seen_palette_tids.insert(tsk.task_id.clone());
+            let st_lbl = match tsk.status {
+                TaskStatus::Active => tr.task_status_active,
+                TaskStatus::Completed => tr.task_status_completed,
+                TaskStatus::Failed => tr.task_status_failed,
+                TaskStatus::Cancelled => tr.task_status_cancelled,
+                TaskStatus::Expired => tr.task_status_expired,
+            };
+            all.push(WaldoPaletteEntry {
+                id: format!("task-{}", tsk.task_id),
+                label: tsk.title,
+                category: tr.palette_cat_task,
+                detail: format!("{st_lbl} · {}/{}", tsk.node_alias, tsk.workspace_alias),
+                shortcut: None,
+                icon: IconName::Layers,
+                action: WaldoPaletteAction::JumpTask(tsk.task_id),
+            });
+        }
+        for hub in remote_hubs {
+            if hub.hub_node_id.eq_ignore_ascii_case(&local_node_id) {
+                continue;
+            }
+            for dto in hub.tracked_tasks.into_iter().take(8) {
+                if !seen_palette_tids.insert(dto.task_id.clone()) {
+                    continue;
+                }
+                let st_lbl = match dto.status {
+                    TaskStatus::Active => tr.task_status_active,
+                    TaskStatus::Completed => tr.task_status_completed,
+                    TaskStatus::Failed => tr.task_status_failed,
+                    TaskStatus::Cancelled => tr.task_status_cancelled,
+                    TaskStatus::Expired => tr.task_status_expired,
+                };
+                let n_alias = if !dto.target_node_alias.is_empty() {
+                    dto.target_node_alias
+                } else {
+                    hub.hub_alias.clone()
+                };
+                all.push(WaldoPaletteEntry {
+                    id: format!("task-{}", dto.task_id),
+                    label: dto.title,
+                    category: tr.palette_cat_task,
+                    detail: format!("{st_lbl} · {}/{}", n_alias, dto.workspace_alias),
+                    shortcut: None,
+                    icon: IconName::Layers,
+                    action: WaldoPaletteAction::JumpTask(dto.task_id),
+                });
+            }
+        }
+
+        if q.is_empty() {
+            return all.into_iter().take(18).collect();
+        }
+
+        all.into_iter()
+            .filter(|e| {
+                matches!(e.action, WaldoPaletteAction::SearchLogs(_))
+                    || e.label.to_lowercase().contains(&q)
+                    || e.detail.to_lowercase().contains(&q)
+                    || e.category.to_lowercase().contains(&q)
+            })
+            .take(18)
+            .collect()
+    }
+
+    pub(crate) fn execute_command_palette_action(
+        &mut self,
+        action: WaldoPaletteAction,
+        wide: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut sync_needed = false;
+        let mut do_toggle_theme = false;
+        let mut do_toggle_lang = false;
+        let mut copy_ep: Option<String> = None;
+        {
+            let mut g = self.app.lock().expect("app lock");
+            let tr = g.language.tr();
+            match action {
+                WaldoPaletteAction::SwitchTab(tab) => {
+                    g.active_tab = tab;
+                }
+                WaldoPaletteAction::OpenSettings => {
+                    g.open_settings_dialog();
+                    sync_needed = true;
+                }
+                WaldoPaletteAction::ToggleServer { is_running } => {
+                    if is_running {
+                        g.stop_server();
+                        g.show_toast(tr.toast_server_paused);
+                    } else {
+                        g.start_server();
+                        g.show_toast(tr.toast_server_started);
+                    }
+                }
+                WaldoPaletteAction::CopyEndpoint => {
+                    copy_ep = Some(g.mcp_endpoint_url());
+                }
+                WaldoPaletteAction::SetSecurityMode(mode) => {
+                    g.apply_security_mode(mode);
+                    let msg = g.language.fmt_mode_switched_toast(mode);
+                    g.show_toast(msg);
+                }
+                WaldoPaletteAction::ToggleTheme => {
+                    do_toggle_theme = true;
+                }
+                WaldoPaletteAction::ToggleLanguage => {
+                    do_toggle_lang = true;
+                }
+                WaldoPaletteAction::CheckUpdates => {
+                    g.open_settings_tab(SettingsTab::Updates);
+                    g.start_update_check(false);
+                    sync_needed = true;
+                }
+                WaldoPaletteAction::JumpWorkspace => {
+                    g.active_tab = NavTab::Workspaces;
+                }
+                WaldoPaletteAction::JumpNode(node_id) => {
+                    g.active_tab = NavTab::Nodes;
+                    g.nodes_subtab = crate::gui::NodesSubTab::Peers;
+                    g.expanded_worker_nodes.insert(node_id);
+                }
+                WaldoPaletteAction::JumpTask(task_id) => {
+                    g.active_tab = NavTab::Tasks;
+                    g.task_status_filter = TaskStatusFilter::All;
+                    g.task_search = task_id.clone();
+                    g.expanded_task_ids.insert(task_id);
+                    sync_needed = true;
+                }
+                WaldoPaletteAction::SearchLogs(query) => {
+                    g.log_search = query;
+                    g.active_tab = NavTab::Logs;
+                    sync_needed = true;
+                }
+            }
+            g.command_query.clear();
+            g.command_selected_index = 0;
+            g.close_dialog(ActiveDialog::CommandPalette);
+        }
+        if let Some(ep) = copy_ep {
+            self.trigger_copy_endpoint(ep, cx);
+        }
+        if do_toggle_theme {
+            self.toggle_appearance(cx);
+        }
+        if do_toggle_lang {
+            self.toggle_language(wide, cx);
+        } else if sync_needed {
+            self.sync_inputs_from_app(wide, cx);
+        }
+        if let Some(win) = window {
+            win.focus(&self.root_focus, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn execute_selected_command_palette_entry(
+        &mut self,
+        wide: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let entries = self.collect_command_palette_entries();
+        if entries.is_empty() {
+            return;
+        }
+        let sel_idx = {
+            let g = self.app.lock().expect("app lock");
+            g.command_selected_index.min(entries.len() - 1)
+        };
+        let action = entries[sel_idx].action.clone();
+        self.execute_command_palette_action(action, wide, window, cx);
     }
 
     fn render_command_palette_modal(
@@ -4083,248 +6899,464 @@ impl WaldoGuiView {
         scrim_corners: Corners<Pixels>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (lang, is_running, endpoint, raw_query) = {
+        let (lang, raw_sel_idx) = {
             let g = self.app.lock().expect("app lock");
-            (
-                g.language,
-                matches!(g.server_status, ServerStatus::Running { .. }),
-                g.mcp_endpoint_url(),
-                g.command_query.trim().to_string(),
-            )
+            (g.language, g.command_selected_index)
         };
         let tr = lang.tr();
-        let q = raw_query.to_lowercase();
-        let hover_bg = if t.is_dark() {
-            Color::hex(0xffffff).alpha(0.06)
+        let prog = progress.clamp(0.0, 1.0);
+        let scrim_c = t.scrim.alpha(t.scrim.a * prog);
+        let entries = self.collect_command_palette_entries();
+        let sel_idx = if entries.is_empty() {
+            0
         } else {
-            Color::hex(0x09090b).alpha(0.05)
-        };
-        let press_bg = if t.is_dark() {
-            Color::hex(0xffffff).alpha(0.10)
-        } else {
-            Color::hex(0x09090b).alpha(0.085)
+            raw_sel_idx.min(entries.len() - 1)
         };
 
-        let commands: [(&str, &str, IconName, u8); 13] = [
-            (tr.cmd_goto_overview, "1", IconName::Home, 1),
-            (tr.cmd_goto_workspaces, "2", IconName::Folders, 2),
-            (tr.cmd_goto_nodes, "3", IconName::Flow, 13),
-            (tr.cmd_goto_logs, "4", IconName::List, 3),
-            (tr.cmd_goto_oauth, "5", IconName::Key, 4),
-            (tr.cmd_goto_settings, ",", IconName::Settings, 5),
-            (
-                if is_running {
-                    tr.cmd_pause_server
-                } else {
-                    tr.cmd_start_server
-                },
-                "",
-                if is_running {
-                    IconName::Pause
-                } else {
-                    IconName::Play
-                },
-                6,
-            ),
-            (tr.cmd_copy_endpoint, "", IconName::Copy, 7),
-            (tr.cmd_mode_readonly, "", IconName::Lock, 8),
-            (tr.cmd_mode_workspace_write, "", IconName::ShieldCheck, 9),
-            (tr.cmd_toggle_theme, "D", IconName::Moon, 10),
-            (tr.cmd_toggle_language, "L", IconName::Globe, 11),
-            (tr.cmd_check_updates, "", IconName::Refresh, 12),
-        ];
-
-        let query_for_logs = raw_query.clone();
-        let cmd_rows: Vec<AnyElement> = commands
+        let rows: Vec<AnyElement> = entries
             .into_iter()
-            .filter(|(label, _, _, _)| q.is_empty() || label.to_lowercase().contains(&q))
-            .map(|(label, key_hint, icon, code)| {
-                let ep = endpoint.clone();
+            .enumerate()
+            .map(|(idx, entry)| {
+                let is_sel = idx == sel_idx;
+                let row_bg = if is_sel {
+                    t.selection
+                } else {
+                    Color::TRANSPARENT
+                };
+                let hover_bg = if is_sel { t.selection } else { t.hover };
+                let icon_c = if is_sel { t.accent } else { t.muted };
+                let border_c = if is_sel {
+                    t.accent.alpha(0.45)
+                } else {
+                    Color::TRANSPARENT
+                };
+                let action = entry.action.clone();
+
                 div()
-                    .id(("cmd-row", code as usize))
+                    .id(SharedString::from(format!(
+                        "waldo-cmd-pal-row-{}",
+                        entry.id
+                    )))
                     .w_full()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .gap(px(10.0))
-                    .rounded(px(8.0))
-                    .flex()
-                    .justify_between()
-                    .items_center()
+                    .px(ui_length(12.0))
+                    .py(ui_length(8.5))
+                    .rounded(ui_length(9.0))
+                    .border_1()
+                    .border_color(border_c.to_hsla())
+                    .bg(row_bg)
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_bg))
-                    .active(move |s| s.bg(press_bg))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        let mut sync_needed = false;
-                        let mut do_toggle_theme = false;
-                        let mut do_toggle_lang = false;
-                        let mut do_copy_ep = false;
-                        {
-                            let mut g = this.app.lock().expect("app lock");
-                            let tr = g.language.tr();
-                            match code {
-                                1 => g.active_tab = NavTab::Status,
-                                2 => g.active_tab = NavTab::Workspaces,
-                                13 => g.active_tab = NavTab::Nodes,
-                                3 => g.active_tab = NavTab::Logs,
-                                4 => g.active_tab = NavTab::OAuth,
-                                5 => {
-                                    g.open_settings_dialog();
-                                    sync_needed = true;
-                                }
-                                6 => {
-                                    if is_running {
-                                        g.stop_server();
-                                        g.show_toast(tr.toast_server_paused);
-                                    } else {
-                                        g.start_server();
-                                        g.show_toast(tr.toast_server_started);
-                                    }
-                                }
-                                7 => do_copy_ep = true,
-                                8 => {
-                                    g.apply_security_mode(SecurityMode::ReadOnly);
-                                    let msg =
-                                        g.language.fmt_mode_switched_toast(SecurityMode::ReadOnly);
-                                    g.show_toast(msg);
-                                }
-                                9 => {
-                                    g.apply_security_mode(SecurityMode::WorkspaceWrite);
-                                    let msg = g
-                                        .language
-                                        .fmt_mode_switched_toast(SecurityMode::WorkspaceWrite);
-                                    g.show_toast(msg);
-                                }
-                                10 => do_toggle_theme = true,
-                                11 => do_toggle_lang = true,
-                                12 => {
-                                    g.open_settings_tab(SettingsTab::Updates);
-                                    g.start_update_check(false);
-                                    sync_needed = true;
-                                }
-                                _ => {}
-                            }
-                            g.close_dialog(ActiveDialog::CommandPalette);
-                        }
-                        if do_copy_ep {
-                            this.trigger_copy_endpoint(ep.clone(), cx);
-                        }
-                        if do_toggle_theme {
-                            this.toggle_appearance(cx);
-                        }
-                        if do_toggle_lang {
-                            this.toggle_language(wide, cx);
-                        } else if sync_needed {
-                            this.sync_inputs_from_app(wide, cx);
-                        }
-                        window.focus(&this.root_focus);
-                        cx.notify();
+                        this.execute_command_palette_action(action.clone(), wide, Some(window), cx);
                     }))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(ui_length(10.0))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .items_center()
-                            .gap(px(9.0))
-                            .child(svg_icon(icon, 15.0, t.muted))
+                            .gap(ui_length(10.0))
+                            .child(svg_icon(entry.icon, 15.0, icon_c))
                             .child(
                                 div()
-                                    .text_size(px(13.0))
-                                    .text_color(t.text.to_hsla())
-                                    .child(label),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(ui_length(1.5))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(ui_length(7.0))
+                                            .child(
+                                                div()
+                                                    .text_size(ui_length(13.0))
+                                                    .font_weight(if is_sel {
+                                                        FontWeight::SEMIBOLD
+                                                    } else {
+                                                        FontWeight::MEDIUM
+                                                    })
+                                                    .text_color(t.text.to_hsla())
+                                                    .truncate()
+                                                    .child(entry.label),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .px(ui_length(6.0))
+                                                    .py(ui_length(1.0))
+                                                    .rounded(ui_length(4.5))
+                                                    .bg(t.secondary)
+                                                    .text_size(ui_length(10.2))
+                                                    .text_color(t.subtle_text.to_hsla())
+                                                    .child(entry.category),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(ui_length(11.3))
+                                            .text_color(t.muted.to_hsla())
+                                            .truncate()
+                                            .child(entry.detail),
+                                    ),
                             ),
                     )
-                    .when(!key_hint.is_empty(), |row| {
+                    .when_some(entry.shortcut, |row, sc| {
                         row.child(
                             div()
+                                .flex_none()
+                                .px(ui_length(7.0))
+                                .py(ui_length(2.5))
+                                .rounded(ui_length(5.5))
+                                .bg(t.panel)
+                                .border_1()
+                                .border_color(t.border_subtle.to_hsla())
                                 .font_family("monospace")
-                                .text_size(px(11.0))
+                                .text_size(ui_length(10.8))
                                 .text_color(t.muted.to_hsla())
-                                .child(format!("{}{key_hint}", mod_shortcut_prefix())),
+                                .child(sc),
                         )
                     })
                     .into_any_element()
             })
             .collect();
 
-        let body = div()
-            .w_full()
-            .gap(px(12.0))
-            .flex()
-            .flex_col()
-            .child(self.command_query_input.clone())
-            .when(!q.is_empty(), |col| {
-                col.child(
-                    div()
-                        .id("cmd-search-in-logs")
-                        .w_full()
-                        .px(px(12.0))
-                        .py(px(9.0))
-                        .gap(px(10.0))
-                        .rounded(px(9.0))
-                        .bg(t.accent.alpha(0.12))
-                        .border_1()
-                        .border_color(t.accent.alpha(0.30).to_hsla())
-                        .flex()
-                        .justify_between()
-                        .items_center()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(t.accent.alpha(0.18)))
-                        .active(|s| s.bg(t.accent.alpha(0.25)))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            {
-                                let mut g = this.app.lock().expect("app lock");
-                                g.log_search = query_for_logs.clone();
-                                g.active_tab = NavTab::Logs;
-                                g.close_dialog(ActiveDialog::CommandPalette);
-                            }
-                            this.sync_inputs_from_app(wide, cx);
-                            window.focus(&this.root_focus);
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(svg_icon(IconName::Search, 14.0, t.accent))
-                                .child(
-                                    div()
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(t.text.to_hsla())
-                                        .child(lang.fmt_search_in_logs(&raw_query)),
-                                ),
-                        )
-                        .child(svg_icon(IconName::ArrowRight, 14.0, t.accent)),
-                )
+        apply_stateful_corners(div().id("waldo-command-palette-scrim"), scrim_corners)
+            .absolute()
+            .inset_0()
+            .pt(ui_length(72.0))
+            .px(ui_length(20.0))
+            .pb(ui_length(20.0))
+            .bg(scrim_c)
+            .when(interactive, |d| {
+                d.occlude().on_click(cx.listener(|this, _, window, cx| {
+                    this.app
+                        .lock()
+                        .expect("app lock")
+                        .close_dialog(ActiveDialog::CommandPalette);
+                    window.focus(&this.root_focus, cx);
+                    cx.notify();
+                }))
             })
+            .flex()
+            .items_start()
+            .justify_center()
             .child(
                 div()
-                    .id("cmd-palette-list")
-                    .max_h(px(360.0))
-                    .overflow_y_scroll()
-                    .w_full()
-                    .gap(px(2.0))
+                    .id("waldo-command-palette-card")
+                    .relative()
+                    .top(ui_length((1.0 - prog) * 8.0))
+                    .opacity(prog)
+                    .w(ui_length(580.0))
+                    .max_w_full()
+                    .rounded(ui_length(t.radius_lg))
+                    .bg(t.surface)
+                    .border_1()
+                    .border_color(t.border_strong.to_hsla())
+                    .shadow_xl()
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .children(cmd_rows),
-            );
+                    .when(interactive, |d| {
+                        d.on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(|_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                    })
+                    .child(
+                        div()
+                            .w_full()
+                            .p(ui_length(12.0))
+                            .border_b_1()
+                            .border_color(t.border_subtle.to_hsla())
+                            .child(self.command_query_input.clone()),
+                    )
+                    .child(
+                        div()
+                            .id("waldo-command-palette-list")
+                            .w_full()
+                            .max_h(ui_length(348.0))
+                            .overflow_y_scroll()
+                            .px(ui_length(8.0))
+                            .pt(ui_length(8.0))
+                            .pb(ui_length(10.0))
+                            .flex()
+                            .flex_col()
+                            .gap(ui_length(3.0))
+                            .child(if rows.is_empty() {
+                                div()
+                                    .py(ui_length(28.0))
+                                    .flex()
+                                    .justify_center()
+                                    .text_size(ui_length(12.2))
+                                    .text_color(t.subtle_text.to_hsla())
+                                    .child(tr.palette_empty)
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(ui_length(3.0))
+                                    .children(rows)
+                                    .into_any_element()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .px(ui_length(14.0))
+                            .py(ui_length(8.0))
+                            .bg(t.panel)
+                            .border_t_1()
+                            .border_color(t.border_subtle.to_hsla())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(ui_length(12.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(ui_length(14.0))
+                                    .child(key_hint(t, "↑↓", tr.palette_footer_nav))
+                                    .child(key_hint(t, "Enter", tr.palette_footer_run))
+                                    .child(key_hint(t, "Esc", tr.palette_footer_dismiss)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(ui_length(11.0))
+                                    .text_color(t.subtle_text.to_hsla())
+                                    .child(tr.palette_footer_brand),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
 
-        render_modal_overlay(
-            t,
-            "modal-command-palette",
-            tr.palette_title,
-            body,
-            progress,
-            interactive,
+    fn render_close_prompt_modal(
+        &self,
+        t: &Theme,
+        progress: f32,
+        interactive: bool,
+        scrim_corners: Corners<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (lang, remember_choice) = {
+            let g = self.app.lock().expect("app lock");
+            (g.language, g.close_remember_choice)
+        };
+        let tr = lang.tr();
+        let tray_supported = self.tray_available;
+        let prog = progress.clamp(0.0, 1.0);
+        let scrim_c = t.scrim.alpha(t.scrim.a * prog);
+        let body_text = if tray_supported {
+            tr.close_prompt_body_tray
+        } else {
+            tr.close_prompt_body_no_tray
+        };
+        let tray_btn_label = if tray_supported {
+            tr.close_prompt_hide_tray
+        } else {
+            tr.close_prompt_minimize
+        };
+
+        let p = *t;
+        let remember_label = tr.close_prompt_remember;
+        let on_toggle_remember = cx.listener(|this, _, _, cx| {
+            let mut g = this.app.lock().expect("app lock");
+            g.close_remember_choice = !g.close_remember_choice;
+            drop(g);
+            cx.notify();
+        });
+        let checkbox = with_focus_visible(move |show_focus| {
+            div()
+                .id("waldo-remember-close-choice")
+                .flex()
+                .items_center()
+                .gap(ui_length(8.0))
+                .px(ui_length(4.0))
+                .py(ui_length(4.0))
+                .rounded(ui_length(p.radius_sm))
+                .border_1()
+                .border_color(Color::TRANSPARENT.to_hsla())
+                .text_size(ui_length(12.0))
+                .text_color(p.text.to_hsla())
+                .when(interactive, |row| {
+                    row.tab_index(0)
+                        .when(show_focus, |row| {
+                            row.focus(move |style| style.border_color(p.accent.to_hsla()))
+                        })
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(p.hover))
+                        .on_click(on_toggle_remember)
+                })
+                .child(
+                    div()
+                        .w(ui_length(15.0))
+                        .h(ui_length(15.0))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(ui_length(4.0))
+                        .border_1()
+                        .border_color(if remember_choice {
+                            p.accent.to_hsla()
+                        } else {
+                            p.border_strong.to_hsla()
+                        })
+                        .when(remember_choice, |box_el| {
+                            box_el
+                                .bg(p.accent)
+                                .child(svg_icon(IconName::Check, 10.5, p.on_accent))
+                        }),
+                )
+                .child(remember_label)
+                .into_any_element()
+        });
+
+        apply_stateful_corners(
+            div().id("waldo-close-prompt-backdrop").absolute().inset_0(),
             scrim_corners,
-            cx.listener(|this, _, window, cx| {
-                this.app
-                    .lock()
-                    .expect("app lock")
-                    .close_dialog(ActiveDialog::CommandPalette);
-                window.focus(&this.root_focus);
-                cx.notify();
-            }),
+        )
+        .p(ui_length(20.0))
+        .bg(scrim_c)
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(interactive, |backdrop| {
+            backdrop
+                .occlude()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.app
+                        .lock()
+                        .expect("app lock")
+                        .close_dialog(ActiveDialog::ClosePrompt);
+                    window.focus(&this.root_focus, cx);
+                    cx.notify();
+                }))
+        })
+        .child(
+            div()
+                .id("waldo-close-prompt-card")
+                .tab_group()
+                .tab_stop(false)
+                .opacity(prog)
+                .mt(lerp_px(10.0, 0.0, prog))
+                .when(interactive, |card| {
+                    card.on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(|_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                })
+                .w(ui_length(440.0))
+                .max_w_full()
+                .px(ui_length(22.0))
+                .py(ui_length(18.0))
+                .rounded(ui_length(t.radius_lg))
+                .border_1()
+                .border_color(t.border_strong.to_hsla())
+                .bg(t.surface)
+                .shadow_xl()
+                .flex()
+                .flex_col()
+                .gap(ui_length(14.0))
+                .child(
+                    div()
+                        .text_size(ui_length(15.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(t.text.to_hsla())
+                        .child(tr.close_prompt_title),
+                )
+                .child(
+                    div()
+                        .text_size(ui_length(12.5))
+                        .text_color(t.muted.to_hsla())
+                        .child(body_text),
+                )
+                .child(div().flex().child(checkbox))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(ui_length(8.0))
+                        .pt(ui_length(2.0))
+                        .child(waldo_button(
+                            "waldo-close-cancel",
+                            t,
+                            tr.btn_cancel,
+                            ButtonVariant::Ghost,
+                            ButtonSize::Small,
+                            None,
+                            false,
+                            !interactive,
+                            None,
+                            cx.listener(|this, _, window, cx| {
+                                this.app
+                                    .lock()
+                                    .expect("app lock")
+                                    .close_dialog(ActiveDialog::ClosePrompt);
+                                window.focus(&this.root_focus, cx);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(waldo_button(
+                            "waldo-close-quit",
+                            t,
+                            tr.close_prompt_quit,
+                            ButtonVariant::Outline,
+                            ButtonSize::Small,
+                            None,
+                            false,
+                            !interactive,
+                            None,
+                            cx.listener(|this, _, window, cx| {
+                                {
+                                    let mut g = this.app.lock().expect("app lock");
+                                    let remember = g.close_remember_choice;
+                                    g.close_dialog(ActiveDialog::ClosePrompt);
+                                    if remember {
+                                        g.set_close_action(CloseAction::Quit);
+                                    }
+                                }
+                                this.trigger_process_quit(window, cx);
+                            }),
+                        ))
+                        .child(waldo_button(
+                            "waldo-close-hide-tray",
+                            t,
+                            tray_btn_label,
+                            ButtonVariant::Primary,
+                            ButtonSize::Small,
+                            None,
+                            false,
+                            !interactive,
+                            None,
+                            cx.listener(|this, _, window, cx| {
+                                {
+                                    let mut g = this.app.lock().expect("app lock");
+                                    let remember = g.close_remember_choice;
+                                    g.close_dialog(ActiveDialog::ClosePrompt);
+                                    if remember {
+                                        g.set_close_action(CloseAction::MinimizeToTray);
+                                    }
+                                }
+                                this.hide_window_or_minimize(window, cx);
+                            }),
+                        )),
+                ),
         )
         .into_any_element()
     }
@@ -4595,7 +7627,7 @@ impl WaldoGuiView {
                                 .lock()
                                 .expect("app lock")
                                 .close_dialog(ActiveDialog::OAuthNewClient);
-                            window.focus(&this.root_focus);
+                            window.focus(&this.root_focus, cx);
                             cx.notify();
                         }),
                     ))
@@ -4637,7 +7669,7 @@ impl WaldoGuiView {
                             }
                             if let Some(val) = copied_val {
                                 cx.write_to_clipboard(ClipboardItem::new_string(val));
-                                window.focus(&this.root_focus);
+                                window.focus(&this.root_focus, cx);
                             }
                             cx.notify();
                         }),
@@ -4657,7 +7689,7 @@ impl WaldoGuiView {
                     .lock()
                     .expect("app lock")
                     .close_dialog(ActiveDialog::OAuthNewClient);
-                window.focus(&this.root_focus);
+                window.focus(&this.root_focus, cx);
                 cx.notify();
             }),
         )
@@ -4926,7 +7958,7 @@ impl WaldoGuiView {
                                 .lock()
                                 .expect("app lock")
                                 .close_dialog(ActiveDialog::WorkspaceEditor);
-                            window.focus(&this.root_focus);
+                            window.focus(&this.root_focus, cx);
                             cx.notify();
                         }),
                     ))
@@ -4959,7 +7991,7 @@ impl WaldoGuiView {
                                 }
                             }
                             if saved {
-                                window.focus(&this.root_focus);
+                                window.focus(&this.root_focus, cx);
                             }
                             cx.notify();
                         }),
@@ -4979,7 +8011,7 @@ impl WaldoGuiView {
                     .lock()
                     .expect("app lock")
                     .close_dialog(ActiveDialog::WorkspaceEditor);
-                window.focus(&this.root_focus);
+                window.focus(&this.root_focus, cx);
                 cx.notify();
             }),
         )
@@ -5012,7 +8044,7 @@ impl WaldoGuiView {
                     .lock()
                     .expect("app lock")
                     .close_dialog(ActiveDialog::ConfirmFullControl);
-                window.focus(&this.root_focus);
+                window.focus(&this.root_focus, cx);
                 cx.notify();
             }),
             cx.listener(|this, _, window, cx| {
@@ -5023,7 +8055,7 @@ impl WaldoGuiView {
                     g.show_toast(msg);
                     g.close_dialog(ActiveDialog::ConfirmFullControl);
                 }
-                window.focus(&this.root_focus);
+                window.focus(&this.root_focus, cx);
                 cx.notify();
             }),
         )
@@ -5056,7 +8088,7 @@ impl WaldoGuiView {
                     .lock()
                     .expect("app lock")
                     .close_dialog(ActiveDialog::OAuthRevokeAll);
-                window.focus(&this.root_focus);
+                window.focus(&this.root_focus, cx);
                 cx.notify();
             }),
             cx.listener(|this, _, window, cx| {
@@ -5067,7 +8099,7 @@ impl WaldoGuiView {
                     g.show_toast(msg);
                     g.close_dialog(ActiveDialog::OAuthRevokeAll);
                 }
-                window.focus(&this.root_focus);
+                window.focus(&this.root_focus, cx);
                 cx.notify();
             }),
         )
@@ -5113,7 +8145,7 @@ impl WaldoGuiView {
                 g.pending_remove_client = None;
                 g.close_dialog(ActiveDialog::OAuthRemoveClient);
                 drop(g);
-                window.focus(&this.root_focus);
+                window.focus(&this.root_focus, cx);
                 cx.notify();
             }),
             cx.listener(|this, _, window, cx| {
@@ -5128,7 +8160,7 @@ impl WaldoGuiView {
                     }
                     g.close_dialog(ActiveDialog::OAuthRemoveClient);
                 }
-                window.focus(&this.root_focus);
+                window.focus(&this.root_focus, cx);
                 cx.notify();
             }),
         )
@@ -5183,7 +8215,7 @@ impl WaldoGuiView {
                 let mut g = this.app.lock().expect("app lock");
                 g.close_dialog(ActiveDialog::WorkspaceRemoveConfirm);
                 drop(g);
-                window.focus(&this.root_focus);
+                window.focus(&this.root_focus, cx);
                 cx.notify();
             }),
             cx.listener(|this, _, window, cx| {
@@ -5202,7 +8234,7 @@ impl WaldoGuiView {
                     }
                     g.close_dialog(ActiveDialog::WorkspaceRemoveConfirm);
                 }
-                window.focus(&this.root_focus);
+                window.focus(&this.root_focus, cx);
                 cx.notify();
             }),
         )

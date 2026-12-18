@@ -1,4 +1,5 @@
 use crate::config::{AuditConfig, DEFAULT_MAX_AUDIT_LOG_SIZE_MB};
+use crate::tools::tasks::TaskAuditMeta;
 use crate::truncate::format_size;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,12 @@ pub struct AuditRecord<'a> {
     pub node_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tunnel_rtt_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_task_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_title: Option<&'a str>,
     pub tool: &'a str,
     pub arguments: &'a Value,
     pub status: &'a str,
@@ -49,6 +56,12 @@ pub struct AuditEntry {
     pub node_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tunnel_rtt_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_title: Option<String>,
     pub tool: String,
     #[serde(default)]
     pub arguments: Value,
@@ -220,17 +233,51 @@ impl AuditLogger {
         duration_ms: u128,
         error: Option<&str>,
     ) {
+        self.record_compacted_with_node_and_task(
+            session_id,
+            client_id,
+            node_id,
+            tunnel_rtt_ms,
+            None,
+            tool,
+            arguments,
+            status,
+            duration_ms,
+            error,
+        )
+        .await;
+    }
+
+    /// Record an audit entry including distributed worker `node_id`, tunnel RTT, and optional task lineage.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_compacted_with_node_and_task(
+        &self,
+        session_id: Option<&str>,
+        client_id: Option<&str>,
+        node_id: Option<&str>,
+        tunnel_rtt_ms: Option<u64>,
+        task_meta: Option<&TaskAuditMeta>,
+        tool: &str,
+        arguments: Value,
+        status: &str,
+        duration_ms: u128,
+        error: Option<&str>,
+    ) {
         let timestamp = Utc::now().to_rfc3339();
         let sanitized_args = if self.redact_secrets.load(Ordering::Relaxed) {
             sanitize_audit_arguments(&arguments, true)
         } else {
             compact_audit_arguments(&arguments)
         };
+        let task_id_ref = task_meta.and_then(|m| m.task_id.as_deref());
+        let parent_task_id_ref = task_meta.and_then(|m| m.parent_task_id.as_deref());
+        let task_title_ref = task_meta.and_then(|m| m.task_title.as_deref());
 
         tracing::info!(
             target: "waldo::audit",
             tool = tool,
             node = node_id.unwrap_or("local"),
+            task_id = task_id_ref.unwrap_or("-"),
             status = status,
             duration_ms = duration_ms,
             rtt_ms = tunnel_rtt_ms.unwrap_or(0),
@@ -248,6 +295,9 @@ impl AuditLogger {
                 client_id,
                 node_id,
                 tunnel_rtt_ms,
+                task_id: task_id_ref,
+                parent_task_id: parent_task_id_ref,
+                task_title: task_title_ref,
                 tool,
                 arguments: &sanitized_args,
                 status,
@@ -269,6 +319,9 @@ impl AuditLogger {
                 client_id: client_id.map(String::from),
                 node_id: node_id.map(String::from),
                 tunnel_rtt_ms,
+                task_id: task_id_ref.map(String::from),
+                parent_task_id: parent_task_id_ref.map(String::from),
+                task_title: task_title_ref.map(String::from),
                 tool: tool.to_string(),
                 arguments: sanitized_args,
                 status: status.to_string(),

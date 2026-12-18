@@ -5,10 +5,10 @@ use crate::cluster::{PeerConnectionPhase, protocol::RemoteAdminAction};
 use crate::config::{SecurityMode, WorkspaceProfile};
 use crate::gui::assets::{IconName, svg_icon};
 use crate::gui::components::{
-    ButtonSize, ButtonVariant, render_access_toggle_chip, render_alert_dialog_overlay,
-    render_hero_surface_with_glow, render_modal_overlay, render_pill_item,
-    render_sliding_pill_group, render_status_dot, surface_card, text_tooltip, waldo_button,
-    waldo_button_with_spinner,
+    ButtonSize, ButtonVariant, inline_kpi_item, inline_kpi_numeral, render_access_toggle_chip,
+    render_alert_dialog_overlay, render_hero_surface_with_glow, render_modal_overlay,
+    render_pill_item, render_sliding_pill_group, render_status_dot, surface_card, text_tooltip,
+    waldo_button, waldo_button_with_spinner,
 };
 use crate::gui::views::WaldoGuiView;
 use crate::gui::{
@@ -678,9 +678,7 @@ impl WaldoGuiView {
             ),
         ];
 
-        let hero_radius = if wide { 16.0 } else { 22.0 };
-        let hero_px = if wide { 24.0 } else { 22.0 };
-        let hero_py = if wide { 22.0 } else { 20.0 };
+        let hero_radius = if wide { 15.0 } else { 22.0 };
 
         let hero_card = render_hero_surface_with_glow(
             t,
@@ -689,165 +687,128 @@ impl WaldoGuiView {
             hero_radius,
             div()
                 .w_full()
-                .px(px(hero_px))
-                .py(px(hero_py))
-                .gap(px(16.0))
+                .p(perch_ui::ui_length(22.0))
+                .gap(perch_ui::ui_length(18.0))
                 .flex()
                 .flex_col()
-                // Row 1: Local Host Identity + 2 Focused CTAs
+                // Row 1: Eyebrow Status + 20px Bold Host Identity + Focused CTAs (Preen Hero Standard)
                 .child(
                     div()
                         .w_full()
                         .flex()
-                        .when(!wide, |d| d.flex_wrap())
+                        .flex_wrap()
+                        .items_start()
                         .justify_between()
-                        .items_center()
-                        .gap(px(16.0))
+                        .gap(perch_ui::ui_length(16.0))
                         .child(
                             div()
                                 .flex_1()
-                                .when(wide, |d| d.min_w_0())
-                                .when(!wide, |d| d.min_w(px(230.0)))
+                                .min_w(perch_ui::ui_length(260.0))
                                 .flex()
-                                .items_center()
-                                .gap(px(13.0))
+                                .flex_col()
+                                .gap(perch_ui::ui_length(6.0))
                                 .child(
                                     div()
-                                        .w(px(42.0))
-                                        .h(px(42.0))
-                                        .rounded(px(11.0))
-                                        .bg(t.selection)
                                         .flex()
                                         .items_center()
-                                        .justify_center()
-                                        .flex_none()
-                                        .child(svg_icon(IconName::Cpu, 20.0, t.accent)),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(4.0))
+                                        .gap(perch_ui::ui_length(7.0))
+                                        .flex_wrap()
+                                        .child(render_status_dot(
+                                            if is_mesh_active {
+                                                t.success_bright
+                                            } else {
+                                                t.muted
+                                            },
+                                            pulse,
+                                            is_mesh_active,
+                                        ))
                                         .child(
                                             div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(8.0))
-                                                .flex_wrap()
-                                                .child(
-                                                    div()
-                                                        .text_size(px(19.5))
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .text_color(t.text.to_hsla())
-                                                        .child(snap.local_node_alias.clone()),
-                                                )
-                                                .child(waldo_button(
-                                                    "nodes-hero-edit-local-alias",
-                                                    t,
-                                                    tr.nodes_tip_edit_alias,
-                                                    ButtonVariant::Ghost,
-                                                    ButtonSize::Small,
-                                                    Some(IconName::Edit),
-                                                    true,
-                                                    false,
-                                                    Some(tr.nodes_tip_edit_alias.into()),
-                                                    cx.listener(move |this, _, window, cx| {
-                                                        {
-                                                            let mut g =
-                                                                this.app.lock().expect("app lock");
-                                                            g.open_local_node_alias_editor();
-                                                        }
-                                                        this.sync_inputs_from_app(wide, cx);
-                                                        this.node_alias_input
-                                                            .read(cx)
-                                                            .focus(window);
-                                                        cx.notify();
-                                                    }),
-                                                ))
-                                                .child(
-                                                    div()
-                                                        .px(px(8.0))
-                                                        .py(px(1.5))
-                                                        .rounded(px(999.0))
-                                                        .bg(t.selection)
-                                                        .text_size(px(10.5))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(t.accent.to_hsla())
-                                                        .child(tr.nodes_local_badge),
-                                                )
-                                                .child(render_status_dot(
-                                                    if is_mesh_active {
-                                                        t.success
-                                                    } else {
-                                                        t.muted
-                                                    },
-                                                    pulse,
-                                                    is_mesh_active,
-                                                )),
+                                                .font_family("monospace")
+                                                .text_size(perch_ui::ui_length(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.muted.to_hsla())
+                                                .child(tunnel_url),
                                         )
                                         .child(
                                             div()
+                                                .id("nodes-copy-local-fp")
+                                                .px(px(7.0))
+                                                .py(px(1.5))
+                                                .rounded(px(6.0))
+                                                .bg(t.panel.alpha(0.65))
+                                                .cursor_pointer()
+                                                .tooltip(text_tooltip(tr.nodes_fp_copy_tip))
+                                                .hover(|s| s.opacity(0.88))
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(10.0))
-                                                .flex_wrap()
+                                                .gap(px(5.0))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(
+                                                            fp_for_copy.clone(),
+                                                        ),
+                                                    );
+                                                    let mut g = this.app.lock().expect("app lock");
+                                                    let msg = g.language.tr().nodes_fp_copied_toast;
+                                                    g.show_toast(msg);
+                                                    drop(g);
+                                                    cx.notify();
+                                                }))
                                                 .child(
                                                     div()
                                                         .font_family("monospace")
-                                                        .text_size(px(11.5))
-                                                        .text_color(t.muted.to_hsla())
-                                                        .child(tunnel_url),
+                                                        .text_size(px(11.0))
+                                                        .text_color(t.accent.to_hsla())
+                                                        .child(snap.local_pubkey_fp.clone()),
                                                 )
-                                                .child(
-                                                    div()
-                                                        .id("nodes-copy-local-fp")
-                                                        .px(px(7.0))
-                                                        .py(px(1.5))
-                                                        .rounded(px(6.0))
-                                                        .bg(t.panel.alpha(0.65))
-                                                        .cursor_pointer()
-                                                        .tooltip(text_tooltip(tr.nodes_fp_copy_tip))
-                                                        .hover(|s| s.opacity(0.88))
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap(px(5.0))
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                cx.write_to_clipboard(
-                                                                    ClipboardItem::new_string(
-                                                                        fp_for_copy.clone(),
-                                                                    ),
-                                                                );
-                                                                let mut g = this
-                                                                    .app
-                                                                    .lock()
-                                                                    .expect("app lock");
-                                                                let msg = g
-                                                                    .language
-                                                                    .tr()
-                                                                    .nodes_fp_copied_toast;
-                                                                g.show_toast(msg);
-                                                                drop(g);
-                                                                cx.notify();
-                                                            },
-                                                        ))
-                                                        .child(
-                                                            div()
-                                                                .font_family("monospace")
-                                                                .text_size(px(11.0))
-                                                                .text_color(t.accent.to_hsla())
-                                                                .child(
-                                                                    snap.local_pubkey_fp.clone(),
-                                                                ),
-                                                        )
-                                                        .child(svg_icon(
-                                                            IconName::Copy,
-                                                            11.0,
-                                                            t.accent,
-                                                        )),
-                                                ),
+                                                .child(svg_icon(IconName::Copy, 11.0, t.accent)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .flex_wrap()
+                                        .child(
+                                            div()
+                                                .text_size(perch_ui::ui_length(20.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(t.text.to_hsla())
+                                                .child(snap.local_node_alias.clone()),
+                                        )
+                                        .child(waldo_button(
+                                            "nodes-hero-edit-local-alias",
+                                            t,
+                                            tr.nodes_tip_edit_alias,
+                                            ButtonVariant::Ghost,
+                                            ButtonSize::Small,
+                                            Some(IconName::Edit),
+                                            true,
+                                            false,
+                                            Some(tr.nodes_tip_edit_alias.into()),
+                                            cx.listener(move |this, _, window, cx| {
+                                                {
+                                                    let mut g = this.app.lock().expect("app lock");
+                                                    g.open_local_node_alias_editor();
+                                                }
+                                                this.sync_inputs_from_app(wide, cx);
+                                                this.node_alias_input
+                                                    .update(cx, |inp, cx| inp.focus(window, cx));
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(
+                                            div()
+                                                .px(px(8.0))
+                                                .py(px(1.5))
+                                                .rounded(px(999.0))
+                                                .bg(t.selection)
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(t.accent.to_hsla())
+                                                .child(tr.nodes_local_badge),
                                         ),
                                 ),
                         )
@@ -855,15 +816,16 @@ impl WaldoGuiView {
                             div()
                                 .flex_none()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
                                 .justify_end()
-                                .gap(px(10.0))
+                                .gap(perch_ui::ui_length(8.0))
                                 .child(waldo_button(
                                     "nodes-open-join-modal-btn",
                                     t,
                                     tr.nodes_btn_join_upstream,
                                     ButtonVariant::Outline,
-                                    ButtonSize::Normal,
+                                    ButtonSize::Small,
                                     Some(IconName::Link),
                                     false,
                                     false,
@@ -878,7 +840,8 @@ impl WaldoGuiView {
                                             g.open_dialog(ActiveDialog::NodeJoinUpstream);
                                         }
                                         this.sync_inputs_from_app(wide, cx);
-                                        this.join_uri_input.read(cx).focus(window);
+                                        this.join_uri_input
+                                            .update(cx, |inp, cx| inp.focus(window, cx));
                                         cx.notify();
                                     }),
                                 ))
@@ -887,7 +850,7 @@ impl WaldoGuiView {
                                     t,
                                     tr.nodes_btn_invite,
                                     ButtonVariant::Primary,
-                                    ButtonSize::Normal,
+                                    ButtonSize::Small,
                                     Some(IconName::Plus),
                                     false,
                                     false,
@@ -902,59 +865,56 @@ impl WaldoGuiView {
                                 )),
                         ),
                 )
-                // Row 2: 3-Column Glanceable KPI Strip
-                .child(div().w_full().pt(px(4.0)).flex().items_center().children(
-                    kpi_items.into_iter().enumerate().flat_map(
-                        |(idx, (kpi_id, val, label, num_color, target_tab, toggle_local))| {
-                            let mut els: Vec<AnyElement> = Vec::with_capacity(2);
-                            if idx > 0 {
+                // Row 2: Flat Optical-Aligned Inline KPI Strip (`inline_kpi_strip` standard)
+                .child(
+                    div()
+                        .w_full()
+                        .pt(perch_ui::ui_length(16.0))
+                        .border_t_1()
+                        .border_color(t.accent.alpha(0.14).to_hsla())
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(perch_ui::ui_length(24.0))
+                        .children(kpi_items.into_iter().enumerate().flat_map(
+                            |(idx, (kpi_id, val, label, num_color, target_tab, toggle_local))| {
+                                let mut els: Vec<AnyElement> = Vec::with_capacity(2);
+                                if idx > 0 {
+                                    els.push(
+                                        div()
+                                            .w(px(1.0))
+                                            .h(perch_ui::ui_length(18.0))
+                                            .flex_none()
+                                            .bg(t.accent.alpha(0.16))
+                                            .into_any_element(),
+                                    );
+                                }
                                 els.push(
                                     div()
-                                        .w(px(1.0))
-                                        .h(px(38.0))
-                                        .flex_none()
-                                        .bg(metric_divider)
+                                        .id(kpi_id)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let mut g = this.app.lock().expect("app lock");
+                                            g.nodes_subtab = target_tab;
+                                            if toggle_local
+                                                && !g.expanded_worker_nodes.remove("local")
+                                            {
+                                                g.expanded_worker_nodes.insert("local".to_string());
+                                            }
+                                            drop(g);
+                                            cx.notify();
+                                        }))
+                                        .child(inline_kpi_item(
+                                            t,
+                                            inline_kpi_numeral(val, num_color),
+                                            label,
+                                        ))
                                         .into_any_element(),
                                 );
-                            }
-                            els.push(
-                                div()
-                                    .id(kpi_id)
-                                    .flex_1()
-                                    .pl(px(if idx == 0 { 2.0 } else { 20.0 }))
-                                    .gap(px(4.0))
-                                    .flex()
-                                    .flex_col()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let mut g = this.app.lock().expect("app lock");
-                                        g.nodes_subtab = target_tab;
-                                        if toggle_local && !g.expanded_worker_nodes.remove("local")
-                                        {
-                                            g.expanded_worker_nodes.insert("local".to_string());
-                                        }
-                                        drop(g);
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        div()
-                                            .text_size(px(22.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(num_color.to_hsla())
-                                            .child(val),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .text_color(t.muted.to_hsla())
-                                            .child(label),
-                                    )
-                                    .into_any_element(),
-                            );
-                            els
-                        },
-                    ),
-                ))
+                                els
+                            },
+                        )),
+                )
                 // Row 3: Compact Inline Capability Toggle Bar (Tooltips replace manual prose)
                 .child(
                     div()
@@ -1256,8 +1216,9 @@ impl WaldoGuiView {
                                                         }
                                                         this.sync_inputs_from_app(wide, cx);
                                                         this.node_alias_input
-                                                            .read(cx)
-                                                            .focus(window);
+                                                            .update(cx, |inp, cx| {
+                                                                inp.focus(window, cx)
+                                                            });
                                                         cx.notify();
                                                     }),
                                                 ))
@@ -1389,10 +1350,7 @@ impl WaldoGuiView {
                 }
             };
 
-            let mut meta_parts: Vec<String> = Vec::with_capacity(4);
-            if !peer.node_id.is_empty() {
-                meta_parts.push(peer.node_id.clone());
-            }
+            let mut meta_parts: Vec<String> = Vec::with_capacity(3);
             if !peer.os.is_empty() && peer.os != "unknown" {
                 if !peer.arch.is_empty() && peer.arch != "unknown" {
                     meta_parts.push(format!("{}/{}", peer.os, peer.arch));
@@ -1405,9 +1363,8 @@ impl WaldoGuiView {
                 && !url.is_empty()
             {
                 meta_parts.push(url.clone());
-            }
-            if !peer.pubkey_fp.is_empty() {
-                meta_parts.push(peer.pubkey_fp.clone());
+            } else if !peer.workspaces.is_empty() {
+                meta_parts.push(lang.fmt_node_ws_count(peer.workspaces.len()));
             }
             let meta_line = meta_parts.join(" · ");
 
@@ -1659,7 +1616,8 @@ impl WaldoGuiView {
                                             g.open_dialog(ActiveDialog::WorkspaceEditor);
                                         }
                                         this.sync_inputs_from_app(wide, cx);
-                                        this.ws_path_input.read(cx).focus(window);
+                                        this.ws_path_input
+                                            .update(cx, |inp, cx| inp.focus(window, cx));
                                         cx.notify();
                                     }),
                                 ))
@@ -1820,7 +1778,7 @@ impl WaldoGuiView {
                 .map(|tr_entry| tr_entry.phase.clone());
             let peer_upgrade_btn_el: Option<AnyElement> = if let Some(phase) = active_upgrade_phase
             {
-                let label = match phase {
+                let tip = match phase {
                     crate::gui::PeerUpgradePhase::Upgrading => tr.nodes_btn_upgrading,
                     crate::gui::PeerUpgradePhase::Restarting { .. } => tr.nodes_btn_restarting,
                 };
@@ -1828,14 +1786,14 @@ impl WaldoGuiView {
                     waldo_button_with_spinner(
                         ("peer-upgrading-btn", p_idx),
                         t,
-                        label,
+                        tr.nodes_btn_upgrade,
                         ButtonVariant::Outline,
                         ButtonSize::Small,
                         Some(IconName::Refresh),
                         true,
                         false,
                         true,
-                        None,
+                        Some(tip.into()),
                         |_, _, _| {},
                     )
                     .into_any_element(),
@@ -1973,8 +1931,7 @@ impl WaldoGuiView {
                                                                             wide, cx,
                                                                         );
                                                                         this.node_alias_input
-                                                                            .read(cx)
-                                                                            .focus(window);
+                                                                            .update(cx, |inp, cx| inp.focus(window, cx));
                                                                         cx.notify();
                                                                     },
                                                                 ),
@@ -2259,7 +2216,8 @@ impl WaldoGuiView {
                                             g.open_dialog(ActiveDialog::NodeJoinUpstream);
                                         }
                                         this.sync_inputs_from_app(wide, cx);
-                                        this.join_uri_input.read(cx).focus(window);
+                                        this.join_uri_input
+                                            .update(cx, |inp, cx| inp.focus(window, cx));
                                         cx.notify();
                                     }),
                                 ))
@@ -2825,7 +2783,7 @@ impl WaldoGuiView {
                             let msg = g.language.tr().nodes_invite_copied_toast;
                             g.show_toast(msg);
                             drop(g);
-                            window.focus(&this.root_focus);
+                            window.focus(&this.root_focus, cx);
                             cx.notify();
                         }),
                     )),
@@ -2844,7 +2802,7 @@ impl WaldoGuiView {
                     .lock()
                     .expect("app lock")
                     .close_dialog(ActiveDialog::NodeInvite);
-                window.focus(&this.root_focus);
+                window.focus(&this.root_focus, cx);
                 cx.notify();
             }),
         )
@@ -2944,7 +2902,7 @@ impl WaldoGuiView {
                                     g.show_toast(msg);
                                     g.close_dialog(ActiveDialog::NodeJoinUpstream);
                                     drop(g);
-                                    window.focus(&this.root_focus);
+                                    window.focus(&this.root_focus, cx);
                                 }
                                 Err(err) => {
                                     g.join_upstream_form.error = Some(err);
@@ -2968,7 +2926,7 @@ impl WaldoGuiView {
                     .lock()
                     .expect("app lock")
                     .close_dialog(ActiveDialog::NodeJoinUpstream);
-                window.focus(&this.root_focus);
+                window.focus(&this.root_focus, cx);
                 cx.notify();
             }),
         )
@@ -3178,7 +3136,7 @@ impl WaldoGuiView {
                             g.show_toast(msg);
                             g.close_dialog(ActiveDialog::NodeAirlock);
                             drop(g);
-                            window.focus(&this.root_focus);
+                            window.focus(&this.root_focus, cx);
                             cx.notify();
                         }),
                     ))
@@ -3204,7 +3162,7 @@ impl WaldoGuiView {
                             }
                             g.close_dialog(ActiveDialog::NodeAirlock);
                             drop(g);
-                            window.focus(&this.root_focus);
+                            window.focus(&this.root_focus, cx);
                             cx.notify();
                         }),
                     )),
@@ -3223,7 +3181,7 @@ impl WaldoGuiView {
                     .lock()
                     .expect("app lock")
                     .close_dialog(ActiveDialog::NodeAirlock);
-                window.focus(&this.root_focus);
+                window.focus(&this.root_focus, cx);
                 cx.notify();
             }),
         )
@@ -3260,7 +3218,7 @@ impl WaldoGuiView {
                 g.pending_revoke_node_id = None;
                 g.close_dialog(ActiveDialog::NodeRevokeConfirm);
                 drop(g);
-                window.focus(&this.root_focus);
+                window.focus(&this.root_focus, cx);
                 cx.notify();
             }),
             cx.listener(|this, _, window, cx| {
@@ -3272,7 +3230,7 @@ impl WaldoGuiView {
                 }
                 g.close_dialog(ActiveDialog::NodeRevokeConfirm);
                 drop(g);
-                window.focus(&this.root_focus);
+                window.focus(&this.root_focus, cx);
                 cx.notify();
             }),
         )
@@ -3431,7 +3389,7 @@ impl WaldoGuiView {
                                 .lock()
                                 .expect("app lock")
                                 .close_dialog(ActiveDialog::NodeAliasEditor);
-                            window.focus(&this.root_focus);
+                            window.focus(&this.root_focus, cx);
                             cx.notify();
                         }),
                     ))
@@ -3462,7 +3420,7 @@ impl WaldoGuiView {
                                 }
                             }
                             if saved {
-                                window.focus(&this.root_focus);
+                                window.focus(&this.root_focus, cx);
                             }
                             cx.notify();
                         }),
@@ -3482,7 +3440,7 @@ impl WaldoGuiView {
                     .lock()
                     .expect("app lock")
                     .close_dialog(ActiveDialog::NodeAliasEditor);
-                window.focus(&this.root_focus);
+                window.focus(&this.root_focus, cx);
                 cx.notify();
             }),
         )

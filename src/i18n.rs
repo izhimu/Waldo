@@ -4,7 +4,7 @@
 //! keys at compile time and zero allocation / lookup cost at 120fps render time. Dynamic sentences
 //! with pluralization or word-order differences are exposed as typed methods on [`Language`].
 
-use crate::config::SecurityMode;
+use crate::config::{SecurityMode, TaskTrackingMode};
 use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -116,6 +116,100 @@ impl Language {
             (Self::EnUs, SecurityMode::ReadOnly) => "Read-Only",
             (Self::EnUs, SecurityMode::WorkspaceWrite) => "Workspace Write",
             (Self::EnUs, SecurityMode::Full) => "Full Access",
+        }
+    }
+
+    pub const fn task_tracking_desc(self, mode: TaskTrackingMode) -> &'static str {
+        match (self, mode) {
+            (Self::ZhCn, TaskTrackingMode::Off) => "不启用任务分组，所有工具调用按单条记录展示。",
+            (Self::ZhCn, TaskTrackingMode::Optional) => {
+                "默认推荐：简单查询可直接执行，复杂任务与多子任务可自动归组追踪。"
+            }
+            (Self::ZhCn, TaskTrackingMode::Mutations) => {
+                "浏览文件无需建单，修改文件或执行命令前必须先创建任务。"
+            }
+            (Self::ZhCn, TaskTrackingMode::Required) => {
+                "所有文件访问与命令执行都必须关联到具体任务。"
+            }
+            (Self::EnUs, TaskTrackingMode::Off) => {
+                "Turns off task grouping; all tool calls run individually."
+            }
+            (Self::EnUs, TaskTrackingMode::Optional) => {
+                "Recommended: quick reads run directly, while multi-step work groups under tasks."
+            }
+            (Self::EnUs, TaskTrackingMode::Mutations) => {
+                "Browsing runs freely; editing files or running commands requires an active task."
+            }
+            (Self::EnUs, TaskTrackingMode::Required) => {
+                "Requires every file and command call to belong to an active task."
+            }
+        }
+    }
+
+    pub fn fmt_task_group_stats(
+        self,
+        calls: usize,
+        mutations: usize,
+        blocked: usize,
+        total_ms: u128,
+    ) -> String {
+        match self {
+            Self::ZhCn => {
+                let mut parts = vec![format!("{calls} 次调用")];
+                if mutations > 0 {
+                    parts.push(format!("{mutations} 次写入"));
+                }
+                if blocked > 0 {
+                    parts.push(format!("{blocked} 次异常"));
+                }
+                parts.push(format!("{total_ms} ms"));
+                parts.join(" · ")
+            }
+            Self::EnUs => {
+                let call_word = if calls == 1 { "call" } else { "calls" };
+                let mut parts = vec![format!("{calls} {call_word}")];
+                if mutations > 0 {
+                    let mut_word = if mutations == 1 { "edit" } else { "edits" };
+                    parts.push(format!("{mutations} {mut_word}"));
+                }
+                if blocked > 0 {
+                    parts.push(format!("{blocked} blocked"));
+                }
+                parts.push(format!("{total_ms} ms"));
+                parts.join(" · ")
+            }
+        }
+    }
+
+    pub fn fmt_tasks_cleared_toast(self, count: usize) -> String {
+        match self {
+            Self::ZhCn => {
+                if count > 0 {
+                    format!("已清理 {count} 个已结束的内存任务会话")
+                } else {
+                    "当前没有可清理的已结束任务会话".to_string()
+                }
+            }
+            Self::EnUs => {
+                if count > 0 {
+                    format!("Cleared {count} finished in-memory task session(s)")
+                } else {
+                    "No finished in-memory task sessions to clear".to_string()
+                }
+            }
+        }
+    }
+
+    pub fn fmt_task_subtasks_badge(self, count: usize) -> String {
+        match self {
+            Self::ZhCn => format!("{count} 个子任务"),
+            Self::EnUs => {
+                if count == 1 {
+                    "1 subtask".to_string()
+                } else {
+                    format!("{count} subtasks")
+                }
+            }
         }
     }
 
@@ -282,7 +376,8 @@ impl Language {
         client_display: Option<&str>,
         session_id: &str,
     ) -> String {
-        self.fmt_log_detail_node_description(duration_ms, None, client_display, session_id)
+        let sess = Some(session_id).filter(|s| !s.trim().is_empty() && *s != "-");
+        self.fmt_log_detail_node_description(duration_ms, None, client_display, sess)
     }
 
     pub fn fmt_log_detail_node_description(
@@ -290,28 +385,36 @@ impl Language {
         duration_ms: u128,
         node_display: Option<&str>,
         client_display: Option<&str>,
-        session_id: &str,
+        session_id: Option<&str>,
     ) -> String {
         match self {
             Self::ZhCn => {
                 let n = node_display
                     .filter(|s| !s.trim().is_empty())
-                    .map(|name| format!("节点 {name} · "))
+                    .map(|name| format!("{name} · "))
                     .unwrap_or_default();
                 let c = client_display
-                    .map(|name| format!(" · 客户端 {name}"))
+                    .map(|name| format!(" · {name}"))
                     .unwrap_or_default();
-                format!("{n}耗时 {duration_ms} ms{c} · 会话 {session_id}")
+                let s = session_id
+                    .filter(|id| !id.trim().is_empty() && *id != "-")
+                    .map(|id| format!(" · 会话 {id}"))
+                    .unwrap_or_default();
+                format!("{n}耗时 {duration_ms} ms{c}{s}")
             }
             Self::EnUs => {
                 let n = node_display
                     .filter(|s| !s.trim().is_empty())
-                    .map(|name| format!("Node {name} · "))
+                    .map(|name| format!("{name} · "))
                     .unwrap_or_default();
                 let c = client_display
-                    .map(|name| format!(" · Client {name}"))
+                    .map(|name| format!(" · {name}"))
                     .unwrap_or_default();
-                format!("{n}Duration {duration_ms} ms{c} · Session {session_id}")
+                let s = session_id
+                    .filter(|id| !id.trim().is_empty() && *id != "-")
+                    .map(|id| format!(" · Session {id}"))
+                    .unwrap_or_default();
+                format!("{n}{duration_ms} ms{c}{s}")
             }
         }
     }
@@ -882,6 +985,19 @@ impl Language {
         }
     }
 
+    pub fn fmt_node_ws_count(self, ws_count: usize) -> String {
+        match self {
+            Self::ZhCn => format!("{ws_count} 个工作区"),
+            Self::EnUs => {
+                if ws_count == 1 {
+                    "1 workspace".to_string()
+                } else {
+                    format!("{ws_count} workspaces")
+                }
+            }
+        }
+    }
+
     pub fn fmt_node_host_meta(
         self,
         os: &str,
@@ -1028,6 +1144,8 @@ pub struct I18n {
 
     // Sidebar & Top Chrome
     pub sidebar_running: &'static str,
+    pub sidebar_stdio_ready: &'static str,
+    pub sidebar_peer_running: &'static str,
     pub sidebar_needs_setup: &'static str,
     pub sidebar_paused: &'static str,
     pub top_search_placeholder: &'static str,
@@ -1054,7 +1172,9 @@ pub struct I18n {
 
     // Wide Overview Dashboard
     pub hero_ready_title: &'static str,
+    pub hero_peer_ready_title: &'static str,
     pub hero_paused_title: &'static str,
+    pub hero_peer_paused_title: &'static str,
     pub hero_setup_title: &'static str,
     pub hero_paused_sub: &'static str,
     pub hero_setup_sub: &'static str,
@@ -1099,11 +1219,13 @@ pub struct I18n {
     pub compact_headline_ready_1: &'static str,
     pub compact_headline_paused_1: &'static str,
     pub compact_headline_2: &'static str,
+    pub compact_pill_peer_running: &'static str,
     pub compact_pill_paused: &'static str,
     pub compact_pill_setup: &'static str,
     pub compact_tip_pause: &'static str,
     pub compact_tip_start: &'static str,
     pub compact_hero_ready: &'static str,
+    pub compact_hero_peer_ready: &'static str,
     pub compact_hero_paused: &'static str,
     pub compact_endpoint_label: &'static str,
     pub compact_security_title: &'static str,
@@ -1255,11 +1377,6 @@ pub struct I18n {
     pub settings_updates_sub: &'static str,
     pub update_current_version_label: &'static str,
     pub update_target_version_label: &'static str,
-    pub update_channel_label: &'static str,
-    pub update_channel_source_build: &'static str,
-    pub update_channel_macos_dmg: &'static str,
-    pub update_channel_windows_zip: &'static str,
-    pub update_detecting_install: &'static str,
     pub update_badge_available: &'static str,
     pub update_badge_ready: &'static str,
     pub update_badge_failed: &'static str,
@@ -1293,7 +1410,6 @@ pub struct I18n {
     pub update_note_cancelling: &'static str,
     pub update_note_windows_hint: &'static str,
     pub update_note_macos_hint: &'static str,
-    pub update_note_source_build_hint: &'static str,
     pub update_restart_failed_fallback: &'static str,
     pub update_failed_fallback: &'static str,
 
@@ -1302,6 +1418,18 @@ pub struct I18n {
     pub nav_nodes_short: &'static str,
     pub header_nodes_sub: &'static str,
     pub cmd_goto_nodes: &'static str,
+    pub close_prompt_title: &'static str,
+    pub close_prompt_body_tray: &'static str,
+    pub close_prompt_body_no_tray: &'static str,
+    pub close_prompt_remember: &'static str,
+    pub close_prompt_quit: &'static str,
+    pub close_prompt_hide_tray: &'static str,
+    pub close_prompt_minimize: &'static str,
+    pub close_action_ask: &'static str,
+    pub close_action_tray: &'static str,
+    pub close_action_quit: &'static str,
+    pub settings_close_action_label: &'static str,
+    pub settings_close_action_hint: &'static str,
     pub nodes_fp_copy_tip: &'static str,
     pub nodes_fp_copied_toast: &'static str,
     pub nodes_btn_invite: &'static str,
@@ -1321,7 +1449,6 @@ pub struct I18n {
     pub overview_chip_mcp_http: &'static str,
     pub overview_chip_mcp_stdio: &'static str,
     pub overview_stdio_only_sub: &'static str,
-    pub overview_mcp_disabled_hint: &'static str,
     pub btn_copy_stdio_cmd: &'static str,
     pub nodes_feat_local_ws_chip: &'static str,
     pub nodes_feat_local_ws_tip: &'static str,
@@ -1419,6 +1546,77 @@ pub struct I18n {
     pub logs_scope_local_node: &'static str,
     pub logs_syncing_remote_badge: &'static str,
     pub logs_empty_peer_offline: &'static str,
+    pub palette_cat_navigate: &'static str,
+    pub palette_cat_action: &'static str,
+    pub palette_cat_workspace: &'static str,
+    pub palette_cat_node: &'static str,
+    pub palette_cat_logs: &'static str,
+    pub palette_empty: &'static str,
+    pub palette_footer_nav: &'static str,
+    pub palette_footer_run: &'static str,
+    pub palette_footer_dismiss: &'static str,
+    pub palette_footer_brand: &'static str,
+    pub cmd_detail_overview: &'static str,
+    pub cmd_detail_workspaces: &'static str,
+    pub cmd_detail_nodes: &'static str,
+    pub cmd_detail_logs: &'static str,
+    pub cmd_detail_oauth: &'static str,
+    pub cmd_detail_settings: &'static str,
+    pub cmd_detail_toggle_server: &'static str,
+    pub cmd_detail_copy_endpoint: &'static str,
+    pub cmd_detail_mode_readonly: &'static str,
+    pub cmd_detail_mode_write: &'static str,
+    pub cmd_detail_toggle_theme: &'static str,
+    pub cmd_detail_toggle_lang: &'static str,
+    pub cmd_detail_check_updates: &'static str,
+    pub cmd_detail_search_logs: &'static str,
+    pub settings_task_section: &'static str,
+    pub settings_task_mode_label: &'static str,
+    pub settings_task_mode_off: &'static str,
+    pub settings_task_mode_optional: &'static str,
+    pub settings_task_mode_mutations: &'static str,
+    pub settings_task_mode_required: &'static str,
+    pub settings_multi_agent_title: &'static str,
+    pub settings_multi_agent_badge: &'static str,
+    pub settings_multi_agent_desc: &'static str,
+    pub toast_task_settings_updated: &'static str,
+    pub logs_view_stream: &'static str,
+    pub logs_view_tasks: &'static str,
+    pub logs_tasks_empty: &'static str,
+    pub logs_untracked_group_title: &'static str,
+    pub task_status_active: &'static str,
+    pub task_status_completed: &'static str,
+    pub task_status_failed: &'static str,
+    pub task_status_cancelled: &'static str,
+    pub task_status_expired: &'static str,
+    pub nav_tasks: &'static str,
+    pub nav_tasks_short: &'static str,
+    pub cmd_goto_tasks: &'static str,
+    pub cmd_detail_tasks: &'static str,
+    pub palette_cat_task: &'static str,
+    pub tasks_kpi_active: &'static str,
+    pub tasks_kpi_subtasks: &'static str,
+    pub tasks_kpi_completed: &'static str,
+    pub tasks_kpi_issues: &'static str,
+    pub tasks_policy_chip_multi_agent: &'static str,
+    pub tasks_search_placeholder: &'static str,
+    pub tasks_filter_all: &'static str,
+    pub tasks_filter_active: &'static str,
+    pub tasks_filter_completed: &'static str,
+    pub tasks_filter_issues: &'static str,
+    pub tasks_btn_clear_finished: &'static str,
+    pub tasks_btn_expand_all: &'static str,
+    pub tasks_btn_collapse_all: &'static str,
+    pub tasks_tip_copy_id: &'static str,
+    pub tasks_toast_copied_id: &'static str,
+    pub tasks_badge_readonly: &'static str,
+    pub tasks_badge_live: &'static str,
+    pub tasks_touched_files_label: &'static str,
+    pub tasks_empty_title: &'static str,
+    pub tasks_empty_sub: &'static str,
+    pub tasks_disabled_title: &'static str,
+    pub tasks_disabled_sub: &'static str,
+    pub tasks_btn_enable_optional: &'static str,
 }
 
 pub const ZH_CN: I18n = I18n {
@@ -1476,9 +1674,11 @@ pub const ZH_CN: I18n = I18n {
     err_ws_path_duplicate: "该目录已存在于工作区列表中",
 
     sidebar_running: "服务运行中",
+    sidebar_stdio_ready: "Stdio 就绪",
+    sidebar_peer_running: "节点互联中",
     sidebar_needs_setup: "服务需配置",
     sidebar_paused: "服务已暂停",
-    top_search_placeholder: "搜索或执行命令",
+    top_search_placeholder: "搜索…",
 
     airlock_later: "稍后处理",
     airlock_eyebrow: "本机批准接入",
@@ -1500,7 +1700,9 @@ pub const ZH_CN: I18n = I18n {
     banner_verify_and_approve: "核对并批准",
 
     hero_ready_title: "本地 MCP 服务已就绪",
+    hero_peer_ready_title: "节点互联服务已就绪",
     hero_paused_title: "本地 MCP 服务已暂停",
+    hero_peer_paused_title: "节点互联服务已暂停",
     hero_setup_title: "本地 MCP 服务待配置",
     hero_paused_sub: "远端 AI 工具接入已临时挂起，点击右侧按钮即可立即恢复监听",
     hero_setup_sub: "请完成下方鉴权或监听地址设置后启动服务",
@@ -1542,11 +1744,13 @@ pub const ZH_CN: I18n = I18n {
     compact_headline_ready_1: "连接已就绪，",
     compact_headline_paused_1: "本地服务已暂停，",
     compact_headline_2: "权限仍在你的掌控中。",
+    compact_pill_peer_running: "节点互联中  ·  点击暂停服务",
     compact_pill_paused: "已暂停  ·  点击启动服务",
     compact_pill_setup: "待配置  ·  点击重试启动",
     compact_tip_pause: "点击暂停本地 MCP 服务",
     compact_tip_start: "点击启动本地 MCP 服务",
     compact_hero_ready: "远端 AI 可以安全接入",
+    compact_hero_peer_ready: "工作区与节点互联运行中",
     compact_hero_paused: "远端 AI 接入已暂时关闭",
     compact_endpoint_label: "MCP 接入地址",
     compact_security_title: "安全权限",
@@ -1570,8 +1774,8 @@ pub const ZH_CN: I18n = I18n {
     toast_syncing_logs: "正在后台同步审计日志…",
     log_default_blocked_reason: "该工具调用已被安全策略拦截或返回执行错误",
     log_blocked_banner_title: "已被安全护栏拦截 / 执行异常",
-    log_diff_heading: "变更内容 (Unified Diff)",
-    log_args_heading: "调用参数 (JSON)",
+    log_diff_heading: "修改对比",
+    log_args_heading: "传入参数",
     btn_copy_json: "复制 JSON",
     btn_close: "关闭",
     toast_copied_log_json: "已复制调用记录 JSON",
@@ -1633,32 +1837,32 @@ pub const ZH_CN: I18n = I18n {
     toast_language_switched: "界面语言已切换为：简体中文",
     settings_window_blur_title: "背景高斯模糊",
     settings_window_blur_badge: "毛玻璃合成",
-    settings_window_blur_desc: "启用系统级窗口背景高斯模糊与半透明毛玻璃层次（macOS Vibrancy、Windows Acrylic、Linux Wayland / Blur my Shell）。",
-    settings_window_blur_fallback_badge: "合成器未支持 · 已回退实色",
-    settings_window_blur_fallback_desc: "当前桌面合成器未提供窗口背景模糊协议（如 GNOME Mutter），已自动回退为实色背景以避免纯透明穿透；在 GNOME 下启用 Blur my Shell 并将 io.waldo.mcp 加入白名单后点击此开关即可重新检测并激活，也可通过环境变量 WALDO_WINDOW_BLUR=1 强制开启。",
-    toast_window_blur_unsupported: "当前合成器未启用背景模糊（GNOME 需在 Blur my Shell 白名单添加 io.waldo.mcp），已保持实色背景",
-    settings_server_card: "服务监听与静态凭证",
-    settings_mcp_http_title: "HTTP MCP 服务",
-    settings_mcp_http_badge: "Streamable HTTP",
-    settings_mcp_http_desc: "对外暴露 POST /mcp 与 OAuth 2.1 接入端点；关闭后立即下线 HTTP MCP 入口，不影响节点互联与 Stdio 服务。",
-    settings_mcp_stdio_title: "Stdio MCP 服务",
-    settings_mcp_stdio_badge: "Local Stdio",
-    settings_mcp_stdio_desc: "允许本机 IDE 与 CLI 客户端通过标准输入输出（waldo stdio / waldo serve --transport stdio）接入；关闭后拒绝本机 Stdio 调用。",
-    settings_bind_label: "HTTP 监听地址 (bind)",
-    settings_bind_placeholder: "127.0.0.1:8787 或 Tailscale IP:8787",
-    settings_bearer_label: "兼容静态 Bearer Token（默认留空禁用；推荐仅通过 OAuth 本机批准签发短期令牌）",
-    settings_bearer_placeholder: "已禁用长效静态 Token（仅 CLI 直连时按需生成）",
-    toast_copied_bearer: "已复制静态 Bearer Token",
-    btn_clear_disable: "清空禁用",
+    settings_window_blur_desc: "启用系统级窗口半透明毛玻璃背景效果。",
+    settings_window_blur_fallback_badge: "当前桌面不支持 · 已使用纯色背景",
+    settings_window_blur_fallback_desc: "当前桌面环境未启用窗口模糊效果，已自动使用纯色背景以确保文字清晰可读。",
+    toast_window_blur_unsupported: "当前桌面未启用窗口模糊效果，已保持纯色背景",
+    settings_server_card: "监听地址与备用密钥",
+    settings_mcp_http_title: "远程网络接入 (HTTP)",
+    settings_mcp_http_badge: "HTTP",
+    settings_mcp_http_desc: "允许云端或远程 AI 客户端通过网络连接到本机；关闭后仅停止网络接入，不影响节点互联与本地命令行连接。",
+    settings_mcp_stdio_title: "本机工具直连 (Stdio)",
+    settings_mcp_stdio_badge: "本机",
+    settings_mcp_stdio_desc: "允许本机编辑器与命令行 AI 工具直接通过 waldo stdio 连接使用。",
+    settings_bind_label: "HTTP 监听地址",
+    settings_bind_placeholder: "127.0.0.1:8787 或局域网/内网 IP:8787",
+    settings_bearer_label: "备用固定密钥（默认留空关闭，推荐使用本机配对码授权）",
+    settings_bearer_placeholder: "未启用固定密钥（仅脚本直连时按需生成）",
+    toast_copied_bearer: "已复制备用密钥",
+    btn_clear_disable: "清空关闭",
     btn_generate: "生成",
-    settings_env_token_override: "检测到环境变量 $WALDO_AUTH_TOKEN，运行时优先生效",
-    settings_allow_unauth_title: "允许无鉴权访问",
-    settings_allow_unauth_badge: "仅限离线调试",
-    settings_allow_unauth_desc: "跳过 OAuth 与 Bearer Token 校验；仅用于本机离线联调，切勿绑定公网或局域网地址。",
-    btn_save_restart_server: "保存并重启监听",
-    toast_saved_server_settings: "网络与凭证设置已保存并重启监听",
+    settings_env_token_override: "已检测到环境变量 WALDO_AUTH_TOKEN，优先使用该配置",
+    settings_allow_unauth_title: "免验证访问",
+    settings_allow_unauth_badge: "仅限本地调试",
+    settings_allow_unauth_desc: "无需授权即可调用工具；仅限本机离线调试，请勿在局域网或公网开启。",
+    btn_save_restart_server: "保存并重启服务",
+    toast_saved_server_settings: "监听与凭证设置已保存并生效",
     settings_security_card: "工作区沙箱与安全护栏",
-    settings_roots_label: "允许访问的工作区根目录 (allowed_roots)",
+    settings_roots_label: "允许访问的工作区目录",
     tip_remove_workspace: "移除该工作区目录",
     settings_add_root_placeholder: "输入工作区目录路径…",
     btn_add: "添加",
@@ -1693,11 +1897,6 @@ pub const ZH_CN: I18n = I18n {
     settings_updates_sub: "从 GitHub Releases 获取经 SHA-256 校验的正式发行版本。",
     update_current_version_label: "当前运行版本",
     update_target_version_label: "最新目标版本",
-    update_channel_label: "当前安装形态",
-    update_channel_source_build: "源码本地构建",
-    update_channel_macos_dmg: "macOS 应用包 (DMG)",
-    update_channel_windows_zip: "Windows 便携版 (ZIP)",
-    update_detecting_install: "正在检测当前安装方式…",
     update_badge_available: "发现新版本",
     update_badge_ready: "待重启生效",
     update_badge_failed: "更新失败",
@@ -1731,7 +1930,6 @@ pub const ZH_CN: I18n = I18n {
     update_note_cancelling: "正在取消下载…",
     update_note_windows_hint: "发现新版本后，可在 GitHub Releases 下载与当前安装方式对应的 Setup.exe、MSI 或便携 ZIP。",
     update_note_macos_hint: "发现新版本后，可下载对应架构的 DMG，退出 Waldo 后替换应用。",
-    update_note_source_build_hint: "当前为本地源码构建；正式发行版（Linux tar.gz / DEB / RPM / AppImage、macOS DMG / Headless、Windows MSI / 便携 ZIP）均支持应用内升级。",
     update_restart_failed_fallback: "启动新版 Waldo 失败，请点击重试或手动重启应用。",
     update_failed_fallback: "检查或安装更新失败，请稍后重试。",
 
@@ -1739,6 +1937,18 @@ pub const ZH_CN: I18n = I18n {
     nav_nodes_short: "节点",
     header_nodes_sub: "对等网状互联、节点能力治理与统一工作区调度",
     cmd_goto_nodes: "前往「节点」",
+    close_prompt_title: "关闭 Waldo",
+    close_prompt_body_tray: "收起后 Waldo 将常驻系统托盘，MCP 服务与节点连接继续运行，方便随时恢复窗口。",
+    close_prompt_body_no_tray: "当前桌面未检测到系统托盘，可选择最小化窗口或直接退出 Waldo。",
+    close_prompt_remember: "记住我的选择",
+    close_prompt_quit: "退出 Waldo",
+    close_prompt_hide_tray: "收起到托盘",
+    close_prompt_minimize: "最小化窗口",
+    close_action_ask: "每次询问",
+    close_action_tray: "收起到托盘",
+    close_action_quit: "直接退出",
+    settings_close_action_label: "关闭主窗口时",
+    settings_close_action_hint: "点击窗口关闭按钮时的默认行为，收起到托盘后后台 MCP 服务继续运行。",
     nodes_fp_copy_tip: "点击复制本机设备指纹",
     nodes_fp_copied_toast: "已复制本机设备指纹",
     nodes_btn_invite: "邀请节点",
@@ -1758,7 +1968,6 @@ pub const ZH_CN: I18n = I18n {
     overview_chip_mcp_http: "HTTP MCP",
     overview_chip_mcp_stdio: "Stdio MCP",
     overview_stdio_only_sub: "仅启用本机 Stdio MCP 入口（HTTP /mcp 已关闭）",
-    overview_mcp_disabled_hint: "HTTP 与 Stdio MCP 入口均已关闭（纯节点互联模式）",
     btn_copy_stdio_cmd: "复制命令",
     nodes_feat_local_ws_chip: "共享本机目录",
     nodes_feat_local_ws_tip: "关闭后隐藏本机目录，仅转发已连接的对等节点工作区",
@@ -1856,6 +2065,77 @@ pub const ZH_CN: I18n = I18n {
     logs_scope_local_node: "本机",
     logs_syncing_remote_badge: "正在拉取远端审计…",
     logs_empty_peer_offline: "该对等节点当前离线，重连后即可拉取其远端审计日志",
+    palette_cat_navigate: "导航",
+    palette_cat_action: "快捷操作",
+    palette_cat_workspace: "工作区",
+    palette_cat_node: "节点",
+    palette_cat_logs: "审计检索",
+    palette_empty: "未找到匹配的命令、工作区或节点",
+    palette_footer_nav: "选择",
+    palette_footer_run: "执行",
+    palette_footer_dismiss: "关闭",
+    palette_footer_brand: "Waldo 快捷命令",
+    cmd_detail_overview: "本地服务状态、接入端点与核心运行指标",
+    cmd_detail_workspaces: "管理本地与网格项目工作区及独立权限边界",
+    cmd_detail_nodes: "查看对等网状节点、局域网发现与一键升级",
+    cmd_detail_logs: "检索跨节点 AI 工具调用审计与护栏拦截记录",
+    cmd_detail_oauth: "管理 OAuth 2.1 客户端、短期令牌与授权范围",
+    cmd_detail_settings: "主题外观、监听地址、静态凭证与软件更新",
+    cmd_detail_toggle_server: "切换本地 Streamable HTTP MCP 监听状态",
+    cmd_detail_copy_endpoint: "复制当前 MCP 接入地址至系统剪贴板",
+    cmd_detail_mode_readonly: "禁止写入与命令执行，仅开放安全读取检索",
+    cmd_detail_mode_write: "开放受控文件编辑，继续屏蔽 Shell 命令",
+    cmd_detail_toggle_theme: "在当前深色与浅色主题配对间即时切换",
+    cmd_detail_toggle_lang: "在简体中文与 English 界面语言间即时切换",
+    cmd_detail_check_updates: "打开软件更新页并检查 GitHub Releases 最新发行版",
+    cmd_detail_search_logs: "跳转到活动记录并按此关键字过滤审计日志",
+    settings_task_section: "任务追踪与多任务协作",
+    settings_task_mode_label: "任务追踪方式",
+    settings_task_mode_off: "关闭",
+    settings_task_mode_optional: "按需启用",
+    settings_task_mode_mutations: "修改时必选",
+    settings_task_mode_required: "始终必选",
+    settings_multi_agent_title: "引导 AI 拆分子任务并行处理",
+    settings_multi_agent_badge: "推荐",
+    settings_multi_agent_desc: "遇到复杂工作时，建议 AI 自动拆分为多个互不干扰的子任务并行完成。",
+    toast_task_settings_updated: "已更新任务追踪设置",
+    logs_view_stream: "列表",
+    logs_view_tasks: "按任务",
+    logs_tasks_empty: "暂无任务记录",
+    logs_untracked_group_title: "未归入任务的调用",
+    task_status_active: "进行中",
+    task_status_completed: "已完成",
+    task_status_failed: "失败",
+    task_status_cancelled: "已取消",
+    task_status_expired: "已超时",
+    nav_tasks: "任务",
+    nav_tasks_short: "任务",
+    cmd_goto_tasks: "前往：任务",
+    cmd_detail_tasks: "查看正在进行与已完成的 AI 任务",
+    palette_cat_task: "任务",
+    tasks_kpi_active: "进行中",
+    tasks_kpi_subtasks: "子任务",
+    tasks_kpi_completed: "已完成",
+    tasks_kpi_issues: "失败 / 已取消",
+    tasks_policy_chip_multi_agent: "多任务引导",
+    tasks_search_placeholder: "搜索任务名称、工作区或文件…",
+    tasks_filter_all: "全部",
+    tasks_filter_active: "进行中",
+    tasks_filter_completed: "已完成",
+    tasks_filter_issues: "失败/取消",
+    tasks_btn_clear_finished: "清理已完成",
+    tasks_btn_expand_all: "展开全部",
+    tasks_btn_collapse_all: "收起全部",
+    tasks_tip_copy_id: "点击复制任务编号",
+    tasks_toast_copied_id: "已复制任务编号",
+    tasks_badge_readonly: "只读",
+    tasks_badge_live: "运行中",
+    tasks_touched_files_label: "修改文件",
+    tasks_empty_title: "暂无任务记录",
+    tasks_empty_sub: "没有符合条件的任务记录",
+    tasks_disabled_title: "任务追踪已关闭",
+    tasks_disabled_sub: "开启后，AI 执行的多步任务与子任务将在这里集中展示。",
+    tasks_btn_enable_optional: "开启任务追踪",
 };
 
 pub const EN_US: I18n = I18n {
@@ -1913,9 +2193,11 @@ pub const EN_US: I18n = I18n {
     err_ws_path_duplicate: "This directory is already configured as a workspace",
 
     sidebar_running: "Gateway Running",
+    sidebar_stdio_ready: "Stdio Ready",
+    sidebar_peer_running: "Peer Node Active",
     sidebar_needs_setup: "Setup Required",
     sidebar_paused: "Gateway Paused",
-    top_search_placeholder: "Search or run command",
+    top_search_placeholder: "Search…",
 
     airlock_later: "Later",
     airlock_eyebrow: "LOCAL DEVICE APPROVAL",
@@ -1937,7 +2219,9 @@ pub const EN_US: I18n = I18n {
     banner_verify_and_approve: "Review & Approve",
 
     hero_ready_title: "Local MCP Gateway Ready",
+    hero_peer_ready_title: "Peer Node Service Ready",
     hero_paused_title: "Local MCP Gateway Paused",
+    hero_peer_paused_title: "Peer Node Service Paused",
     hero_setup_title: "Local MCP Gateway Needs Setup",
     hero_paused_sub: "Remote AI tool access is suspended. Click Start Gateway on the right to resume listening.",
     hero_setup_sub: "Complete authentication or bind address setup below to start the gateway.",
@@ -1979,11 +2263,13 @@ pub const EN_US: I18n = I18n {
     compact_headline_ready_1: "Gateway ready,",
     compact_headline_paused_1: "Gateway paused,",
     compact_headline_2: "permissions stay in your hands.",
+    compact_pill_peer_running: "Peer Node  ·  Click to pause",
     compact_pill_paused: "Paused  ·  Click to start",
     compact_pill_setup: "Setup required  ·  Click to retry",
     compact_tip_pause: "Click to pause local MCP gateway",
     compact_tip_start: "Click to start local MCP gateway",
     compact_hero_ready: "Remote AI can connect safely",
+    compact_hero_peer_ready: "Workspaces & peer mesh active",
     compact_hero_paused: "Remote AI access is suspended",
     compact_endpoint_label: "MCP Endpoint URL",
     compact_security_title: "Security Permissions",
@@ -2007,8 +2293,8 @@ pub const EN_US: I18n = I18n {
     toast_syncing_logs: "Syncing audit logs in background…",
     log_default_blocked_reason: "Tool call was blocked by security guardrails or returned an execution error",
     log_blocked_banner_title: "Blocked by Security Guardrail / Execution Error",
-    log_diff_heading: "Changes (Unified Diff)",
-    log_args_heading: "Arguments (JSON)",
+    log_diff_heading: "Changes",
+    log_args_heading: "Arguments",
     btn_copy_json: "Copy JSON",
     btn_close: "Close",
     toast_copied_log_json: "Copied audit record JSON",
@@ -2070,32 +2356,32 @@ pub const EN_US: I18n = I18n {
     toast_language_switched: "Interface language switched to English",
     settings_window_blur_title: "Background Gaussian Blur",
     settings_window_blur_badge: "Frosted Glass",
-    settings_window_blur_desc: "Enable OS-composited Gaussian backdrop blur and frosted glass layering (macOS Vibrancy, Windows Acrylic, Linux Wayland / Blur my Shell).",
-    settings_window_blur_fallback_badge: "Unsupported · Solid Fallback",
-    settings_window_blur_fallback_desc: "Your current desktop compositor does not expose a backdrop-blur protocol (e.g. GNOME Mutter), so Waldo automatically fell back to solid surfaces to avoid unblurred transparency. On GNOME, enable Blur my Shell with io.waldo.mcp whitelisted and click this switch to re-detect, or set WALDO_WINDOW_BLUR=1 to force translucency.",
-    toast_window_blur_unsupported: "Backdrop blur is unavailable on this compositor (on GNOME, whitelist io.waldo.mcp in Blur my Shell); keeping solid background",
-    settings_server_card: "Network Bind & Static Credentials",
-    settings_mcp_http_title: "HTTP MCP Server",
-    settings_mcp_http_badge: "Streamable HTTP",
-    settings_mcp_http_desc: "Expose POST /mcp and OAuth 2.1 endpoints over HTTP; turning off disables HTTP MCP immediately without dropping peer tunnels or Stdio.",
-    settings_mcp_stdio_title: "Stdio MCP Server",
-    settings_mcp_stdio_badge: "Local Stdio",
-    settings_mcp_stdio_desc: "Allow local IDE and CLI clients to connect via stdin/stdout (waldo stdio / waldo serve --transport stdio); turning off blocks local Stdio MCP calls.",
-    settings_bind_label: "HTTP Bind Address (bind)",
-    settings_bind_placeholder: "127.0.0.1:8787 or Tailscale IP:8787",
-    settings_bearer_label: "Compatibility Static Bearer Token (empty = disabled; OAuth short-lived tokens recommended)",
-    settings_bearer_placeholder: "Long-lived static token disabled (generate only for direct CLI use)",
-    toast_copied_bearer: "Copied static Bearer token",
-    btn_clear_disable: "Clear & Disable",
+    settings_window_blur_desc: "Enable translucent frosted-glass window background.",
+    settings_window_blur_fallback_badge: "Unavailable · Solid Background",
+    settings_window_blur_fallback_desc: "Window blur is not enabled on your current desktop, so Waldo uses a solid background to keep text clear.",
+    toast_window_blur_unsupported: "Window blur is unavailable on this desktop; keeping solid background",
+    settings_server_card: "Listen Address & Fallback Token",
+    settings_mcp_http_title: "Remote Network Access (HTTP)",
+    settings_mcp_http_badge: "HTTP",
+    settings_mcp_http_desc: "Allow cloud or remote AI clients to connect over HTTP; turning off stops HTTP access without affecting peer links or local CLI access.",
+    settings_mcp_stdio_title: "Local Tool Access (Stdio)",
+    settings_mcp_stdio_badge: "Local",
+    settings_mcp_stdio_desc: "Allow local editors and CLI AI tools to connect directly via waldo stdio.",
+    settings_bind_label: "HTTP Listen Address",
+    settings_bind_placeholder: "127.0.0.1:8787 or LAN/VPN IP:8787",
+    settings_bearer_label: "Fallback Static Token (leave empty to disable; local pairing approval recommended)",
+    settings_bearer_placeholder: "Static token disabled (generate only for direct scripts)",
+    toast_copied_bearer: "Copied fallback token",
+    btn_clear_disable: "Clear",
     btn_generate: "Generate",
-    settings_env_token_override: "Environment variable $WALDO_AUTH_TOKEN detected and takes runtime precedence",
-    settings_allow_unauth_title: "Allow Unauthenticated Access",
-    settings_allow_unauth_badge: "Offline Debug Only",
-    settings_allow_unauth_desc: "Bypasses OAuth and Bearer verification for local offline testing. Never expose on LAN or public interfaces.",
-    btn_save_restart_server: "Save & Restart Listener",
-    toast_saved_server_settings: "Network & credential settings saved and listener restarted",
+    settings_env_token_override: "WALDO_AUTH_TOKEN environment variable detected and active",
+    settings_allow_unauth_title: "Unauthenticated Access",
+    settings_allow_unauth_badge: "Local Debug Only",
+    settings_allow_unauth_desc: "Allow tool calls without authentication; use only for local offline testing.",
+    btn_save_restart_server: "Save & Restart",
+    toast_saved_server_settings: "Network & credential settings saved",
     settings_security_card: "Workspace Sandbox & Guardrails",
-    settings_roots_label: "Authorized Workspace Roots (allowed_roots)",
+    settings_roots_label: "Allowed Workspace Folders",
     tip_remove_workspace: "Remove workspace root",
     settings_add_root_placeholder: "Enter workspace folder path…",
     btn_add: "Add",
@@ -2130,11 +2416,6 @@ pub const EN_US: I18n = I18n {
     settings_updates_sub: "Fetch SHA-256 verified stable releases from GitHub Releases.",
     update_current_version_label: "Current Version",
     update_target_version_label: "Target Version",
-    update_channel_label: "Install Format",
-    update_channel_source_build: "Local Source Build",
-    update_channel_macos_dmg: "macOS Disk Image (DMG)",
-    update_channel_windows_zip: "Windows Portable (ZIP)",
-    update_detecting_install: "Detecting installation format…",
     update_badge_available: "Update Available",
     update_badge_ready: "Ready to Restart",
     update_badge_failed: "Update Failed",
@@ -2168,7 +2449,6 @@ pub const EN_US: I18n = I18n {
     update_note_cancelling: "Cancelling download…",
     update_note_windows_hint: "When an update is available, download the matching Setup.exe, MSI, or portable ZIP from GitHub Releases.",
     update_note_macos_hint: "When an update is available, download the matching DMG from GitHub Releases and replace Waldo.app after quitting.",
-    update_note_source_build_hint: "Running a local source build; official Linux, macOS (DMG / Headless), and Windows (MSI / Portable ZIP) releases support in-app upgrades.",
     update_restart_failed_fallback: "Failed to launch the updated Waldo process; click retry or restart manually.",
     update_failed_fallback: "Failed to check or install updates; please try again.",
 
@@ -2176,6 +2456,18 @@ pub const EN_US: I18n = I18n {
     nav_nodes_short: "Nodes",
     header_nodes_sub: "Symmetric peer mesh, node capabilities & unified workspace routing",
     cmd_goto_nodes: "Go to Nodes",
+    close_prompt_title: "Close Waldo",
+    close_prompt_body_tray: "Hide Waldo to the system tray while MCP services keep running, or quit completely.",
+    close_prompt_body_no_tray: "No system tray host detected. You can minimize the window or quit Waldo.",
+    close_prompt_remember: "Remember my choice",
+    close_prompt_quit: "Quit Waldo",
+    close_prompt_hide_tray: "Hide to Tray",
+    close_prompt_minimize: "Minimize",
+    close_action_ask: "Ask",
+    close_action_tray: "Hide to Tray",
+    close_action_quit: "Quit",
+    settings_close_action_label: "On Window Close",
+    settings_close_action_hint: "Default action when closing the main window; background MCP services stay active in the tray.",
     nodes_fp_copy_tip: "Click to copy local device fingerprint",
     nodes_fp_copied_toast: "Copied local device fingerprint",
     nodes_btn_invite: "Invite Node",
@@ -2195,7 +2487,6 @@ pub const EN_US: I18n = I18n {
     overview_chip_mcp_http: "HTTP MCP",
     overview_chip_mcp_stdio: "Stdio MCP",
     overview_stdio_only_sub: "Local Stdio MCP active (HTTP /mcp disabled)",
-    overview_mcp_disabled_hint: "Both HTTP and Stdio MCP surfaces disabled (Peer Worker mode)",
     btn_copy_stdio_cmd: "Copy Cmd",
     nodes_feat_local_ws_chip: "Share Local Folders",
     nodes_feat_local_ws_tip: "Turn off to hide local folders and route only to paired peer nodes",
@@ -2293,6 +2584,77 @@ pub const EN_US: I18n = I18n {
     logs_scope_local_node: "Local",
     logs_syncing_remote_badge: "Syncing peers…",
     logs_empty_peer_offline: "This peer node is currently offline; reconnect to pull its remote audit logs",
+    palette_cat_navigate: "Navigate",
+    palette_cat_action: "Action",
+    palette_cat_workspace: "Workspace",
+    palette_cat_node: "Node",
+    palette_cat_logs: "Log Search",
+    palette_empty: "No matching commands, workspaces, or nodes",
+    palette_footer_nav: "Navigate",
+    palette_footer_run: "Run",
+    palette_footer_dismiss: "Dismiss",
+    palette_footer_brand: "Waldo Quick Command",
+    cmd_detail_overview: "Gateway status, endpoint URL, and live runtime metrics",
+    cmd_detail_workspaces: "Manage local and mesh workspaces with isolated permissions",
+    cmd_detail_nodes: "Manage peer mesh nodes, LAN discovery, and 1-click upgrades",
+    cmd_detail_logs: "Inspect cross-node AI tool audit and guardrail logs",
+    cmd_detail_oauth: "Manage OAuth 2.1 clients, tokens, and workspace scopes",
+    cmd_detail_settings: "Appearance, HTTP bind address, credentials, and updates",
+    cmd_detail_toggle_server: "Start or pause the local Streamable HTTP MCP listener",
+    cmd_detail_copy_endpoint: "Copy the active MCP endpoint URL to clipboard",
+    cmd_detail_mode_readonly: "Block file writes and shell execution across default policy",
+    cmd_detail_mode_write: "Allow file edits inside workspaces while keeping shell blocked",
+    cmd_detail_toggle_theme: "Switch immediately between paired dark and light themes",
+    cmd_detail_toggle_lang: "Switch interface language between Chinese and English",
+    cmd_detail_check_updates: "Open Updates settings and check GitHub Releases",
+    cmd_detail_search_logs: "Jump to Activity Logs filtered by this keyword",
+    settings_task_section: "Task Tracking & Subtasks",
+    settings_task_mode_label: "Tracking Mode",
+    settings_task_mode_off: "Off",
+    settings_task_mode_optional: "Optional",
+    settings_task_mode_mutations: "Edits Only",
+    settings_task_mode_required: "Required",
+    settings_multi_agent_title: "Encourage Parallel Subtasks",
+    settings_multi_agent_badge: "Recommended",
+    settings_multi_agent_desc: "Suggest breaking complex requests into isolated parallel subtasks when supported by the AI client.",
+    toast_task_settings_updated: "Updated task tracking settings",
+    logs_view_stream: "List",
+    logs_view_tasks: "By Task",
+    logs_tasks_empty: "No tasks yet",
+    logs_untracked_group_title: "Ungrouped Calls",
+    task_status_active: "Active",
+    task_status_completed: "Done",
+    task_status_failed: "Failed",
+    task_status_cancelled: "Cancelled",
+    task_status_expired: "Expired",
+    nav_tasks: "Tasks",
+    nav_tasks_short: "Tasks",
+    cmd_goto_tasks: "Go to: Tasks",
+    cmd_detail_tasks: "View active and completed AI tasks",
+    palette_cat_task: "Task",
+    tasks_kpi_active: "Active",
+    tasks_kpi_subtasks: "Subtasks",
+    tasks_kpi_completed: "Completed",
+    tasks_kpi_issues: "Failed / Cancelled",
+    tasks_policy_chip_multi_agent: "Subtask Hint",
+    tasks_search_placeholder: "Search task name, workspace, or file…",
+    tasks_filter_all: "All",
+    tasks_filter_active: "Active",
+    tasks_filter_completed: "Done",
+    tasks_filter_issues: "Failed",
+    tasks_btn_clear_finished: "Clear Finished",
+    tasks_btn_expand_all: "Expand All",
+    tasks_btn_collapse_all: "Collapse All",
+    tasks_tip_copy_id: "Copy task ID",
+    tasks_toast_copied_id: "Copied task ID",
+    tasks_badge_readonly: "Read-Only",
+    tasks_badge_live: "Live",
+    tasks_touched_files_label: "Modified",
+    tasks_empty_title: "No tasks yet",
+    tasks_empty_sub: "No matching tasks found",
+    tasks_disabled_title: "Task Tracking Is Off",
+    tasks_disabled_sub: "Turn on task tracking to group multi-step AI work and subtasks here.",
+    tasks_btn_enable_optional: "Enable Task Tracking",
 };
 
 #[cfg(test)]
@@ -2372,6 +2734,8 @@ mod tests {
             t.err_ws_path_empty,
             t.err_ws_path_duplicate,
             t.sidebar_running,
+            t.sidebar_stdio_ready,
+            t.sidebar_peer_running,
             t.sidebar_needs_setup,
             t.sidebar_paused,
             t.top_search_placeholder,
@@ -2394,7 +2758,9 @@ mod tests {
             t.banner_verify_code_prefix,
             t.banner_verify_and_approve,
             t.hero_ready_title,
+            t.hero_peer_ready_title,
             t.hero_paused_title,
+            t.hero_peer_paused_title,
             t.hero_setup_title,
             t.hero_paused_sub,
             t.hero_setup_sub,
@@ -2433,11 +2799,13 @@ mod tests {
             t.compact_headline_ready_1,
             t.compact_headline_paused_1,
             t.compact_headline_2,
+            t.compact_pill_peer_running,
             t.compact_pill_paused,
             t.compact_pill_setup,
             t.compact_tip_pause,
             t.compact_tip_start,
             t.compact_hero_ready,
+            t.compact_hero_peer_ready,
             t.compact_hero_paused,
             t.compact_endpoint_label,
             t.compact_security_title,
@@ -2578,11 +2946,6 @@ mod tests {
             t.settings_updates_sub,
             t.update_current_version_label,
             t.update_target_version_label,
-            t.update_channel_label,
-            t.update_channel_source_build,
-            t.update_channel_macos_dmg,
-            t.update_channel_windows_zip,
-            t.update_detecting_install,
             t.update_badge_available,
             t.update_badge_ready,
             t.update_badge_failed,
@@ -2616,13 +2979,24 @@ mod tests {
             t.update_note_cancelling,
             t.update_note_windows_hint,
             t.update_note_macos_hint,
-            t.update_note_source_build_hint,
             t.update_restart_failed_fallback,
             t.update_failed_fallback,
             t.nav_nodes,
             t.nav_nodes_short,
             t.header_nodes_sub,
             t.cmd_goto_nodes,
+            t.close_prompt_title,
+            t.close_prompt_body_tray,
+            t.close_prompt_body_no_tray,
+            t.close_prompt_remember,
+            t.close_prompt_quit,
+            t.close_prompt_hide_tray,
+            t.close_prompt_minimize,
+            t.close_action_ask,
+            t.close_action_tray,
+            t.close_action_quit,
+            t.settings_close_action_label,
+            t.settings_close_action_hint,
             t.nodes_fp_copy_tip,
             t.nodes_fp_copied_toast,
             t.nodes_btn_invite,
@@ -2642,7 +3016,6 @@ mod tests {
             t.overview_chip_mcp_http,
             t.overview_chip_mcp_stdio,
             t.overview_stdio_only_sub,
-            t.overview_mcp_disabled_hint,
             t.btn_copy_stdio_cmd,
             t.nodes_feat_local_ws_chip,
             t.nodes_feat_local_ws_tip,
@@ -2740,6 +3113,77 @@ mod tests {
             t.logs_scope_local_node,
             t.logs_syncing_remote_badge,
             t.logs_empty_peer_offline,
+            t.palette_cat_navigate,
+            t.palette_cat_action,
+            t.palette_cat_workspace,
+            t.palette_cat_node,
+            t.palette_cat_logs,
+            t.palette_empty,
+            t.palette_footer_nav,
+            t.palette_footer_run,
+            t.palette_footer_dismiss,
+            t.palette_footer_brand,
+            t.cmd_detail_overview,
+            t.cmd_detail_workspaces,
+            t.cmd_detail_nodes,
+            t.cmd_detail_logs,
+            t.cmd_detail_oauth,
+            t.cmd_detail_settings,
+            t.cmd_detail_toggle_server,
+            t.cmd_detail_copy_endpoint,
+            t.cmd_detail_mode_readonly,
+            t.cmd_detail_mode_write,
+            t.cmd_detail_toggle_theme,
+            t.cmd_detail_toggle_lang,
+            t.cmd_detail_check_updates,
+            t.cmd_detail_search_logs,
+            t.settings_task_section,
+            t.settings_task_mode_label,
+            t.settings_task_mode_off,
+            t.settings_task_mode_optional,
+            t.settings_task_mode_mutations,
+            t.settings_task_mode_required,
+            t.settings_multi_agent_title,
+            t.settings_multi_agent_badge,
+            t.settings_multi_agent_desc,
+            t.toast_task_settings_updated,
+            t.logs_view_stream,
+            t.logs_view_tasks,
+            t.logs_tasks_empty,
+            t.logs_untracked_group_title,
+            t.task_status_active,
+            t.task_status_completed,
+            t.task_status_failed,
+            t.task_status_cancelled,
+            t.task_status_expired,
+            t.nav_tasks,
+            t.nav_tasks_short,
+            t.cmd_goto_tasks,
+            t.cmd_detail_tasks,
+            t.palette_cat_task,
+            t.tasks_kpi_active,
+            t.tasks_kpi_subtasks,
+            t.tasks_kpi_completed,
+            t.tasks_kpi_issues,
+            t.tasks_policy_chip_multi_agent,
+            t.tasks_search_placeholder,
+            t.tasks_filter_all,
+            t.tasks_filter_active,
+            t.tasks_filter_completed,
+            t.tasks_filter_issues,
+            t.tasks_btn_clear_finished,
+            t.tasks_btn_expand_all,
+            t.tasks_btn_collapse_all,
+            t.tasks_tip_copy_id,
+            t.tasks_toast_copied_id,
+            t.tasks_badge_readonly,
+            t.tasks_badge_live,
+            t.tasks_touched_files_label,
+            t.tasks_empty_title,
+            t.tasks_empty_sub,
+            t.tasks_disabled_title,
+            t.tasks_disabled_sub,
+            t.tasks_btn_enable_optional,
         ];
         for s in fields {
             assert!(!s.is_empty());
@@ -2754,6 +3198,12 @@ mod tests {
             &en.fmt_hero_uptime_scope(90, "127.0.0.1:8787")
         ));
         assert!(!contains_cjk(&en.fmt_audit_ok_ms(4)));
+        assert!(!contains_cjk(
+            en.task_tracking_desc(TaskTrackingMode::Required)
+        ));
+        assert!(!contains_cjk(&en.fmt_task_group_stats(3, 1, 0, 42)));
+        assert!(!contains_cjk(&en.fmt_tasks_cleared_toast(3)));
+        assert!(!contains_cjk(&en.fmt_task_subtasks_badge(2)));
         assert!(!contains_cjk(&en.fmt_workspace_scope_guardrail(
             "~/Code/Waldo",
             SecurityMode::WorkspaceWrite,
@@ -2799,7 +3249,7 @@ mod tests {
             12,
             Some("223-bot"),
             Some("Claude"),
-            "sess-1"
+            Some("sess-1")
         )));
         assert!(!contains_cjk(&en.fmt_toast_skipped_missing_workspaces(2)));
         assert!(!contains_cjk(&en.fmt_win_startup_panic_body(

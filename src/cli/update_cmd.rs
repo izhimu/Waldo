@@ -233,18 +233,14 @@ pub(crate) fn run_cli_update(
         .as_deref()
         .map(|p| format!(" [{}]", p.display()))
         .unwrap_or_default();
-    let channel = initial
-        .install_format
-        .map(|f| f.label())
-        .unwrap_or(lang.tr().update_channel_source_build);
 
     match lang {
         Language::ZhCn => println!(
-            "当前版本: Waldo v{} ({channel}){exe_suffix} — 正在查询 GitHub Releases…",
+            "当前版本: Waldo v{}{exe_suffix} — 正在查询 GitHub Releases…",
             initial.current_version
         ),
         Language::EnUs => println!(
-            "Current version: Waldo v{} ({channel}){exe_suffix} — checking GitHub Releases…",
+            "Current version: Waldo v{}{exe_suffix} — checking GitHub Releases…",
             initial.current_version
         ),
     }

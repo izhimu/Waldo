@@ -934,7 +934,13 @@ impl ClusterManager {
         self.sync_lan_discovery(&next);
         self.sync_inbound_peer_admin_handles();
         if let Some(oauth) = self.oauth.read().expect("cluster oauth lock").as_ref() {
-            oauth.set_security_posture(next.security.mode, next.effective_enabled_tools());
+            let live_tools: Vec<String> = self
+                .local_registry
+                .list()
+                .iter()
+                .map(|t| t.name.clone())
+                .collect();
+            oauth.set_security_posture(self.local_registry.security_mode(), live_tools);
         }
         self.push_management_sync_to_managers();
         self.notify_changed();
@@ -2368,24 +2374,54 @@ impl ClusterManager {
                 } else if existing.rtt_ms.is_none() {
                     existing.rtt_ms = route_rtt;
                 }
-                if (existing.os.is_empty() || existing.os == "unknown")
-                    && let Some(ws0) = hub.local_workspaces.first()
+                if existing.os.is_empty() || existing.os == "unknown" {
+                    if !hub.hub_os.is_empty() && hub.hub_os != "unknown" {
+                        existing.os = hub.hub_os.clone();
+                    } else if let Some(ws0) = hub.local_workspaces.first() {
+                        existing.os = ws0.os.clone();
+                    }
+                }
+                if (existing.arch.is_empty() || existing.arch == "unknown")
+                    && !hub.hub_arch.is_empty()
+                    && hub.hub_arch != "unknown"
                 {
-                    existing.os = ws0.os.clone();
+                    existing.arch = hub.hub_arch.clone();
+                }
+                if (existing.version.is_empty()
+                    || existing.version == "unknown"
+                    || existing.version == "-")
+                    && !hub.hub_version.is_empty()
+                    && hub.hub_version != "unknown"
+                {
+                    existing.version = hub.hub_version.clone();
                 }
             } else {
+                let hub_os = if !hub.hub_os.is_empty() && hub.hub_os != "unknown" {
+                    hub.hub_os.clone()
+                } else {
+                    hub.local_workspaces
+                        .first()
+                        .map(|ws| ws.os.clone())
+                        .unwrap_or_else(|| "unknown".to_string())
+                };
+                let hub_arch = if !hub.hub_arch.is_empty() && hub.hub_arch != "unknown" {
+                    hub.hub_arch.clone()
+                } else {
+                    "unknown".to_string()
+                };
+                let hub_ver = if !hub.hub_version.is_empty() && hub.hub_version != "unknown" {
+                    hub.hub_version.clone()
+                } else {
+                    "unknown".to_string()
+                };
                 workers.push(ManagedWorkerNodeSnapshot {
                     node_id: hub.hub_node_id.clone(),
                     alias: hub.hub_alias.clone(),
                     online: true,
                     remote_addr: None,
-                    os: hub
-                        .local_workspaces
-                        .first()
-                        .map(|ws| ws.os.clone())
-                        .unwrap_or_else(|| "unknown".to_string()),
-                    arch: "unknown".to_string(),
-                    version: "unknown".to_string(),
+                    os: hub_os,
+                    arch: hub_arch,
+                    version: hub_ver,
                     pubkey_b64: hub_pk_b64,
                     pubkey_fp: hub.hub_pubkey_fp.clone(),
                     rtt_ms: route_rtt,
@@ -2819,6 +2855,10 @@ impl ClusterManager {
             (false, Vec::new(), clients)
         };
 
+        let tracked_tasks = self
+            .local_registry
+            .sync_tasks_dto_snapshot(&hub_node_id, &hub_alias);
+
         RemoteHubManagementSnapshot {
             upstream_id: String::new(),
             hub_node_id,
@@ -2849,6 +2889,7 @@ impl ClusterManager {
             oauth_clients,
             client_workspaces,
             client_mcp_nodes,
+            tracked_tasks,
         }
     }
 
@@ -2895,6 +2936,13 @@ impl ClusterManager {
         for tx in manager_txs {
             let _ = tx.send(Some(state.clone()));
         }
+    }
+
+    /// Broadcast a task lifecycle transition (`start_task` / `finish_task` / TTL expiration / teardown)
+    /// across both inbound (`mgmt_sync_tx`) and outbound (`notify_tx`) peer tunnels and local GUI subscribers.
+    pub fn notify_local_tasks_changed(&self) {
+        self.push_management_sync_to_managers();
+        self.notify_changed();
     }
 
     fn record_admin_request_id(&self, req_id: &str) -> Result<()> {
@@ -4215,6 +4263,24 @@ impl ClusterManager {
         client_id: Option<&str>,
         timeout: Duration,
     ) -> Result<(ToolCallOutcome, u64)> {
+        self.call_remote_tool_with_options(
+            node_id, tool, arguments, session_id, client_id, timeout, None, None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn call_remote_tool_with_options(
+        &self,
+        node_id: &str,
+        tool: &str,
+        arguments: Value,
+        session_id: Option<&str>,
+        client_id: Option<&str>,
+        timeout: Duration,
+        hop_ceiling: Option<SecurityMode>,
+        task_meta: Option<crate::tools::tasks::TaskAuditMeta>,
+    ) -> Result<(ToolCallOutcome, u64)> {
         self.call_remote_tool_routed(
             node_id,
             tool,
@@ -4224,7 +4290,8 @@ impl ClusterManager {
             timeout,
             Vec::new(),
             None,
-            None,
+            hop_ceiling,
+            task_meta,
         )
         .await
     }
@@ -4241,6 +4308,7 @@ impl ClusterManager {
         visited_node_ids: Vec<String>,
         exclude_route: Option<&str>,
         hop_ceiling: Option<SecurityMode>,
+        task_meta: Option<crate::tools::tasks::TaskAuditMeta>,
     ) -> Result<(ToolCallOutcome, u64)> {
         let direct = {
             let guard = self.connected_workers.read().expect("connected lock");
@@ -4328,6 +4396,7 @@ impl ClusterManager {
                 target_node_id: Some(node_id.to_string()),
                 visited_node_ids,
                 hop_ceiling,
+                task_meta,
             })
             .await;
 
@@ -4371,6 +4440,7 @@ impl ClusterManager {
                         workspace_alias,
                         node_id: Some(node_id.to_string()),
                         tunnel_rtt_ms: Some(measured_rtt),
+                        task_meta: None,
                     },
                     measured_rtt,
                 ))
@@ -4402,6 +4472,7 @@ impl ClusterManager {
         target_node_id: Option<String>,
         mut visited_node_ids: Vec<String>,
         hop_ceiling: Option<SecurityMode>,
+        task_meta: Option<crate::tools::tasks::TaskAuditMeta>,
         response_tx: mpsc::Sender<TunnelFrame>,
     ) {
         let error_response =
@@ -4470,6 +4541,7 @@ impl ClusterManager {
                     visited_node_ids,
                     Some(&peer_node_id),
                     Some(accumulated_ceiling),
+                    task_meta,
                 )
                 .await
             {
@@ -4498,7 +4570,7 @@ impl ClusterManager {
         };
         if matches!(
             tool.as_str(),
-            "list_nodes" | "list_workspaces" | "select_workspace"
+            "list_nodes" | "list_workspaces" | "select_workspace" | "start_task" | "finish_task"
         ) {
             let _ = response_tx
                 .send(error_response(
@@ -4571,11 +4643,12 @@ impl ClusterManager {
             );
             let audit_args = self.local_audit.prepare_arguments(&arguments);
             self.local_audit
-                .record_compacted_with_node(
+                .record_compacted_with_node_and_task(
                     session_id.as_deref(),
                     Some(&peer_tag),
                     Some("local"),
                     None,
+                    task_meta.as_ref(),
                     &tool,
                     audit_args,
                     "denied",
@@ -4624,11 +4697,12 @@ impl ClusterManager {
                     map.insert("workspace".to_string(), Value::String(alias.clone()));
                 }
                 self.local_audit
-                    .record_compacted_with_node(
+                    .record_compacted_with_node_and_task(
                         session_id.as_deref(),
                         Some(&peer_tag),
                         Some("local"),
                         None,
+                        task_meta.as_ref(),
                         &tool,
                         audit_args,
                         outcome.audit_status,
@@ -5342,6 +5416,7 @@ impl ClusterManager {
                                     target_node_id,
                                     visited_node_ids,
                                     hop_ceiling,
+                                    task_meta,
                                 } => {
                                     tokio::spawn(
                                         self.clone().execute_inbound_tool_request(
@@ -5355,6 +5430,7 @@ impl ClusterManager {
                                             target_node_id,
                                             visited_node_ids,
                                             hop_ceiling,
+                                            task_meta,
                                             frame_tx.clone(),
                                         ),
                                     );
@@ -6793,6 +6869,7 @@ impl ClusterManager {
                                     target_node_id,
                                     visited_node_ids,
                                     hop_ceiling,
+                                    task_meta,
                                 } => {
                                     let caller_ceiling = (*negotiated_ceiling
                                         .read()
@@ -6856,6 +6933,7 @@ impl ClusterManager {
                                                     visited,
                                                     Some(&exclude_route),
                                                     Some(accumulated_ceiling),
+                                                    task_meta,
                                                 )
                                                 .await
                                             {
@@ -6914,18 +6992,23 @@ impl ClusterManager {
                                         // 1. Block session/discovery control tools over worker tunnel
                                         if matches!(
                                             tool.as_str(),
-                                            "list_nodes" | "list_workspaces" | "select_workspace"
+                                            "list_nodes"
+                                                | "list_workspaces"
+                                                | "select_workspace"
+                                                | "start_task"
+                                                | "finish_task"
                                         ) {
                                             let msg = format!(
                                                 "Worker sovereignty denied: session control tool '{tool}' cannot be executed over worker tunnel"
                                             );
                                             let audit_args = audit.prepare_arguments(&arguments);
                                             audit
-                                                .record_compacted_with_node(
+                                                .record_compacted_with_node_and_task(
                                                     session_id.as_deref(),
                                                     Some(&gw_tag),
                                                     Some("local"),
                                                     None,
+                                                    task_meta.as_ref(),
                                                     &tool,
                                                     audit_args,
                                                     "denied",
@@ -6993,11 +7076,12 @@ impl ClusterManager {
                                             Err((status, msg)) => {
                                                 let audit_args = audit.prepare_arguments(&arguments);
                                                 audit
-                                                    .record_compacted_with_node(
+                                                    .record_compacted_with_node_and_task(
                                                         session_id.as_deref(),
                                                         Some(&gw_tag),
                                                         Some("local"),
                                                         None,
+                                                        task_meta.as_ref(),
                                                         &tool,
                                                         audit_args,
                                                         status,
@@ -7045,11 +7129,12 @@ impl ClusterManager {
                                             );
                                             let audit_args = audit.prepare_arguments(&arguments);
                                             audit
-                                                .record_compacted_with_node(
+                                                .record_compacted_with_node_and_task(
                                                     session_id.as_deref(),
                                                     Some(&gw_tag),
                                                     Some("local"),
                                                     None,
+                                                    task_meta.as_ref(),
                                                     &tool,
                                                     audit_args,
                                                     "denied",
@@ -7080,11 +7165,12 @@ impl ClusterManager {
                                             );
                                             let audit_args = audit.prepare_arguments(&arguments);
                                             audit
-                                                .record_compacted_with_node(
+                                                .record_compacted_with_node_and_task(
                                                     session_id.as_deref(),
                                                     Some(&gw_tag),
                                                     Some("local"),
                                                     None,
+                                                    task_meta.as_ref(),
                                                     &tool,
                                                     audit_args,
                                                     "denied",
@@ -7130,11 +7216,12 @@ impl ClusterManager {
                                                     );
                                                 }
                                                 audit
-                                                    .record_compacted_with_node(
+                                                    .record_compacted_with_node_and_task(
                                                         session_id.as_deref(),
                                                         Some(&gw_tag),
                                                         Some("local"),
                                                         None,
+                                                        task_meta.as_ref(),
                                                         &tool,
                                                         audit_args,
                                                         outcome.audit_status,
@@ -7157,11 +7244,12 @@ impl ClusterManager {
                                                 let exec_ms = started.elapsed().as_millis();
                                                 let msg = err.to_string();
                                                 audit
-                                                    .record_compacted_with_node(
+                                                    .record_compacted_with_node_and_task(
                                                         session_id.as_deref(),
                                                         Some(&gw_tag),
                                                         Some("local"),
                                                         None,
+                                                        task_meta.as_ref(),
                                                         &tool,
                                                         audit_args,
                                                         "internal_error",
@@ -8308,6 +8396,7 @@ fn mgmt_snapshot_semantically_eq(
         || a.oauth_clients != b.oauth_clients
         || a.client_workspaces != b.client_workspaces
         || a.client_mcp_nodes != b.client_mcp_nodes
+        || a.tracked_tasks != b.tracked_tasks
         || a.peers.len() != b.peers.len()
         || a.pending_airlocks.len() != b.pending_airlocks.len()
         || a.pending_oauth_consents.len() != b.pending_oauth_consents.len()

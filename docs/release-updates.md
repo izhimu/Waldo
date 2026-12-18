@@ -22,14 +22,17 @@ Waldo 的正式版本发布在 [izhimu/Waldo GitHub Releases](https://github.com
   - **AppImage（`WALDO_RELEASE_BUILD=appimage`）**：从原始 `.AppImage` 启动时自动定位外层镜像路径，下载校验并在同目录运行新版 `--version` 验证通过后，将旧镜像保留为 `.AppImage.previous` 并原子替换外层 AppImage。
   - **DEB / RPM（`WALDO_RELEASE_BUILD=deb|rpm`）**：核对 `/usr/bin/waldo` 的已安装包归属与下载包的包名、版本、架构一致后，通过系统 `pkexec`（polkit）调用 `apt-get --only-upgrade` 或 `dnf upgrade` 完成系统级升级并再次验证版本。
 - **无端口冲突的握手重启（`--after-update`）**：点击「立即重启」后，旧进程通过 `UnixStream` 套接字对拉起新版 `waldo --after-update`；新版先确认动态链接与进程启动正常，随后旧桌面端保存状态、优雅关闭本地 HTTP MCP 监听端口与系统托盘并退出，内核关闭握手流后新版进程立即无缝接管端口并打开主窗口。
-- **macOS 与 Windows**：支持应用内在线检测新版本、横幅提醒与版本忽略，并提供一键跳转至 GitHub Releases 下载对应架构的 DMG，或 Windows `Setup.exe`、`MSI` 及便携 ZIP。
+- **macOS 与 Windows 应用内在线升级**：
+  - **macOS（`Waldo.app` DMG 与 `headless.tar.gz`）**：流式下载校验 SHA-256 后静默挂载只读 DMG，执行 `plutil -lint`、`codesign --verify --strict` 与 `--version` 校验，原子替换 `Waldo.app`（`/Applications` 需要管理员权限时自动拉起 `osascript` 授权并在失败时自动回滚），通过 `UnixStream` 握手重启。
+  - **Windows（便携 `ZIP`、`headless.zip` 与 `MSI`）**：内置原生 ZIP 中央目录与 CRC-32 校验提取 `waldo.exe`，将运行中进程原子重命名为 `waldo.exe.previous` 并就地替换后通过 `--after-update-pid` 无缝接管；`MSI` 安装版（通过 `msi.dll` 组件标识自动识别）校验 Compound Document 魔数与 SHA-256 后拉起 `msiexec.exe` 完成升级重启。
+- **跨节点远程一键升级（`waldo node update <node>`）**：管理节点可通过端到端加密管理隧道向任意已配对在线节点下发 `Ed25519` 签名的 `UpdateNode` 指令，自动完成无人值守预检、GitHub Releases SHA-256 校验下载、原子替换与 `systemd` / 守护进程平滑重启。
 
 ## 无头服务端命令行在线升级（`waldo update`）
 
 在无桌面环境的远程 Linux 服务器上运行 `waldo serve` 时，可直接使用同一套安全校验内核在终端完成在线检查与升级：
 
 ```sh
-# 仅检查是否有新正式版及当前安装形态（不修改本地文件）
+# 仅检查是否有新正式版（不修改本地文件）
 waldo update --check
 
 # 交互式确认下载、校验 SHA-256 并原地升级

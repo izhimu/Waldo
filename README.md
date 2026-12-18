@@ -14,10 +14,10 @@
 
 Waldo 基于 **Rust** 与 **GPUI** 构建，通过 **单一可执行文件（原生桌面控制台 + 托盘常驻 + 无头服务端 + Stdio CLI）**，配合 **OAuth 2.1 + PKCE 本机实时批准**、**多工作区隔离**与 **脱敏 JSONL 审计日志**，实现零长效静态密钥的本地远程 MCP（Model Context Protocol）接入。
 
-[0.2.5 更新日志](CHANGELOG.md) · [主要功能](#主要功能) · [系统架构](#系统架构) · [工具集设计](#工具集设计) · [安装与快速开始](#安装与快速开始) · [发行与软件升级](docs/release-updates.md) · [安全与合规边界](#安全与合规边界) · [从源码开发](#从源码开发) · [路线图](#路线图) · [赞助支持](#赞助支持)
+[0.2.6 更新日志](CHANGELOG.md) · [主要功能](#主要功能) · [系统架构](#系统架构) · [工具集设计](#工具集设计) · [安装与快速开始](#安装与快速开始) · [发行与软件升级](docs/release-updates.md) · [安全与合规边界](#安全与合规边界) · [从源码开发](#从源码开发) · [路线图](#路线图) · [赞助支持](#赞助支持)
 
 > [!NOTE]
-> Waldo 源自科幻经典中用于远程精密操控的机械手 *Waldo*。当前 `v0.2.5` 已完整实现 Streamable HTTP / Stdio 双传输（可分别独立开关）、内置 OAuth 2.1 + PKCE 授权网关、全网统一客户端与接入节点精细控制、请求速率限制、跨节点多工作区按客户端隔离、参考 `pi-agent` 的核心工具集、审计凭据脱敏与自动轮转、自愈式点对点（P2P）端到端加密（E2EE）分布式网格、基于 `perch-ui` + GPUI 的跨平台原生桌面控制台（Windows `Setup.exe` / `MSI` 安装版与便携版、macOS `DMG`、Linux 四种发行包）、无 GUI 纯服务端发行版，以及经 SHA-256 校验的桌面端与 CLI 在线软件升级；高危操作交互式二次确认见[路线图](#路线图)。
+> Waldo 源自科幻经典中用于远程精密操控的机械手 *Waldo*。当前 `v0.2.6` 已完整实现 Streamable HTTP / Stdio 双传输（可分别独立开关）、内置 OAuth 2.1 + PKCE 授权网关、全网统一客户端与接入节点精细控制、请求速率限制、跨节点多工作区按客户端隔离、任务级 MCP 会话追踪与多代理并行协同（`start_task` / `finish_task` + `task_id`）、参考 `pi-agent` 的核心工具集、跨节点脱敏审计与自动轮转、自愈式点对点（P2P）端到端加密（E2EE）分布式网格、基于 `perch-ui` + GPUI (`0.3.0`) 的跨平台原生桌面控制台（Windows `Setup.exe` / `MSI` 安装版与便携版、macOS `DMG`、Linux 四种发行包）、无 GUI 纯服务端发行版，以及经 SHA-256 校验的本机与远程节点一键在线软件升级；高危操作交互式二次确认见[路线图](#路线图)。
 
 ![Waldo 桌面控制台总览](docs/screenshots/overview.png)
 
@@ -27,18 +27,18 @@ Waldo 基于 **Rust** 与 **GPUI** 构建，通过 **单一可执行文件（原
   - 默认启用 **OAuth 2.1 + PKCE (`S256`) + 6 位一次性动态配对码 + 本机实时批准**，无需提前配置或记忆长效管理员口令，也不暴露个人订阅凭证。
   - 完整实现 RFC 9728（Protected Resource Metadata）、RFC 8414（Authorization Server Metadata）自动发现、RFC 8707 资源受众绑定与可选的 RFC 7591 动态客户端注册，支持签发、轮换与随时吊销短期 SHA-256 摘要令牌。
   - 同时兼容静态 Bearer Token（`WALDO_AUTH_TOKEN`）与纯本地 `Stdio` 模式，便于 CLI 脚本与桌面客户端直连。
-- **多工作区沙箱与按客户端权限隔离**
+- **多工作区沙箱、任务级会话隔离与多代理并行协同**
   - 通过 `[[workspaces]]` 与桌面端「工作区」视图管理多个本地根目录，每个工作区可独立配置权限预设（`read-only` / `workspace-write` / `full`）与 **Git 仓库写保护**（`require_git_repo_for_write`，默认硬性拦截 `.git` 内部钩子与元数据写入）。
-  - 支持 `[client_workspaces]` 按 OAuth 客户端分配可访问的工作区子集；模型会话通过 `list_workspaces` 与 `select_workspace` 在授权范围内绑定当前工作区，避免跨项目误操作。
+  - 支持 `[client_workspaces]` 按 OAuth 客户端分配可访问的工作区子集；模型会话既可通过 `list_workspaces` 与 `select_workspace` 绑定会话工作区，也可通过 **`start_task` / `finish_task` + `task_id`** 按任务维度隔离上下文——支持单次调用批量拆分子任务（`subtasks`）、对探索/审查子任务实施单任务 `read_only` 动态降权、提供同工作区活跃任务与近期修改文件防撞车提示（`activePeerTasks`），并支持通过 `tools.task_tracking` 与 `tools.recommend_multi_agent` 按需开关多代理并行拆分提示词引导。
   - 内置规范化路径解析与符号链接逃逸拦截，默认自动屏蔽 `.env`、`.env.*`、`.ssh`、`.aws`、`.gnupg`、`*.pem`、`*.key`、`.git/**` 等高敏路径，并支持自定义 `denied_globs`。
 - **参考 `pi-agent` 的极简高效工具集**
   - 按权限划分只读探索、文件修改与受控命令执行三组核心工具，内置统一输出截断保护（默认 `2000 行 / 50KB`），避免大文件或长日志撑爆云端模型上下文。
   - 原生复用 ripgrep 生态 crate（`ignore`、`grep-searcher`、`grep-regex`）实现尊重 `.gitignore` 的多线程无锁搜索；`write` / `edit` 采用同路径串行写入锁与 $O(1)$ 局部窗口 Unified Diff。
 - **结构化脱敏审计与原生桌面控制台（Linux / macOS / Windows）**
-  - 每次远端会话、工具调用、修改 Diff 与沙箱拦截均以 `0600` 私有权限记录为结构化 **JSONL 审计日志**（内置常见凭据自动脱敏与默认 16MB 自动轮转），可在桌面端「活动记录」按全部 / 写入变更 / 拦截异常实时搜索与抽屉详情追溯。
+  - 每次远端会话、任务父子调用链、工具执行、修改 Diff 与沙箱拦截均以 `0600` 私有权限记录为结构化 **JSONL 审计日志**（内置常见凭据自动脱敏与默认 16MB 自动轮转）。桌面端提供独立的 **「任务」** 一级视图，通过 `ManagementStateSync` 仅在任务生命周期变更时低开销实时同步全网对等节点的活跃任务快照，并与本机/远端历史审计记录自动融合，集中展示全网进行中任务数徽标、子代理层级树、只读边界与近期写入文件；同时在「活动记录」保留 **「流水 | 任务树」** 双视图实时检索与代码 Diff 审阅。
   - 桌面端基于 GPU 硬件加速的 **GPUI** 原生界面框架构建，支持高帧率丝滑动效与系统级 IME 输入，关闭主窗口后自动释放窗口资源并静默收起至系统托盘（Linux 采用纯 D-Bus `StatusNotifierItem`，无 GTK 依赖）。
-  - 内置浅色 / 深色双主题（`Mod+D`）、简体中文 / English 双语实时切换（`Mod+L`）、全局命令面板（`Mod+K`）与 `Mod+1..5` / `Mod+,` 键盘导航，并支持 `WALDO_REDUCE_MOTION=1` 减弱动效。
-  - 支持 **SHA-256 校验的在线软件升级**（桌面端「设置 → 软件更新」+ 命令行 `waldo update`）：后台静默检测 GitHub Releases 正式版本，Linux 四种发行包（`DEB` / `RPM` / `AppImage` / `tar.gz`）支持应用内一键下载校验、`.previous` 备份原子替换或 `pkexec` 系统包升级及无端口冲突的握手重启，详见[发行与软件升级](docs/release-updates.md)。
+  - 内置 10 款 WCAG 校验深浅主题（`Mod+D`）、简体中文 / English 双语实时切换（`Mod+L`）、全局命令面板（`Mod+K`）与 `Mod+1..6` / `Mod+,` 键盘导航，并支持 `WALDO_REDUCE_MOTION=1` 减弱动效。
+  - 支持 **SHA-256 校验的跨平台本机与远程节点在线升级**（桌面端「设置 → 软件更新」、节点页「一键升级节点」及命令行 `waldo update` / `waldo node update`）：支持 Linux（`DEB` / `RPM` / `AppImage` / `tar.gz` / `headless.tar.gz`）、macOS（`Waldo.app` DMG / `headless.tar.gz`）与 Windows（便携 `ZIP` / `headless.zip` / `MSI`）应用内下载校验、`.previous` 备份原子替换与零停机握手重启，详见[发行与软件升级](docs/release-updates.md)。
 
 ### 界面预览
 
@@ -102,7 +102,8 @@ Waldo 原生支持两种传输模式：
 
 | 分组 | 工具名 | 功能说明 | 安全边界与输出保护 |
 | --- | --- | --- | --- |
-| **工作区会话** | `list_workspaces` / `select_workspace` | 列出当前客户端已授权工作区，并绑定会话默认工作区 | 按 `[client_workspaces]` 过滤授权列表；支持单次调用通过 `workspace` 参数显式指定目标工作区。 |
+| **工作区发现** | `list_nodes` / `list_workspaces` / `select_workspace` | 列出当前客户端已授权节点与工作区，并绑定会话默认工作区 | 按 `[client_workspaces]` 过滤授权列表；支持单次调用通过 `node` 与 `workspace` 参数显式指定目标。 |
+| **任务与多代理** | `start_task` / `finish_task` | 注册绑定 `(node, workspace)` 的任务作用域（支持 `subtasks` 批量拆分并行子代理任务）并闭合记录结项摘要 | 受 `tools.task_tracking`（`off` / `optional` / `mutations` / `required`）控制；支持单任务 `read_only` 动态降权、跨工作区漂移拦截（`TASK_WORKSPACE_MISMATCH`）与同工作区活跃任务防撞车提示。 |
 | **只读探索** | `read` | 分页读取文本文件（1-indexed `offset` / `limit`）并支持常见图片返回 | 头部截断：最多 2000 行或 50KB；敏感路径强制拒绝。 |
 | **只读探索** | `ls` | 列出目录内容（按字母排序，目录带 `/` 后缀，包含隐藏文件） | 最多 500 条或 50KB，自动遵循工作区路径沙箱。 |
 | **只读探索** | `find` | 按 glob 模式查找文件，默认尊重 `.gitignore` | 多线程遍历后按字典序确定性截取，最多 1000 条或 50KB。 |
@@ -116,7 +117,7 @@ Waldo 原生支持两种传输模式：
 
 | 权限预设 (`mode`) | 默认启用工具 | 适用场景 |
 | --- | --- | --- |
-| `read-only`（默认） | `list_workspaces`, `select_workspace`, `read`, `ls`, `find`, `grep` | 安全浏览、代码审计、问题排查（零本地修改风险） |
+| `read-only`（默认） | `list_nodes`, `list_workspaces`, `select_workspace`, `start_task`*, `finish_task`*, `read`, `ls`, `find`, `grep` | 安全浏览、代码审计、多子代理并行只读检索（零本地修改风险；`*` 当 `task_tracking = "off"` 时自动隐藏） |
 | `workspace-write` | 只读工具 + `write`, `edit` | 受控代码修改（配合 `require_git_repo_for_write = true` 可随时 `git diff` / 回滚） |
 | `full` | 读写工具 + `bash`（Windows 为 `powershell`） | 需远端协助运行编译、测试等本地命令的工作区 |
 
@@ -259,6 +260,14 @@ waldo-chatgpt = ["notes"]
 
 [client_mcp_nodes]
 waldo-gemini = ["vps-mcp", "linux-workstation"]
+
+[tools]
+# 任务级会话跟踪策略: "off" | "optional" (默认) | "mutations" | "required"
+task_tracking = "optional"
+# 是否在 MCP 握手 instructions 与工作区发现响应中推荐上游 Agent 拆分子任务并使用多代理并行调用
+recommend_multi_agent = true
+# 未显式调用 finish_task 时的最大空闲保留秒数（超时自动归档）
+task_idle_ttl_secs = 1800
 ```
 
 完整配置说明见 [waldo.example.toml](waldo.example.toml)。如仅用于本地脚本直连，也可在「设置」或配置文件中使用环境变量 `WALDO_AUTH_TOKEN` 启用静态 Bearer Token。
