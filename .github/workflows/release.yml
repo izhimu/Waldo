@@ -140,7 +140,16 @@ jobs:
             sleep $((attempt * 3))
           done
           test "$dmg_ok" -eq 1
-          hdiutil verify "$dmg"
+          verify_ok=0
+          for attempt in 1 2 3 4 5; do
+            if hdiutil verify "$dmg"; then
+              verify_ok=1
+              break
+            fi
+            echo "hdiutil verify failed on attempt ${attempt}/5 (macOS diskimages-helper / Spotlight race); retrying in $((attempt * 3))s..." >&2
+            sleep $((attempt * 3))
+          done
+          test "$verify_ok" -eq 1
           ./packaging/macos/package-macos-headless.sh "$RELEASE_TAG"
       - name: Test mounted application and headless archive
         run: |

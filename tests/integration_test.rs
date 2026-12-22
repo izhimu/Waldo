@@ -6985,17 +6985,22 @@ async fn subpath_fence_sibling_collision_dirty_probe_and_list_resume_closed_loop
     assert!(first_text(&ls_out).contains("Cargo.toml"));
     assert!(!first_text(&ls_out).contains("Waldo/"));
 
+    let (shell_tool, pwd_cmd) = if cfg!(windows) {
+        ("powershell", "(Get-Location).Path")
+    } else {
+        ("bash", "pwd")
+    };
     let pwd_out = reg
         .call_detailed_with_context(
-            "bash",
-            json!({ "task_id": task_a_id, "command": "pwd" }),
+            shell_tool,
+            json!({ "task_id": task_a_id, "command": pwd_cmd }),
             None,
             Some("gemini-cli"),
         )
         .await
         .unwrap()
         .output;
-    assert!(first_text(&pwd_out).trim().ends_with("/Preen"));
+    assert!(first_text(&pwd_out).trim().replace('\\', "/").ends_with("/Preen"));
 
     let write_ok = reg
         .call_detailed_with_context(
@@ -7509,17 +7514,22 @@ async fn remote_worker_tunnel_enforces_subpath_fence_and_probes_external_dirty_f
     );
 
     // Remote `bash` runs in `<worker_ws>/Preen`
+    let (shell_tool, pwd_cmd) = if cfg!(windows) {
+        ("powershell", "(Get-Location).Path")
+    } else {
+        ("bash", "pwd")
+    };
     let remote_pwd = hub_reg
         .call_detailed_with_context(
-            "bash",
-            json!({ "task_id": tid, "command": "pwd" }),
+            shell_tool,
+            json!({ "task_id": tid, "command": pwd_cmd }),
             None,
             Some("remote-agent"),
         )
         .await
         .unwrap()
         .output;
-    assert!(first_text(&remote_pwd).trim().ends_with("/Preen"));
+    assert!(first_text(&remote_pwd).trim().replace('\\', "/").ends_with("/Preen"));
 
     // Remote `write` inside `Preen/` succeeds, while `../Waldo/...` is blocked across tunnel!
     let remote_write_ok = hub_reg
