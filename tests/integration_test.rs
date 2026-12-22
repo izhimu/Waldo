@@ -6885,3 +6885,672 @@ async fn cross_node_realtime_task_lifecycle_sync_over_management_state_sync() {
     hub_cluster.stop_background_tasks();
     let _ = stop_tx.send(());
 }
+
+#[tokio::test]
+async fn subpath_fence_sibling_collision_dirty_probe_and_list_resume_closed_loop() {
+    use std::process::Command as StdCommand;
+    use waldo::config::{Config, WorkspaceProfile};
+
+    let tmp = TempDir::new().unwrap();
+    let preen_dir = tmp.path().join("Preen");
+    let waldo_dir = tmp.path().join("Waldo");
+    std::fs::create_dir_all(preen_dir.join("src")).unwrap();
+    std::fs::create_dir_all(waldo_dir.join("src")).unwrap();
+
+    // Initialize real Git repos inside `Preen/` and `Waldo/` (mimicking `perch-rs` monorepo container)
+    for repo in [&preen_dir, &waldo_dir] {
+        let init_ok = StdCommand::new("git")
+            .arg("-C")
+            .arg(repo)
+            .arg("init")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        assert!(init_ok, "git init must succeed in test repo");
+    }
+    std::fs::write(
+        preen_dir.join("Cargo.toml"),
+        "[package]\nname = \"preen\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(preen_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(
+        waldo_dir.join("Cargo.toml"),
+        "[package]\nname = \"waldo\"\nversion = \"0.2.6\"\n",
+    )
+    .unwrap();
+
+    let cfg = Config {
+        workspaces: vec![WorkspaceProfile {
+            id: "perch-rs".to_string(),
+            alias: "perch-rs".to_string(),
+            path: tmp.path().to_path_buf(),
+            mode: SecurityMode::Full,
+            require_git_repo_for_write: true,
+        }],
+        ..Config::default()
+    };
+
+    let reg =
+        Arc::new(ToolRegistry::from_config(&cfg, Arc::new(FileMutationQueue::new())).unwrap());
+    let dispatcher = McpDispatcher::new(reg.clone(), Arc::new(AuditLogger::new(None)));
+    assert!(dispatcher.tool_names().contains(&"list_tasks".to_string()));
+
+    // 1. Start Task A fenced to `subpath: "Preen"` (with a read-only child subtask)
+    let start_a = dispatcher
+        .handle_request_with_client(
+            serde_json::from_value(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "start_task",
+                    "arguments": {
+                        "workspace": "perch-rs",
+                        "subpath": "Preen",
+                        "title": "Upgrade Preen GPUI",
+                        "subtasks": [
+                            { "title": "Inspect Preen src", "subpath": "src", "read_only": true }
+                        ]
+                    }
+                }
+            }))
+            .unwrap(),
+            Some("sess-1"),
+            Some("gemini-cli"),
+        )
+        .await
+        .unwrap();
+    let payload_a: Value = serde_json::from_str(
+        serde_json::to_value(&start_a).unwrap()["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(payload_a["resumed"], json!(false));
+    assert_eq!(payload_a["subpath"], json!("Preen"));
+    assert_eq!(payload_a["subtasks"][0]["subpath"], json!("Preen/src"));
+    let task_a_id = payload_a["taskId"].as_str().unwrap().to_string();
+
+    // Relative `ls`, `bash`, and `write` are anchored inside `Preen/`
+    let ls_out = reg
+        .call_detailed_with_context(
+            "ls",
+            json!({ "task_id": task_a_id }),
+            None,
+            Some("gemini-cli"),
+        )
+        .await
+        .unwrap()
+        .output;
+    assert!(first_text(&ls_out).contains("Cargo.toml"));
+    assert!(!first_text(&ls_out).contains("Waldo/"));
+
+    let pwd_out = reg
+        .call_detailed_with_context(
+            "bash",
+            json!({ "task_id": task_a_id, "command": "pwd" }),
+            None,
+            Some("gemini-cli"),
+        )
+        .await
+        .unwrap()
+        .output;
+    assert!(first_text(&pwd_out).trim().ends_with("/Preen"));
+
+    let write_ok = reg
+        .call_detailed_with_context(
+            "write",
+            json!({
+                "task_id": task_a_id,
+                "path": "src/waldo_owned.rs",
+                "content": "pub const OWNED: bool = true;\n"
+            }),
+            None,
+            Some("gemini-cli"),
+        )
+        .await
+        .unwrap()
+        .output;
+    assert!(write_ok.is_error.is_none());
+    assert!(preen_dir.join("src/waldo_owned.rs").is_file());
+
+    // Sibling read (`../Waldo/Cargo.toml`) is permitted, while sibling write (`../Waldo/...` or abs path) is hard-blocked!
+    let read_sibling = reg
+        .call_detailed_with_context(
+            "read",
+            json!({ "task_id": task_a_id, "path": "../Waldo/Cargo.toml" }),
+            None,
+            Some("gemini-cli"),
+        )
+        .await
+        .unwrap()
+        .output;
+    assert!(read_sibling.is_error.is_none());
+    assert!(first_text(&read_sibling).contains("name = \"waldo\""));
+
+    let write_sibling_rel = reg
+        .call_detailed_with_context(
+            "write",
+            json!({
+                "task_id": task_a_id,
+                "path": "../Waldo/src/escaped.rs",
+                "content": "nope\n"
+            }),
+            None,
+            Some("gemini-cli"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(write_sibling_rel.audit_status, "denied");
+    assert!(first_text(&write_sibling_rel.output).contains("outside task subpath fence 'Preen/'"));
+
+    let write_sibling_abs = reg
+        .call_detailed_with_context(
+            "write",
+            json!({
+                "task_id": task_a_id,
+                "path": waldo_dir.join("src/escaped.rs").to_str().unwrap(),
+                "content": "nope\n"
+            }),
+            None,
+            Some("gemini-cli"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(write_sibling_abs.audit_status, "denied");
+
+    // 2. Start Task B on sibling `subpath: "Waldo"` from another client -> `disjoint-sibling`, `conflict: false`!
+    let start_b = dispatcher
+        .handle_request_with_client(
+            serde_json::from_value(json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "start_task",
+                    "arguments": {
+                        "workspace": "perch-rs",
+                        "subpath": "Waldo",
+                        "title": "Refactor Waldo tasks"
+                    }
+                }
+            }))
+            .unwrap(),
+            None,
+            Some("codex-cli"),
+        )
+        .await
+        .unwrap();
+    let payload_b: Value = serde_json::from_str(
+        serde_json::to_value(&start_b).unwrap()["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let peers_for_b = payload_b["activePeerTasks"].as_array().unwrap();
+    let peer_a_in_b = peers_for_b
+        .iter()
+        .find(|p| p["taskId"] == json!(task_a_id))
+        .expect("Task A visible in workspace peers");
+    assert_eq!(peer_a_in_b["subpath"], json!("Preen"));
+    assert_eq!(peer_a_in_b["relation"], json!("disjoint-sibling"));
+    assert_eq!(peer_a_in_b["conflict"], json!(false));
+    assert_eq!(
+        peer_a_in_b["recentTouchedFiles"],
+        json!(["Preen/src/waldo_owned.rs"])
+    );
+    assert_eq!(
+        payload_b["peerCollisionSummary"]["conflictingPeers"],
+        json!(0)
+    );
+
+    // 3. Simulate external host terminal editing `Preen/src/external_terminal.rs` + holding an active
+    //    Cargo `.cargo-lock` on `Preen/target/release/.cargo-lock` (while `target/debug/.cargo-lock` sits idle!)
+    std::fs::write(
+        preen_dir.join("src/external_terminal.rs"),
+        "// edited in vim right now\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(preen_dir.join("target/debug")).unwrap();
+    std::fs::create_dir_all(preen_dir.join("target/release")).unwrap();
+    let idle_lock_path = preen_dir.join("target/debug/.cargo-lock");
+    let active_lock_path = preen_dir.join("target/release/.cargo-lock");
+    std::fs::write(&idle_lock_path, "").unwrap();
+    let held_lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(&active_lock_path)
+        .unwrap();
+    #[cfg(unix)]
+    unsafe {
+        use std::os::unix::io::AsRawFd;
+        assert_eq!(
+            libc::flock(held_lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB),
+            0
+        );
+    }
+
+    // Start Task C overlapping `Preen/src`: sees `overlapping-scope-conflict` with Task A (`conflict: true`),
+    // `disjoint-sibling` with Task B (`conflict: false`), AND detects `external_terminal.rs` (while excluding
+    // `waldo_owned.rs`!) + active `target/release/.cargo-lock` (while ignoring idle `target/debug/.cargo-lock`)!
+    let start_c = dispatcher
+        .handle_request_with_client(
+            serde_json::from_value(json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "start_task",
+                    "arguments": {
+                        "workspace": "perch-rs",
+                        "subpath": "Preen/src",
+                        "title": "Concurrent edit inside Preen/src"
+                    }
+                }
+            }))
+            .unwrap(),
+            None,
+            Some("claude-code"),
+        )
+        .await
+        .unwrap();
+    let payload_c: Value = serde_json::from_str(
+        serde_json::to_value(&start_c).unwrap()["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let peers_for_c = payload_c["activePeerTasks"].as_array().unwrap();
+    // Write-conflicting peer (Task A) is sorted ahead of non-conflicting sibling (Task B)
+    assert_eq!(peers_for_c[0]["taskId"], json!(task_a_id));
+    assert_eq!(
+        peers_for_c[0]["relation"],
+        json!("overlapping-scope-conflict")
+    );
+    assert_eq!(peers_for_c[0]["conflict"], json!(true));
+    let dirty_c = payload_c["recentExternalDirtyFiles"].as_array().unwrap();
+    assert!(
+        dirty_c
+            .iter()
+            .any(|f| f["workspacePath"] == json!("Preen/src/external_terminal.rs")),
+        "external terminal edit within 3m must be surfaced: {dirty_c:?}"
+    );
+    assert!(
+        !dirty_c
+            .iter()
+            .any(|f| f["workspacePath"] == json!("Preen/src/waldo_owned.rs")),
+        "files in Waldo TaskRegistry recentTouchedFiles must be excluded from recentExternalDirtyFiles"
+    );
+    #[cfg(unix)]
+    {
+        let locks_c = payload_c["activeBuildLocks"].as_array().unwrap();
+        assert_eq!(
+            locks_c.len(),
+            1,
+            "only actively flock-held .cargo-lock should trigger activeBuildLocks: {locks_c:?}"
+        );
+        assert!(
+            locks_c[0]["path"]
+                .as_str()
+                .unwrap()
+                .contains("target/release/.cargo-lock")
+        );
+        assert!(payload_c["hostActivityWarning"].as_str().is_some());
+    }
+    drop(held_lock_file);
+
+    // 4. Context compaction / reconnect recovery: `list_tasks(status="active")` returns ONLY `gemini-cli`'s tasks,
+    //    and calling `start_task` with the same `(workspace, subpath, title)` resumes `task_a_id` in-place!
+    let list_active = dispatcher
+        .handle_request_with_client(
+            serde_json::from_value(json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "list_tasks",
+                    "arguments": { "status": "active" }
+                }
+            }))
+            .unwrap(),
+            Some("sess-after-reconnect"),
+            Some("gemini-cli"),
+        )
+        .await
+        .unwrap();
+    let list_payload: Value = serde_json::from_str(
+        serde_json::to_value(&list_active).unwrap()["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(list_payload["activeCount"], json!(2)); // Task A + its 1 child subtask (excludes codex-cli & claude-code)
+    assert!(
+        list_payload["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["taskId"] == json!(task_a_id) && t["subpath"] == json!("Preen"))
+    );
+
+    let resumed_a = dispatcher
+        .handle_request_with_client(
+            serde_json::from_value(json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "start_task",
+                    "arguments": {
+                        "workspace": "perch-rs",
+                        "subpath": "Preen",
+                        "title": "upgrade preen gpui"
+                    }
+                }
+            }))
+            .unwrap(),
+            Some("sess-after-reconnect"),
+            Some("gemini-cli"),
+        )
+        .await
+        .unwrap();
+    let resumed_payload: Value = serde_json::from_str(
+        serde_json::to_value(&resumed_a).unwrap()["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(resumed_payload["resumed"], json!(true));
+    assert_eq!(resumed_payload["taskId"], json!(task_a_id));
+    assert_eq!(resumed_payload["subtasks"].as_array().unwrap().len(), 1);
+    assert!(resumed_payload["callCount"].as_u64().unwrap() >= 3);
+
+    // Finish resumed task with `cascade: true` -> full closed loop (`activeCount` drops to 0)
+    let fin_a = dispatcher
+        .handle_request_with_client(
+            serde_json::from_value(json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "finish_task",
+                    "arguments": {
+                        "task_id": task_a_id,
+                        "status": "completed",
+                        "summary": "Resumed after compaction and completed cleanly",
+                        "cascade": true
+                    }
+                }
+            }))
+            .unwrap(),
+            Some("sess-after-reconnect"),
+            Some("gemini-cli"),
+        )
+        .await
+        .unwrap();
+    assert!(serde_json::to_value(&fin_a).unwrap()["result"]["isError"].is_null());
+
+    let list_after_finish = dispatcher
+        .handle_request_with_client(
+            serde_json::from_value(json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "list_tasks",
+                    "arguments": { "status": "active" }
+                }
+            }))
+            .unwrap(),
+            Some("sess-after-reconnect"),
+            Some("gemini-cli"),
+        )
+        .await
+        .unwrap();
+    let list_after_payload: Value = serde_json::from_str(
+        serde_json::to_value(&list_after_finish).unwrap()["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(list_after_payload["activeCount"], json!(0));
+}
+
+#[tokio::test]
+async fn remote_worker_tunnel_enforces_subpath_fence_and_probes_external_dirty_files() {
+    use std::net::SocketAddr;
+    use std::process::Command as StdCommand;
+    use std::time::Duration;
+    use waldo::cluster::ClusterManager;
+    use waldo::cluster::crypto::NodeIdentity;
+    use waldo::config::{Config, WorkspaceProfile};
+    use waldo::mcp::http::build_cluster_only_router;
+
+    let tmp = TempDir::new().unwrap();
+    let hub_ws = tmp.path().join("hub_dummy");
+    let worker_ws = tmp.path().join("perch_rs");
+    let preen_dir = worker_ws.join("Preen");
+    let waldo_dir = worker_ws.join("Waldo");
+    std::fs::create_dir_all(hub_ws.join(".git")).unwrap();
+    std::fs::create_dir_all(preen_dir.join("src")).unwrap();
+    std::fs::create_dir_all(waldo_dir.join("src")).unwrap();
+    for repo in [&preen_dir, &waldo_dir] {
+        assert!(
+            StdCommand::new("git")
+                .arg("-C")
+                .arg(repo)
+                .arg("init")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        );
+    }
+    std::fs::write(
+        preen_dir.join("src/remote_dirty.rs"),
+        "// dirty on remote worker\n",
+    )
+    .unwrap();
+    std::fs::write(waldo_dir.join("src/lib.rs"), "// sibling repo\n").unwrap();
+
+    let hub_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hub_addr = hub_listener.local_addr().unwrap();
+
+    let mut hub_cfg = Config {
+        workspaces: vec![WorkspaceProfile {
+            id: "hub-dummy".to_string(),
+            alias: "hub-dummy".to_string(),
+            path: hub_ws,
+            mode: SecurityMode::ReadOnly,
+            require_git_repo_for_write: false,
+        }],
+        ..Config::default()
+    };
+    hub_cfg.server.expose_local_workspaces = false;
+    hub_cfg.cluster.node_id = "cloud-hub".to_string();
+    hub_cfg.cluster.node_alias = "cloud-hub".to_string();
+    hub_cfg.cluster.cluster_bind = Some(hub_addr.to_string());
+    hub_cfg.cluster.lan_discovery = false;
+
+    let hub_reg =
+        Arc::new(ToolRegistry::from_config(&hub_cfg, Arc::new(FileMutationQueue::new())).unwrap());
+    let hub_audit = Arc::new(AuditLogger::new(None));
+    let (hub_id, _) = NodeIdentity::from_pkcs8_b64_or_generate(None).unwrap();
+    let hub_cluster = ClusterManager::new(
+        &hub_cfg,
+        Arc::new(hub_id),
+        &[],
+        hub_reg.clone(),
+        hub_audit.clone(),
+    );
+    hub_reg.attach_cluster(Arc::downgrade(&hub_cluster));
+    let hub_dispatcher = McpDispatcher::new(hub_reg.clone(), hub_audit);
+
+    let invite = hub_cluster
+        .mint_enrollment_ticket_with_options(300, None, Some(SecurityMode::Full), false)
+        .unwrap();
+
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let hub_app = build_cluster_only_router(hub_cluster.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            hub_listener,
+            hub_app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async {
+            let _ = stop_rx.await;
+        })
+        .await;
+    });
+
+    let mut worker_cfg = Config {
+        workspaces: vec![WorkspaceProfile {
+            id: "perch-rs".to_string(),
+            alias: "perch-rs".to_string(),
+            path: worker_ws.clone(),
+            mode: SecurityMode::Full,
+            require_git_repo_for_write: true,
+        }],
+        ..Config::default()
+    };
+    worker_cfg.ensure_workspaces_populated();
+    worker_cfg.cluster.node_id = "haoran-worker".to_string();
+    worker_cfg.cluster.node_alias = "haoran-worker".to_string();
+    worker_cfg.cluster.lan_discovery = false;
+
+    let worker_reg = Arc::new(
+        ToolRegistry::from_config(&worker_cfg, Arc::new(FileMutationQueue::new())).unwrap(),
+    );
+    let (worker_id, _) = NodeIdentity::from_pkcs8_b64_or_generate(None).unwrap();
+    let worker_cluster = ClusterManager::new(
+        &worker_cfg,
+        Arc::new(worker_id),
+        &[],
+        worker_reg.clone(),
+        Arc::new(AuditLogger::new(None)),
+    );
+    worker_reg.attach_cluster(Arc::downgrade(&worker_cluster));
+    worker_cluster
+        .add_upstream_from_ticket(&invite.join_uri, Some("cloud-hub"), Vec::new())
+        .unwrap();
+
+    for _ in 0..80 {
+        if hub_cluster.remote_workspace_count() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(hub_cluster.remote_workspace_count(), 1);
+
+    // 1. Non-existent `subpath` on remote worker is rejected upfront during `start_task`
+    let bad_sub = hub_dispatcher
+        .handle_request_with_client(
+            serde_json::from_value(json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "start_task",
+                    "arguments": {
+                        "node": "haoran-worker",
+                        "workspace": "perch-rs",
+                        "subpath": "DoesNotExist",
+                        "title": "Bad subpath test"
+                    }
+                }
+            }))
+            .unwrap(),
+            None,
+            Some("remote-agent"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&bad_sub).unwrap()["result"]["isError"],
+        json!(true)
+    );
+
+    // 2. Valid `subpath: "Preen"` probes `remote_dirty.rs` over E2EE tunnel and fences remote execution!
+    let good_start = hub_dispatcher
+        .handle_request_with_client(
+            serde_json::from_value(json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "start_task",
+                    "arguments": {
+                        "node": "haoran-worker",
+                        "workspace": "perch-rs",
+                        "subpath": "Preen",
+                        "title": "Remote Preen feature"
+                    }
+                }
+            }))
+            .unwrap(),
+            None,
+            Some("remote-agent"),
+        )
+        .await
+        .unwrap();
+    let start_json: Value = serde_json::from_str(
+        serde_json::to_value(&good_start).unwrap()["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let tid = start_json["taskId"].as_str().unwrap().to_string();
+    assert!(
+        start_json["recentExternalDirtyFiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["workspacePath"] == json!("Preen/src/remote_dirty.rs"))
+    );
+
+    // Remote `bash` runs in `<worker_ws>/Preen`
+    let remote_pwd = hub_reg
+        .call_detailed_with_context(
+            "bash",
+            json!({ "task_id": tid, "command": "pwd" }),
+            None,
+            Some("remote-agent"),
+        )
+        .await
+        .unwrap()
+        .output;
+    assert!(first_text(&remote_pwd).trim().ends_with("/Preen"));
+
+    // Remote `write` inside `Preen/` succeeds, while `../Waldo/...` is blocked across tunnel!
+    let remote_write_ok = hub_reg
+        .call_detailed_with_context(
+            "write",
+            json!({ "task_id": tid, "path": "src/ok.rs", "content": "pub fn ok() {}\n" }),
+            None,
+            Some("remote-agent"),
+        )
+        .await
+        .unwrap()
+        .output;
+    assert!(remote_write_ok.is_error.is_none());
+    assert!(preen_dir.join("src/ok.rs").is_file());
+
+    let remote_write_blocked = hub_reg
+        .call_detailed_with_context(
+            "write",
+            json!({ "task_id": tid, "path": "../Waldo/src/lib.rs", "content": "clobber\n" }),
+            None,
+            Some("remote-agent"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(remote_write_blocked.audit_status, "denied");
+    assert_eq!(
+        std::fs::read_to_string(waldo_dir.join("src/lib.rs")).unwrap(),
+        "// sibling repo\n"
+    );
+
+    worker_cluster.stop_background_tasks();
+    hub_cluster.stop_background_tasks();
+    let _ = stop_tx.send(());
+}

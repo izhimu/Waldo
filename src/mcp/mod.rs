@@ -315,11 +315,18 @@ impl McpDispatcher {
                     m.insert("node".to_string(), Value::String(nid.clone()));
                 }
                 if let Some(ref meta) = outcome.task_meta
-                    && !meta.spawned_subtasks.is_empty()
                     && let Value::Object(ref mut m) = audit_args
-                    && let Ok(sub_val) = serde_json::to_value(&meta.spawned_subtasks)
                 {
-                    m.insert("spawned_subtasks".to_string(), sub_val);
+                    if let Some(ref sub) = meta.subpath
+                        && !m.contains_key("subpath")
+                    {
+                        m.insert("subpath".to_string(), Value::String(sub.clone()));
+                    }
+                    if !meta.spawned_subtasks.is_empty()
+                        && let Ok(sub_val) = serde_json::to_value(&meta.spawned_subtasks)
+                    {
+                        m.insert("spawned_subtasks".to_string(), sub_val);
+                    }
                 }
                 let duration_ms = started.elapsed().as_millis();
                 self.audit

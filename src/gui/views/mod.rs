@@ -21,7 +21,7 @@ use crate::gui::components::{
     window_corner_radii,
 };
 use crate::gui::{
-    ActiveDialog, COMPACT_MAX_WIDTH, CONTENT_MAX_WIDTH, CommandPalette, FocusNext, FocusPrev,
+    ActiveDialog, COMPACT_MAX_WIDTH, CommandPalette, FocusNext, FocusPrev,
     MACOS_TRAFFIC_LIGHT_CLEARANCE_X, NativeChromeSyncState, NavTab, SIDEBAR_WIDTH, ServerStatus,
     SettingsTab, TabLogs, TabNodes, TabOAuth, TabSettings, TabStatus, TabTasks, TabWorkspaces,
     Theme, ToggleLanguage, ToggleTheme, UNIFIED_HEADER_HEIGHT, WIDE_LAYOUT_BREAKPOINT,
@@ -4557,6 +4557,7 @@ impl WaldoGuiView {
 
     fn render_wide_scroll(
         &mut self,
+        layout: crate::gui::shell::Viewport,
         t: &Theme,
         pulse: Option<f32>,
         window: &mut Window,
@@ -4585,11 +4586,15 @@ impl WaldoGuiView {
             NavTab::Status => self
                 .render_wide_status_view(t, pulse, window, cx)
                 .into_any_element(),
-            NavTab::Workspaces => self.render_workspaces_view(t, true, cx).into_any_element(),
+            NavTab::Workspaces => self
+                .render_workspaces_view(layout, t, true, cx)
+                .into_any_element(),
             NavTab::Nodes => self
                 .render_nodes_view(t, pulse, true, cx)
                 .into_any_element(),
-            NavTab::Tasks => self.render_tasks_view(t, true, cx).into_any_element(),
+            NavTab::Tasks => self
+                .render_tasks_view(layout, t, pulse, true, cx)
+                .into_any_element(),
             NavTab::Logs => self.render_logs_view(t, true, cx).into_any_element(),
             NavTab::OAuth => self.render_oauth_view(t, true, cx).into_any_element(),
         };
@@ -4602,7 +4607,7 @@ impl WaldoGuiView {
             .child(
                 div()
                     .w_full()
-                    .px(ui_length(24.0))
+                    .px(ui_length(layout.canvas_padding()))
                     .pt(ui_length(18.0))
                     .pb(ui_length(24.0))
                     .flex()
@@ -4613,7 +4618,7 @@ impl WaldoGuiView {
                             .top(px(page_dy))
                             .opacity(page_alpha)
                             .w_full()
-                            .max_w(ui_length(CONTENT_MAX_WIDTH as f32))
+                            .min_w_0()
                             .gap(ui_length(16.0))
                             .flex()
                             .flex_col()
@@ -4626,6 +4631,7 @@ impl WaldoGuiView {
 
     fn render_compact_scroll(
         &mut self,
+        layout: crate::gui::shell::Viewport,
         t: &Theme,
         pulse: Option<f32>,
         window: &mut Window,
@@ -4655,11 +4661,15 @@ impl WaldoGuiView {
             NavTab::Status => self
                 .render_compact_status_view(t, pulse, window, cx)
                 .into_any_element(),
-            NavTab::Workspaces => self.render_workspaces_view(t, false, cx).into_any_element(),
+            NavTab::Workspaces => self
+                .render_workspaces_view(layout, t, false, cx)
+                .into_any_element(),
             NavTab::Nodes => self
                 .render_nodes_view(t, pulse, false, cx)
                 .into_any_element(),
-            NavTab::Tasks => self.render_tasks_view(t, false, cx).into_any_element(),
+            NavTab::Tasks => self
+                .render_tasks_view(layout, t, pulse, false, cx)
+                .into_any_element(),
             NavTab::Logs => self.render_logs_view(t, false, cx).into_any_element(),
             NavTab::OAuth => self.render_oauth_view(t, false, cx).into_any_element(),
         };
@@ -4705,7 +4715,8 @@ impl Render for WaldoGuiView {
         let viewport = window.viewport_size();
         let raw_w = f32::from(viewport.width);
         let raw_h = f32::from(viewport.height);
-        let wide = raw_w >= WIDE_LAYOUT_BREAKPOINT;
+        let layout = crate::gui::shell::Viewport::from_window(window);
+        let wide = crate::gui::shell::is_wide(raw_w);
         let maximized = window.is_maximized() || window.is_fullscreen();
 
         let (target_theme, blur_enabled, is_server_running, active_toast) = {
@@ -4844,7 +4855,7 @@ impl Render for WaldoGuiView {
                         .flex_col()
                         .bg(canvas_bg)
                         .child(self.render_wide_top_chrome(&current_theme, pulse, window, cx))
-                        .child(self.render_wide_scroll(&current_theme, pulse, window, cx)),
+                        .child(self.render_wide_scroll(layout, &current_theme, pulse, window, cx)),
                 )
                 .into_any_element()
         } else {
@@ -4854,11 +4865,12 @@ impl Render for WaldoGuiView {
                 .flex()
                 .flex_col()
                 .child(self.render_compact_top_chrome(&current_theme, pulse, window, cx))
-                .child(self.render_compact_scroll(&current_theme, pulse, window, cx))
+                .child(self.render_compact_scroll(layout, &current_theme, pulse, window, cx))
                 .into_any_element()
         };
 
-        let modal_layer = self.render_active_modal_layer(&current_theme, wide, inner_corners, cx);
+        let modal_layer =
+            self.render_active_modal_layer(layout, &current_theme, wide, inner_corners, cx);
         // Avoid double-painting `canvas_bg` behind `render_sidebar` + wide content pane when frosted blur is active.
         let shell_bg = if wide && blur_enabled {
             Color::TRANSPARENT
@@ -5061,3 +5073,5 @@ fn airlock_meta_row(
                 .child(value.to_string()),
         )
 }
+
+mod workbench;

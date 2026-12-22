@@ -231,7 +231,7 @@ pub enum TunnelFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hop_ceiling: Option<SecurityMode>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        task_meta: Option<crate::tools::tasks::TaskAuditMeta>,
+        task_meta: Option<Box<crate::tools::tasks::TaskAuditMeta>>,
     },
     /// Tool execution outcome returned from Worker to Gateway.
     ToolCallResponse {
@@ -404,6 +404,8 @@ pub struct RemoteTrackedTaskDto {
     pub workspace_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub workspace_alias: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subpath: Option<String>,
     #[serde(default)]
     pub read_only: bool,
     pub effective_mode: SecurityMode,
@@ -581,6 +583,13 @@ pub enum RemoteAdminAction {
         #[serde(default = "default_remote_audit_limit")]
         limit: usize,
     },
+    RemoveTasks {
+        #[serde(default)]
+        task_ids: Vec<String>,
+        #[serde(default = "crate::config::default_true")]
+        cascade: bool,
+    },
+    ClearFinishedTasks,
 }
 
 fn default_remote_audit_limit() -> usize {

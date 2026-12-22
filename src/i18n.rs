@@ -185,16 +185,35 @@ impl Language {
         match self {
             Self::ZhCn => {
                 if count > 0 {
-                    format!("已清理 {count} 个已结束的内存任务会话")
+                    format!("已清理 {count} 条已结束的任务记录")
                 } else {
-                    "当前没有可清理的已结束任务会话".to_string()
+                    "当前没有可清理的已结束任务记录".to_string()
                 }
             }
             Self::EnUs => {
                 if count > 0 {
-                    format!("Cleared {count} finished in-memory task session(s)")
+                    format!("Cleared {count} finished task record(s)")
                 } else {
-                    "No finished in-memory task sessions to clear".to_string()
+                    "No finished task records to clear".to_string()
+                }
+            }
+        }
+    }
+
+    pub fn fmt_task_removed_toast(self, count: usize) -> String {
+        match self {
+            Self::ZhCn => {
+                if count > 1 {
+                    format!("已删除任务及其子任务（共 {count} 条）")
+                } else {
+                    "已删除该任务记录".to_string()
+                }
+            }
+            Self::EnUs => {
+                if count > 1 {
+                    format!("Deleted task and subtasks ({count} records)")
+                } else {
+                    "Deleted task record".to_string()
                 }
             }
         }
@@ -209,6 +228,42 @@ impl Language {
                 } else {
                     format!("{count} subtasks")
                 }
+            }
+        }
+    }
+
+    pub fn fmt_task_subtask_progress(self, done: usize, total: usize) -> String {
+        match self {
+            Self::ZhCn => format!("{done}/{total} 子任务"),
+            Self::EnUs => format!("{done}/{total} subtasks"),
+        }
+    }
+
+    pub fn fmt_task_list_count(self, count: usize) -> String {
+        match self {
+            Self::ZhCn => format!("任务列表（{count}）"),
+            Self::EnUs => format!("Tasks ({count})"),
+        }
+    }
+
+    pub fn fmt_task_root_logs_toggle(self, count: usize, open: bool) -> String {
+        match (self, open) {
+            (Self::ZhCn, true) => format!("收起主任务底层调用记录（{count}）"),
+            (Self::ZhCn, false) => format!("主任务底层工具调用记录（{count}）"),
+            (Self::EnUs, true) => format!("Hide parent tool calls ({count})"),
+            (Self::EnUs, false) => format!("Parent task tool calls ({count})"),
+        }
+    }
+
+    pub fn fmt_task_stuck_idle_notice(self, idle_mins: u64) -> String {
+        match self {
+            Self::ZhCn => {
+                format!("已闲置 {idle_mins} 分钟无响应，可能是客户端强行停止后未正常收尾。")
+            }
+            Self::EnUs => {
+                format!(
+                    "Idle for {idle_mins}m with no response; the client may have stopped abruptly."
+                )
             }
         }
     }
@@ -1607,6 +1662,7 @@ pub struct I18n {
     pub tasks_btn_clear_finished: &'static str,
     pub tasks_btn_expand_all: &'static str,
     pub tasks_btn_collapse_all: &'static str,
+    pub tasks_tip_delete: &'static str,
     pub tasks_tip_copy_id: &'static str,
     pub tasks_toast_copied_id: &'static str,
     pub tasks_badge_readonly: &'static str,
@@ -1617,6 +1673,17 @@ pub struct I18n {
     pub tasks_disabled_title: &'static str,
     pub tasks_disabled_sub: &'static str,
     pub tasks_btn_enable_optional: &'static str,
+    pub tasks_master_hint_select: &'static str,
+    pub tasks_btn_delete_record: &'static str,
+    pub tasks_btn_remove_stuck: &'static str,
+    pub tasks_badge_stuck_short: &'static str,
+    pub tasks_kpi_calls: &'static str,
+    pub tasks_kpi_writes: &'static str,
+    pub tasks_kpi_blocked: &'static str,
+    pub tasks_kpi_elapsed: &'static str,
+    pub tasks_section_subtasks: &'static str,
+    pub tasks_client_prefix: &'static str,
+    pub tasks_no_calls_yet: &'static str,
 }
 
 pub const ZH_CN: I18n = I18n {
@@ -2126,6 +2193,7 @@ pub const ZH_CN: I18n = I18n {
     tasks_btn_clear_finished: "清理已完成",
     tasks_btn_expand_all: "展开全部",
     tasks_btn_collapse_all: "收起全部",
+    tasks_tip_delete: "删除该任务记录",
     tasks_tip_copy_id: "点击复制任务编号",
     tasks_toast_copied_id: "已复制任务编号",
     tasks_badge_readonly: "只读",
@@ -2136,6 +2204,17 @@ pub const ZH_CN: I18n = I18n {
     tasks_disabled_title: "任务追踪已关闭",
     tasks_disabled_sub: "开启后，AI 执行的多步任务与子任务将在这里集中展示。",
     tasks_btn_enable_optional: "开启任务追踪",
+    tasks_master_hint_select: "点击切换详情",
+    tasks_btn_delete_record: "删除记录",
+    tasks_btn_remove_stuck: "立即移除残留",
+    tasks_badge_stuck_short: "残留",
+    tasks_kpi_calls: "工具调用",
+    tasks_kpi_writes: "文件写入",
+    tasks_kpi_blocked: "安全拦截",
+    tasks_kpi_elapsed: "执行耗时",
+    tasks_section_subtasks: "并行子任务步骤",
+    tasks_client_prefix: "客户端：",
+    tasks_no_calls_yet: "暂无工具调用明细",
 };
 
 pub const EN_US: I18n = I18n {
@@ -2645,6 +2724,7 @@ pub const EN_US: I18n = I18n {
     tasks_btn_clear_finished: "Clear Finished",
     tasks_btn_expand_all: "Expand All",
     tasks_btn_collapse_all: "Collapse All",
+    tasks_tip_delete: "Delete task record",
     tasks_tip_copy_id: "Copy task ID",
     tasks_toast_copied_id: "Copied task ID",
     tasks_badge_readonly: "Read-Only",
@@ -2655,6 +2735,17 @@ pub const EN_US: I18n = I18n {
     tasks_disabled_title: "Task Tracking Is Off",
     tasks_disabled_sub: "Turn on task tracking to group multi-step AI work and subtasks here.",
     tasks_btn_enable_optional: "Enable Task Tracking",
+    tasks_master_hint_select: "Click to inspect",
+    tasks_btn_delete_record: "Delete",
+    tasks_btn_remove_stuck: "Remove Stale Task",
+    tasks_badge_stuck_short: "Stale",
+    tasks_kpi_calls: "Tool Calls",
+    tasks_kpi_writes: "File Writes",
+    tasks_kpi_blocked: "Blocked",
+    tasks_kpi_elapsed: "Duration",
+    tasks_section_subtasks: "Subtask Steps",
+    tasks_client_prefix: "Client: ",
+    tasks_no_calls_yet: "No tool calls recorded yet",
 };
 
 #[cfg(test)]
@@ -3174,6 +3265,7 @@ mod tests {
             t.tasks_btn_clear_finished,
             t.tasks_btn_expand_all,
             t.tasks_btn_collapse_all,
+            t.tasks_tip_delete,
             t.tasks_tip_copy_id,
             t.tasks_toast_copied_id,
             t.tasks_badge_readonly,
@@ -3184,6 +3276,17 @@ mod tests {
             t.tasks_disabled_title,
             t.tasks_disabled_sub,
             t.tasks_btn_enable_optional,
+            t.tasks_master_hint_select,
+            t.tasks_btn_delete_record,
+            t.tasks_btn_remove_stuck,
+            t.tasks_badge_stuck_short,
+            t.tasks_kpi_calls,
+            t.tasks_kpi_writes,
+            t.tasks_kpi_blocked,
+            t.tasks_kpi_elapsed,
+            t.tasks_section_subtasks,
+            t.tasks_client_prefix,
+            t.tasks_no_calls_yet,
         ];
         for s in fields {
             assert!(!s.is_empty());
@@ -3203,7 +3306,12 @@ mod tests {
         ));
         assert!(!contains_cjk(&en.fmt_task_group_stats(3, 1, 0, 42)));
         assert!(!contains_cjk(&en.fmt_tasks_cleared_toast(3)));
+        assert!(!contains_cjk(&en.fmt_task_removed_toast(2)));
         assert!(!contains_cjk(&en.fmt_task_subtasks_badge(2)));
+        assert!(!contains_cjk(&en.fmt_task_subtask_progress(1, 3)));
+        assert!(!contains_cjk(&en.fmt_task_list_count(5)));
+        assert!(!contains_cjk(&en.fmt_task_root_logs_toggle(2, false)));
+        assert!(!contains_cjk(&en.fmt_task_stuck_idle_notice(12)));
         assert!(!contains_cjk(&en.fmt_workspace_scope_guardrail(
             "~/Code/Waldo",
             SecurityMode::WorkspaceWrite,

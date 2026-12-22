@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.7 - 2026-12-21
+
+### Tasks Workbench Redesign & Fullscreen Responsive Layout
+- Redesigned the GPUI **Tasks** (`任务`) view as a Master-Detail workbench (Scheme A) with upward root selection, expandable parent tool-call accordions, subtask progress & `subpath` scope badges, idle stuck-task notices, individual record deletion (`RemoveTasks`), `ClearFinishedTasks`, and persisted `dismissed_task_ids`.
+- Expanded task engine & cluster protocol (`src/tools/tasks.rs`, `src/cluster/protocol.rs`) with `list_tasks`, `register_or_resume_task`, `subpath` inheritance/overlap checks, peer relation classification, and external dirty-file / active build-lock probing (`probe_workspace_dirty_state`).
+- Adopted fullscreen-responsive logical viewport layout, multi-column workspace card grids, dynamic Master-Detail pane sizing, and resizable Settings Workbench (`920×640` base up to `1280×860`).
+- Updated `perch-ui` dependency to `3b93580` (`v0.1.1`).
+
 ## 0.2.6 - 2026-12-18
 
 ### Task-Scoped MCP Session Tracking & Configurable Multi-Agent Guidance

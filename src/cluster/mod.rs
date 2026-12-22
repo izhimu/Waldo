@@ -3680,6 +3680,24 @@ impl ClusterManager {
                 self.forward_mesh_peer_revoke(manager_node_id, &visited_nodes, pubkey_b64, node_id);
                 mk_resp(true, msg, None, None)
             }
+            RemoteAdminAction::RemoveTasks { task_ids, cascade } => {
+                let removed = self.local_registry.remove_tasks(&task_ids, cascade);
+                mk_resp(
+                    true,
+                    format!("Removed {} task(s)", removed.len()),
+                    None,
+                    None,
+                )
+            }
+            RemoteAdminAction::ClearFinishedTasks => {
+                let cleared = self.local_registry.clear_terminal_tasks();
+                mk_resp(
+                    true,
+                    format!("Cleared {cleared} finished task(s)"),
+                    None,
+                    None,
+                )
+            }
             RemoteAdminAction::UpdateNode { .. } | RemoteAdminAction::FetchAuditLogs { .. } => {
                 mk_resp(
                     false,
@@ -4396,7 +4414,7 @@ impl ClusterManager {
                 target_node_id: Some(node_id.to_string()),
                 visited_node_ids,
                 hop_ceiling,
-                task_meta,
+                task_meta: task_meta.map(Box::new),
             })
             .await;
 
@@ -4570,7 +4588,12 @@ impl ClusterManager {
         };
         if matches!(
             tool.as_str(),
-            "list_nodes" | "list_workspaces" | "select_workspace" | "start_task" | "finish_task"
+            "list_nodes"
+                | "list_workspaces"
+                | "select_workspace"
+                | "start_task"
+                | "list_tasks"
+                | "finish_task"
         ) {
             let _ = response_tx
                 .send(error_response(
@@ -4661,6 +4684,25 @@ impl ClusterManager {
                 .await;
             return;
         }
+        if tool == crate::tools::tasks::INTERNAL_PROBE_DIRTY_TOOL {
+            let response = match self
+                .local_registry
+                .probe_local_workspace_dirty(&target.id, &arguments)
+                .await
+            {
+                Ok(output) => TunnelFrame::ToolCallResponse {
+                    request_id,
+                    output,
+                    audit_status: "ok".to_string(),
+                    audit_error: None,
+                    workspace_alias: Some(target.alias.clone()),
+                    exec_ms: started.elapsed().as_millis() as u64,
+                },
+                Err(err) => error_response(request_id, "error", err.to_string()),
+            };
+            let _ = response_tx.send(response).await;
+            return;
+        }
         let effective_mode = target.mode.min(accumulated_ceiling);
         if !cfg
             .effective_enabled_tools_for_mode(effective_mode)
@@ -4684,9 +4726,10 @@ impl ClusterManager {
             map.insert("workspace".to_string(), Value::String(target.id.clone()));
         }
         let mut audit_args = self.local_audit.prepare_arguments(&arguments);
+        let worker_subpath = task_meta.as_ref().and_then(|m| m.subpath.clone());
         let response = match self
             .local_registry
-            .call_local_only_with_context(&tool, arguments, None, None)
+            .call_local_only_with_subpath(&tool, arguments, None, None, worker_subpath.as_deref())
             .await
         {
             Ok(outcome) => {
@@ -5430,7 +5473,7 @@ impl ClusterManager {
                                             target_node_id,
                                             visited_node_ids,
                                             hop_ceiling,
-                                            task_meta,
+                                            task_meta.map(|b| *b),
                                             frame_tx.clone(),
                                         ),
                                     );
@@ -6871,6 +6914,7 @@ impl ClusterManager {
                                     hop_ceiling,
                                     task_meta,
                                 } => {
+                                    let task_meta = task_meta.map(|b| *b);
                                     let caller_ceiling = (*negotiated_ceiling
                                         .read()
                                         .expect("ceiling lock"))
@@ -6996,6 +7040,7 @@ impl ClusterManager {
                                                 | "list_workspaces"
                                                 | "select_workspace"
                                                 | "start_task"
+                                                | "list_tasks"
                                                 | "finish_task"
                                         ) {
                                             let msg = format!(
@@ -7155,6 +7200,34 @@ impl ClusterManager {
                                             return;
                                         }
                                         let _ = cur_ceiling;
+                                        if tool == crate::tools::tasks::INTERNAL_PROBE_DIRTY_TOOL {
+                                            let response = match reg
+                                                .probe_local_workspace_dirty(&target_ws.id, &arguments)
+                                                .await
+                                            {
+                                                Ok(output) => TunnelFrame::ToolCallResponse {
+                                                    request_id,
+                                                    output,
+                                                    audit_status: "ok".to_string(),
+                                                    audit_error: None,
+                                                    workspace_alias: Some(target_ws.alias.clone()),
+                                                    exec_ms: started.elapsed().as_millis() as u64,
+                                                },
+                                                Err(err) => {
+                                                    let msg = err.to_string();
+                                                    TunnelFrame::ToolCallResponse {
+                                                        request_id,
+                                                        output: ToolOutput::error(format!("Error: {msg}")),
+                                                        audit_status: "error".to_string(),
+                                                        audit_error: Some(msg),
+                                                        workspace_alias: Some(target_ws.alias.clone()),
+                                                        exec_ms: started.elapsed().as_millis() as u64,
+                                                    }
+                                                }
+                                            };
+                                            let _ = tx.send(response).await;
+                                            return;
+                                        }
                                         let effective_mode = target_ws.mode.min(accumulated_ceiling);
                                         let allowed_tools = cfg_snapshot
                                             .effective_enabled_tools_for_mode(effective_mode);
@@ -7201,8 +7274,16 @@ impl ClusterManager {
                                         }
 
                                         let mut audit_args = audit.prepare_arguments(&arguments);
+                                        let worker_subpath =
+                                            task_meta.as_ref().and_then(|m| m.subpath.clone());
                                         match reg
-                                            .call_local_only_with_context(&tool, arguments, None, None)
+                                            .call_local_only_with_subpath(
+                                                &tool,
+                                                arguments,
+                                                None,
+                                                None,
+                                                worker_subpath.as_deref(),
+                                            )
                                             .await
                                         {
                                             Ok(outcome) => {
@@ -7949,6 +8030,9 @@ async fn send_signed_admin_once(
 }
 
 fn tool_allowed_by_security_ceiling(tool: &str, ceiling: SecurityMode) -> bool {
+    if tool == crate::tools::tasks::INTERNAL_PROBE_DIRTY_TOOL {
+        return true;
+    }
     match ceiling {
         SecurityMode::ReadOnly => matches!(tool, "read" | "ls" | "find" | "grep"),
         SecurityMode::WorkspaceWrite => {

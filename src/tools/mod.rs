@@ -17,7 +17,8 @@ use crate::config::{
 use crate::file_queue::FileMutationQueue;
 use crate::security::{OverflowFilePool, SecurityError, SecurityGuard};
 use crate::tools::tasks::{
-    FinishTaskInput, StartTaskInput, TaskAuditMeta, TaskRecord, TaskRegistry, TaskStatus,
+    FinishTaskInput, ListTasksInput, StartTaskInput, TaskAuditMeta, TaskRecord, TaskRegistry,
+    TaskStatus, WorkspaceProbeWireRequest, WorkspaceProbeWireResult,
 };
 use crate::tools::workspaces::{
     ClusterNodeSummary, ClusterWorkspaceEntry, WorkspaceCoordinate, WorkspaceRuntime,
@@ -33,7 +34,7 @@ use std::time::{Duration, Instant};
 const MAX_SESSION_BINDINGS: usize = 512;
 const SESSION_BINDING_TTL: Duration = Duration::from_secs(3600);
 const BUILTIN_DISCOVERY_TOOLS: [&str; 3] = ["list_nodes", "list_workspaces", "select_workspace"];
-const BUILTIN_TASK_TOOLS: [&str; 2] = ["start_task", "finish_task"];
+const BUILTIN_TASK_TOOLS: [&str; 3] = ["start_task", "list_tasks", "finish_task"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -477,6 +478,14 @@ impl ToolRegistry {
             self.notify_cluster_task_state_changed();
         }
         cleared
+    }
+
+    pub fn remove_tasks(&self, target_ids: &[String], cascade: bool) -> Vec<String> {
+        let removed = self.tasks.remove_tasks(target_ids, cascade);
+        if !removed.is_empty() {
+            self.notify_cluster_task_state_changed();
+        }
+        removed
     }
 
     fn notify_cluster_task_state_changed(&self) {
@@ -953,7 +962,7 @@ impl ToolRegistry {
         session_id: Option<&str>,
         client_id: Option<&str>,
     ) -> Result<ToolCallOutcome> {
-        self.dispatch_internal(name, arguments, session_id, client_id, false)
+        self.dispatch_internal(name, arguments, session_id, client_id, false, None)
             .await
     }
 
@@ -965,8 +974,56 @@ impl ToolRegistry {
         session_id: Option<&str>,
         client_id: Option<&str>,
     ) -> Result<ToolCallOutcome> {
-        self.dispatch_internal(name, arguments, session_id, client_id, true)
+        self.dispatch_internal(name, arguments, session_id, client_id, true, None)
             .await
+    }
+
+    /// Execute strictly against local workspaces with an optional task-scoped `subpath` fence
+    /// propagated over an E2EE peer tunnel (`TaskAuditMeta.subpath`).
+    pub async fn call_local_only_with_subpath(
+        &self,
+        name: &str,
+        arguments: Value,
+        session_id: Option<&str>,
+        client_id: Option<&str>,
+        subpath_override: Option<&str>,
+    ) -> Result<ToolCallOutcome> {
+        self.dispatch_internal(
+            name,
+            arguments,
+            session_id,
+            client_id,
+            true,
+            subpath_override,
+        )
+        .await
+    }
+
+    /// Run a read-only external dirty-file & active build-lock probe on a local workspace
+    /// (invoked either directly by local `start_task` or via `INTERNAL_PROBE_DIRTY_TOOL` over a peer tunnel).
+    pub async fn probe_local_workspace_dirty(
+        &self,
+        workspace_id: &str,
+        arguments: &Value,
+    ) -> Result<ToolOutput> {
+        let req: WorkspaceProbeWireRequest =
+            serde_json::from_value(arguments.clone()).unwrap_or_default();
+        let target_ws = {
+            let guard = self.state.read().expect("tool registry lock poisoned");
+            guard
+                .workspaces
+                .iter()
+                .find(|w| {
+                    w.id.eq_ignore_ascii_case(workspace_id)
+                        || w.alias.eq_ignore_ascii_case(workspace_id)
+                })
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("Local workspace '{workspace_id}' not found"))?
+        };
+        let report =
+            tasks::probe_workspace_dirty_state(&target_ws.path, &target_ws.security, &req).await;
+        let json_text = serde_json::to_string(&report)?;
+        Ok(ToolOutput::text(json_text))
     }
 
     fn split_node_and_workspace_pair<'a>(
@@ -1342,6 +1399,7 @@ impl ToolRegistry {
         session_id: Option<&str>,
         client_id: Option<&str>,
         local_only: bool,
+        local_subpath_override: Option<&str>,
     ) -> Result<ToolCallOutcome> {
         let (all_entries, authorized, multi_node_active) =
             self.collect_cluster_entries(client_id, local_only);
@@ -1442,6 +1500,72 @@ impl ToolRegistry {
                 tunnel_rtt_ms: None,
                 task_meta: None,
             });
+        }
+
+        // Builtin 4b: `list_tasks` (recovers active/finished tasks owned by this client after compaction/reconnect)
+        if name == "list_tasks" {
+            let input: ListTasksInput = match serde_json::from_value(arguments) {
+                Ok(v) => v,
+                Err(err) => {
+                    let msg = format!("Invalid `list_tasks` parameters: {err}");
+                    return Ok(ToolCallOutcome {
+                        output: ToolOutput::error(format!("Error: {msg}")),
+                        audit_status: "error",
+                        audit_error: Some(msg),
+                        workspace_alias: None,
+                        node_id: None,
+                        tunnel_rtt_ms: None,
+                        task_meta: None,
+                    });
+                }
+            };
+            let (n_flt, w_flt) = Self::split_node_and_workspace_pair(
+                input.node.as_deref(),
+                input.workspace.as_deref(),
+            );
+            let include_subtasks = input.include_subtasks.unwrap_or(true);
+            let limit = input.limit.unwrap_or(32);
+            match self.tasks.list_client_tasks(
+                client_id,
+                input.status.as_deref(),
+                n_flt,
+                w_flt,
+                input.subpath.as_deref(),
+                include_subtasks,
+                limit,
+                task_idle_ttl,
+            ) {
+                Ok((matched, total_matched, active_count, status_norm, any_expired)) => {
+                    if any_expired {
+                        self.notify_cluster_task_state_changed();
+                    }
+                    return Ok(ToolCallOutcome {
+                        output: tasks::format_list_tasks_output(
+                            &matched,
+                            total_matched,
+                            active_count,
+                            &status_norm,
+                        ),
+                        audit_status: "ok",
+                        audit_error: None,
+                        workspace_alias: None,
+                        node_id: Some("local".to_string()),
+                        tunnel_rtt_ms: None,
+                        task_meta: None,
+                    });
+                }
+                Err(msg) => {
+                    return Ok(ToolCallOutcome {
+                        output: ToolOutput::error(format!("Error: {msg}")),
+                        audit_status: "error",
+                        audit_error: Some(msg),
+                        workspace_alias: None,
+                        node_id: None,
+                        tunnel_rtt_ms: None,
+                        task_meta: None,
+                    });
+                }
+            }
         }
 
         // Builtin 5: `finish_task` (allowed even if workspaces reloaded, as long as task_id exists)
@@ -1712,6 +1836,7 @@ impl ToolRegistry {
             }
 
             let mut parent_coord: Option<WorkspaceCoordinate> = None;
+            let mut parent_subpath: Option<String> = None;
             let mut parent_read_only = false;
             let clean_parent_id = input
                 .parent_task_id
@@ -1729,6 +1854,7 @@ impl ToolRegistry {
                             self.notify_cluster_task_state_changed();
                         }
                         parent_coord = Some(parent_rec.coordinate);
+                        parent_subpath = parent_rec.subpath;
                         parent_read_only = parent_rec.read_only;
                     }
                     Err((lookup_err, any_expired)) => {
@@ -1772,10 +1898,32 @@ impl ToolRegistry {
                 Err(outcome) => return Ok(outcome),
             };
 
-            // Pre-validate all subtask workspace targets before committing any tasks so failed batches don't leave partial orphans.
-            let mut resolved_subtasks: Vec<(String, ClusterWorkspaceEntry, bool)> =
-                Vec::with_capacity(input.subtasks.len());
             let primary_coord = primary_entry.coordinate();
+            let inherited_parent_sub = parent_coord
+                .as_ref()
+                .filter(|c| *c == &primary_coord)
+                .and(parent_subpath.as_deref());
+            let primary_subpath = match tasks::resolve_inherited_subpath(
+                inherited_parent_sub,
+                input.subpath.as_deref(),
+            ) {
+                Ok(sp) => sp,
+                Err(msg) => {
+                    return Ok(ToolCallOutcome {
+                        output: ToolOutput::error(format!("Error: {msg}")),
+                        audit_status: "error",
+                        audit_error: Some(msg),
+                        workspace_alias: Some(primary_entry.alias),
+                        node_id: Some(primary_entry.node_id),
+                        tunnel_rtt_ms: None,
+                        task_meta: None,
+                    });
+                }
+            };
+
+            // Pre-validate all subtask workspace targets & subpaths before committing any tasks so failed batches don't leave partial orphans.
+            let mut resolved_subtasks: Vec<(String, ClusterWorkspaceEntry, Option<String>, bool)> =
+                Vec::with_capacity(input.subtasks.len());
             for sub in &input.subtasks {
                 if sub.title.trim().is_empty() {
                     let msg = "Subtask `title` cannot be empty".to_string();
@@ -1808,23 +1956,168 @@ impl ToolRegistry {
                     Ok(entry) => entry,
                     Err(outcome) => return Ok(outcome),
                 };
+                let same_as_primary = sub_entry.coordinate() == primary_coord;
+                let sub_subpath = match tasks::resolve_inherited_subpath(
+                    same_as_primary
+                        .then_some(primary_subpath.as_deref())
+                        .flatten(),
+                    sub.subpath.as_deref(),
+                ) {
+                    Ok(sp) => sp,
+                    Err(msg) => {
+                        return Ok(ToolCallOutcome {
+                            output: ToolOutput::error(format!("Error: {msg}")),
+                            audit_status: "error",
+                            audit_error: Some(msg),
+                            workspace_alias: Some(sub_entry.alias),
+                            node_id: Some(sub_entry.node_id),
+                            tunnel_rtt_ms: None,
+                            task_meta: None,
+                        });
+                    }
+                };
                 resolved_subtasks.push((
                     sub.title.clone(),
                     sub_entry,
+                    sub_subpath,
                     parent_read_only || input.read_only || sub.read_only,
                 ));
             }
 
-            let primary_task = match self.tasks.register_task(
+            // Validate `subpath` directory existence & sandbox safety AND probe recent host external dirty files / active build locks
+            let mut extra_same_ws_subpaths: Vec<String> = Vec::new();
+            for (_, s_entry, s_sub, _) in &resolved_subtasks {
+                if let Some(sp) = s_sub {
+                    if s_entry.coordinate() == primary_coord {
+                        if !extra_same_ws_subpaths.contains(sp) {
+                            extra_same_ws_subpaths.push(sp.clone());
+                        }
+                    } else if s_entry.is_local {
+                        let local_check = {
+                            let guard = self.state.read().expect("tool registry lock poisoned");
+                            guard
+                                .workspaces
+                                .iter()
+                                .find(|w| w.id == s_entry.id)
+                                .map(|w| w.security.with_subpath_fence(sp).map(|_| ()))
+                        };
+                        if let Some(Err(sec_err)) = local_check {
+                            let msg = sec_err.to_string();
+                            let is_denied = matches!(
+                                sec_err,
+                                SecurityError::OutsideSandbox(_) | SecurityError::SensitivePath(_)
+                            );
+                            return Ok(ToolCallOutcome {
+                                output: ToolOutput::error(format!("Error: {msg}")),
+                                audit_status: if is_denied { "denied" } else { "error" },
+                                audit_error: Some(msg),
+                                workspace_alias: Some(s_entry.alias.clone()),
+                                node_id: Some(s_entry.node_id.clone()),
+                                tunnel_rtt_ms: None,
+                                task_meta: None,
+                            });
+                        }
+                    }
+                }
+            }
+
+            let known_touched = self.tasks.known_recent_touched_files(
+                &primary_coord,
+                Duration::from_secs(300),
+                task_idle_ttl,
+            );
+            let probe_req = WorkspaceProbeWireRequest {
+                subpath: primary_subpath.clone(),
+                extra_subpaths: extra_same_ws_subpaths,
+                known_touched_files: known_touched,
+            };
+
+            let probe_report: WorkspaceProbeWireResult = if primary_entry.is_local {
+                let local_ws_opt = {
+                    let guard = self.state.read().expect("tool registry lock poisoned");
+                    guard
+                        .workspaces
+                        .iter()
+                        .find(|w| w.id == primary_entry.id)
+                        .cloned()
+                };
+                if let Some(local_ws) = local_ws_opt {
+                    tasks::probe_workspace_dirty_state(
+                        &local_ws.path,
+                        &local_ws.security,
+                        &probe_req,
+                    )
+                    .await
+                } else {
+                    WorkspaceProbeWireResult::default()
+                }
+            } else if primary_entry.node_online
+                && let Some(cluster) = self.cluster()
+            {
+                let mut probe_args = serde_json::to_value(&probe_req).unwrap_or_else(|_| json!({}));
+                if let Value::Object(ref mut m) = probe_args {
+                    m.insert(
+                        "workspace".to_string(),
+                        Value::String(primary_entry.id.clone()),
+                    );
+                }
+                match cluster
+                    .call_remote_tool_with_options(
+                        &primary_entry.node_id,
+                        tasks::INTERNAL_PROBE_DIRTY_TOOL,
+                        probe_args,
+                        session_id,
+                        client_id,
+                        Duration::from_millis(1800),
+                        Some(SecurityMode::ReadOnly),
+                        None,
+                    )
+                    .await
+                {
+                    Ok((outcome, _)) if outcome.audit_status == "ok" => outcome
+                        .output
+                        .content
+                        .iter()
+                        .find_map(|b| match b {
+                            ContentBlock::Text { text } => {
+                                serde_json::from_str::<WorkspaceProbeWireResult>(text).ok()
+                            }
+                            ContentBlock::Image { .. } => None,
+                        })
+                        .unwrap_or_default(),
+                    _ => WorkspaceProbeWireResult::default(),
+                }
+            } else {
+                WorkspaceProbeWireResult::default()
+            };
+
+            if let Some(sub_err) = probe_report.subpath_error {
+                let is_denied = sub_err.contains("outside allowed workspace")
+                    || sub_err.contains("sensitive path");
+                return Ok(ToolCallOutcome {
+                    output: ToolOutput::error(format!("Error: {sub_err}")),
+                    audit_status: if is_denied { "denied" } else { "error" },
+                    audit_error: Some(sub_err),
+                    workspace_alias: Some(primary_entry.alias),
+                    node_id: Some(primary_entry.node_id),
+                    tunnel_rtt_ms: None,
+                    task_meta: None,
+                });
+            }
+
+            let allow_resume = input.resume.unwrap_or(true);
+            let (primary_task, resumed) = match self.tasks.register_or_resume_task(
                 &input.title,
                 &primary_entry,
+                primary_subpath,
                 clean_parent_id.clone(),
                 parent_read_only || input.read_only,
+                allow_resume,
                 client_id,
                 session_id,
                 task_idle_ttl,
             ) {
-                Ok(rec) => rec,
+                Ok(pair) => pair,
                 Err(msg) => {
                     return Ok(ToolCallOutcome {
                         output: ToolOutput::error(format!("Error: {msg}")),
@@ -1838,17 +2131,27 @@ impl ToolRegistry {
                 }
             };
 
-            let mut created_subtasks: Vec<TaskRecord> = Vec::with_capacity(resolved_subtasks.len());
+            let mut created_subtasks: Vec<TaskRecord> = if resolved_subtasks.is_empty() && resumed {
+                self.tasks
+                    .children_of_task(&primary_task.task_id, client_id, task_idle_ttl)
+            } else {
+                Vec::with_capacity(resolved_subtasks.len())
+            };
             let mut exclude_ids = vec![primary_task.task_id.clone()];
             if let Some(ref pid) = clean_parent_id {
                 exclude_ids.push(pid.clone());
             }
-            for (sub_title, sub_entry, sub_ro) in resolved_subtasks {
-                if let Ok(sub_rec) = self.tasks.register_task(
+            for existing_child in &created_subtasks {
+                exclude_ids.push(existing_child.task_id.clone());
+            }
+            for (sub_title, sub_entry, sub_sp, sub_ro) in resolved_subtasks {
+                if let Ok((sub_rec, _)) = self.tasks.register_or_resume_task(
                     &sub_title,
                     &sub_entry,
+                    sub_sp,
                     Some(primary_task.task_id.clone()),
                     sub_ro,
+                    allow_resume,
                     client_id,
                     session_id,
                     task_idle_ttl,
@@ -1873,6 +2176,8 @@ impl ToolRegistry {
 
             let active_peers = self.tasks.active_peer_tasks_in_workspace(
                 &primary_task.coordinate,
+                primary_task.subpath.as_deref(),
+                primary_task.read_only,
                 &exclude_ids,
                 client_id,
                 task_idle_ttl,
@@ -1882,8 +2187,10 @@ impl ToolRegistry {
             return Ok(ToolCallOutcome {
                 output: tasks::format_start_task_output(
                     &primary_task,
+                    resumed,
                     &created_subtasks,
                     &active_peers,
+                    &probe_report,
                     session_bound,
                     recommend_multi_agent,
                 ),
@@ -2082,6 +2389,37 @@ impl ToolRegistry {
         // Remote Worker Tunnel Execution Path
         // =====================================================================
         if !target_entry.is_local {
+            // Defense-in-depth lexical subpath write fence check on the Gateway before tunnel dispatch
+            // (the remote Worker also enforces full canonical + symlink-safe `with_subpath_fence` locally).
+            if matches!(name, "write" | "edit")
+                && let Some(ref t_rec) = active_task
+                && let Some(ref sub) = t_rec.subpath
+                && let Some(ref raw_p) = touched_path
+            {
+                let norm_ws_rel =
+                    tasks::normalize_workspace_touched_path(&target_entry.path, Some(sub), raw_p);
+                let inside_sub = norm_ws_rel == *sub
+                    || norm_ws_rel
+                        .strip_prefix(sub.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'));
+                if !inside_sub {
+                    let msg = SecurityError::OutsideSubpath {
+                        path: raw_p.clone(),
+                        subpath: sub.clone(),
+                    }
+                    .to_string();
+                    return Ok(ToolCallOutcome {
+                        output: ToolOutput::error(format!("Error: {msg}")),
+                        audit_status: "denied",
+                        audit_error: Some(msg),
+                        workspace_alias: Some(target_entry.alias),
+                        node_id: Some(target_entry.node_id),
+                        tunnel_rtt_ms: None,
+                        task_meta: active_task_meta,
+                    });
+                }
+            }
+
             let Some(cluster) = self.cluster() else {
                 bail!("Cluster manager is not initialized");
             };
@@ -2121,9 +2459,10 @@ impl ToolRegistry {
                     if outcome.audit_status == "ok"
                         && let Some(ref t_rec) = active_task
                     {
-                        self.tasks.record_tool_activity(
+                        self.tasks.record_tool_activity_in_workspace(
                             &t_rec.task_id,
                             name,
+                            &target_entry.path,
                             touched_path.as_deref(),
                         );
                     }
@@ -2171,8 +2510,35 @@ impl ToolRegistry {
             )
         };
 
+        let effective_subpath = local_subpath_override
+            .or_else(|| active_task.as_ref().and_then(|t| t.subpath.as_deref()));
+        let effective_security = match effective_subpath {
+            Some(sub) => match target_ws.security.with_subpath_fence(sub) {
+                Ok(scoped) => Arc::new(scoped),
+                Err(sec_err) => {
+                    let is_denied = matches!(
+                        sec_err,
+                        SecurityError::OutsideSandbox(_)
+                            | SecurityError::OutsideSubpath { .. }
+                            | SecurityError::SensitivePath(_)
+                    );
+                    let msg = sec_err.to_string();
+                    return Ok(ToolCallOutcome {
+                        output: ToolOutput::error(format!("Error: {msg}")),
+                        audit_status: if is_denied { "denied" } else { "error" },
+                        audit_error: Some(msg),
+                        workspace_alias: Some(target_ws.alias),
+                        node_id: Some("local".to_string()),
+                        tunnel_rtt_ms: None,
+                        task_meta: active_task_meta,
+                    });
+                }
+            },
+            None => target_ws.security.clone(),
+        };
+
         let ctx = ToolContext {
-            security: target_ws.security.clone(),
+            security: effective_security,
             file_queue,
             default_command_timeout_secs: default_timeout,
             max_command_timeout_secs: max_timeout,
@@ -2190,12 +2556,17 @@ impl ToolRegistry {
             _ => bail!("Unknown tool: {name}"),
         };
 
+        let ws_root_str = target_ws.path.to_string_lossy().into_owned();
         match res {
             Ok(out) => {
                 let is_err = out.is_error.unwrap_or(false);
                 if !is_err && let Some(ref t_rec) = active_task {
-                    self.tasks
-                        .record_tool_activity(&t_rec.task_id, name, touched_path.as_deref());
+                    self.tasks.record_tool_activity_in_workspace(
+                        &t_rec.task_id,
+                        name,
+                        &ws_root_str,
+                        touched_path.as_deref(),
+                    );
                 }
                 let audit_error = if is_err {
                     out.content.iter().find_map(|block| match block {
@@ -2292,6 +2663,7 @@ fn build_descriptor(
             tasks::start_task_description(recommend_multi_agent),
             tasks::start_task_schema(recommend_multi_agent),
         ),
+        "list_tasks" => (tasks::list_tasks_description(), tasks::list_tasks_schema()),
         "finish_task" => (
             tasks::finish_task_description(),
             tasks::finish_task_schema(),

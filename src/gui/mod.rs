@@ -116,6 +116,7 @@ use tokio::sync::oneshot;
 
 const MAX_IN_MEMORY_LOGS: usize = 1000;
 const MAX_VISIBLE_LOG_ROWS: usize = 150;
+#[allow(dead_code)] // Retained for compatibility with the original shell metrics.
 pub(crate) const CONTENT_MAX_WIDTH: i32 = perch_ui::shell::CONTENT_MAX_WIDTH as i32;
 pub(crate) const COMPACT_MAX_WIDTH: i32 = 540;
 pub(crate) const WIDE_LAYOUT_BREAKPOINT: f32 = perch_ui::shell::WIDE_LAYOUT_BREAKPOINT;
@@ -798,6 +799,11 @@ pub struct WaldoGuiApp {
     pub(crate) log_filter: LogFilter,
     pub(crate) log_view_mode: LogViewMode,
     pub(crate) expanded_task_ids: HashSet<String>,
+    pub(crate) selected_task_id: Option<String>,
+    pub(crate) expanded_task_detail_logs: HashSet<String>,
+    pub(crate) task_expand_touched: bool,
+    pub(crate) log_task_expand_touched: bool,
+    pub(crate) dismissed_task_ids: HashSet<String>,
     pub(crate) task_search: String,
     pub(crate) task_status_filter: TaskStatusFilter,
     pub(crate) task_node_scope: AuditNodeScope,
@@ -851,6 +857,8 @@ impl WaldoGuiApp {
         let initial_is_dark = initial_theme.is_dark();
         ui_state.is_dark = initial_is_dark;
         let initial_language = ui_state.language;
+        let initial_dismissed_task_ids: HashSet<String> =
+            ui_state.dismissed_task_ids.iter().cloned().collect();
 
         let security = Arc::new(SecurityGuard::from_config(&config.security)?);
         let allowed_roots = security.allowed_roots().to_vec();
@@ -1061,6 +1069,11 @@ impl WaldoGuiApp {
             log_filter: LogFilter::All,
             log_view_mode: LogViewMode::Stream,
             expanded_task_ids: HashSet::new(),
+            selected_task_id: None,
+            expanded_task_detail_logs: HashSet::new(),
+            task_expand_touched: false,
+            log_task_expand_touched: false,
+            dismissed_task_ids: initial_dismissed_task_ids,
             task_search: String::new(),
             task_status_filter: TaskStatusFilter::All,
             task_node_scope: AuditNodeScope::All,
@@ -3028,14 +3041,22 @@ impl WaldoGuiApp {
                     Ok((msg, None)) => {
                         if !msg.starts_with("Updated node alias")
                             && !msg.starts_with("Removed workspace")
+                            && !msg.starts_with("Removed ")
+                            && !msg.starts_with("Cleared ")
                         {
                             self.show_toast(self.language.tr().nodes_toast_remote_action_sent);
                         }
                     }
                     Err(err) => {
-                        let is_legacy_alias_op =
-                            err.contains("unknown variant") && err.contains("set_node_alias");
-                        if !is_legacy_alias_op {
+                        let is_legacy_silent_op = err.contains("unknown variant")
+                            && (err.contains("set_node_alias")
+                                || err.contains("remove_tasks")
+                                || err.contains("clear_finished_tasks"));
+                        let is_legacy_malformed_task_op = err
+                            .contains("Malformed RemoteAdminAction")
+                            && (err.contains("remove_tasks")
+                                || err.contains("clear_finished_tasks"));
+                        if !is_legacy_silent_op && !is_legacy_malformed_task_op {
                             self.show_toast(err);
                         }
                     }
@@ -3318,7 +3339,18 @@ impl WaldoGuiApp {
     }
 
     pub(crate) fn total_mesh_active_task_count(&self) -> usize {
-        let local = self.registry.active_task_count();
+        let local = if self.dismissed_task_ids.is_empty() {
+            self.registry.active_task_count()
+        } else {
+            self.registry
+                .tasks_snapshot()
+                .into_iter()
+                .filter(|t| {
+                    t.status == crate::tools::tasks::TaskStatus::Active
+                        && !self.dismissed_task_ids.contains(&t.task_id)
+                })
+                .count()
+        };
         let local_nid = self.config.cluster.node_id.as_str();
         let online_peer_ids: HashSet<&str> = self
             .cluster_snapshot
@@ -3340,7 +3372,10 @@ impl WaldoGuiApp {
             .map(|h| {
                 h.tracked_tasks
                     .iter()
-                    .filter(|t| t.status == crate::tools::tasks::TaskStatus::Active)
+                    .filter(|t| {
+                        t.status == crate::tools::tasks::TaskStatus::Active
+                            && !self.dismissed_task_ids.contains(&t.task_id)
+                    })
                     .count()
             })
             .sum();
@@ -3432,14 +3467,128 @@ impl WaldoGuiApp {
         self.show_toast(self.language.tr().toast_task_settings_updated);
     }
 
-    pub(crate) fn toggle_task_group_expanded(&mut self, task_key: &str) {
+    #[allow(dead_code)]
+    pub(crate) fn toggle_managed_task_expanded(
+        &mut self,
+        task_key: &str,
+        auto_default: Option<&str>,
+    ) {
+        if !self.task_expand_touched
+            && self.expanded_task_ids.is_empty()
+            && let Some(def_key) = auto_default
+        {
+            self.expanded_task_ids.insert(def_key.to_string());
+        }
+        self.task_expand_touched = true;
         if !self.expanded_task_ids.remove(task_key) {
             self.expanded_task_ids.insert(task_key.to_string());
         }
     }
 
-    pub(crate) fn clear_finished_tasks_from_gui(&mut self) {
-        let cleared = self.registry.clear_terminal_tasks();
+    pub(crate) fn select_managed_task(&mut self, task_id: &str) {
+        let tid = task_id.trim();
+        if tid.is_empty() {
+            return;
+        }
+        if self.selected_task_id.as_deref() != Some(tid) {
+            self.selected_task_id = Some(tid.to_string());
+        }
+    }
+
+    pub(crate) fn toggle_task_detail_log_expanded(&mut self, key: &str) {
+        if !self.expanded_task_detail_logs.remove(key) {
+            self.expanded_task_detail_logs.insert(key.to_string());
+        }
+    }
+
+    pub(crate) fn toggle_log_task_group_expanded(
+        &mut self,
+        task_key: &str,
+        auto_default: Option<&str>,
+    ) {
+        if !self.log_task_expand_touched
+            && self.expanded_task_ids.is_empty()
+            && let Some(def_key) = auto_default
+        {
+            self.expanded_task_ids.insert(def_key.to_string());
+        }
+        self.log_task_expand_touched = true;
+        if !self.expanded_task_ids.remove(task_key) {
+            self.expanded_task_ids.insert(task_key.to_string());
+        }
+    }
+
+    fn persist_dismissed_task_ids(&mut self, ids: &[String]) {
+        let mut added = false;
+        for raw in ids {
+            let tid = raw.trim();
+            if tid.is_empty() {
+                continue;
+            }
+            if self.dismissed_task_ids.insert(tid.to_string()) {
+                self.ui_state.dismissed_task_ids.push(tid.to_string());
+                added = true;
+            }
+            self.expanded_task_ids.remove(tid);
+            self.expanded_task_detail_logs.remove(tid);
+            self.expanded_task_detail_logs
+                .remove(&format!("root:{tid}"));
+            if self.selected_task_id.as_deref() == Some(tid) {
+                self.selected_task_id = None;
+            }
+        }
+        if added {
+            if self.ui_state.dismissed_task_ids.len() > 1024 {
+                let drop_cnt = self.ui_state.dismissed_task_ids.len() - 1024;
+                for evicted in self.ui_state.dismissed_task_ids.drain(0..drop_cnt) {
+                    self.dismissed_task_ids.remove(&evicted);
+                }
+            }
+            self.ui_state_dirty_at = Some(Instant::now());
+        }
+    }
+
+    fn online_peer_admin_routes(&self) -> Vec<(String, String)> {
+        if !self.config.cluster.management_enabled {
+            return Vec::new();
+        }
+        self.cluster_snapshot
+            .peers
+            .iter()
+            .filter(|p| p.online)
+            .filter_map(|p| Some((p.node_id.clone(), p.admin_route_id.clone()?)))
+            .collect()
+    }
+
+    pub(crate) fn delete_task_records_from_gui(&mut self, task_ids: Vec<String>) {
+        if task_ids.is_empty() {
+            return;
+        }
+        let count = task_ids.len();
+        let _ = self.registry.remove_tasks(&task_ids, true);
+        self.persist_dismissed_task_ids(&task_ids);
+        for (_, route_id) in self.online_peer_admin_routes() {
+            self.dispatch_remote_hub_action(
+                route_id,
+                RemoteAdminAction::RemoveTasks {
+                    task_ids: task_ids.clone(),
+                    cascade: true,
+                },
+            );
+        }
+        self.refresh_cluster_snapshot();
+        let msg = self.language.fmt_task_removed_toast(count);
+        self.show_toast(msg);
+    }
+
+    pub(crate) fn clear_finished_tasks_from_gui(&mut self, visible_finished_ids: Vec<String>) {
+        let local_cleared = self.registry.clear_terminal_tasks();
+        self.persist_dismissed_task_ids(&visible_finished_ids);
+        for (_, route_id) in self.online_peer_admin_routes() {
+            self.dispatch_remote_hub_action(route_id, RemoteAdminAction::ClearFinishedTasks);
+        }
+        self.refresh_cluster_snapshot();
+        let cleared = visible_finished_ids.len().max(local_cleared);
         let msg = self.language.fmt_tasks_cleared_toast(cleared);
         self.show_toast(msg);
     }
@@ -5343,6 +5492,14 @@ fn extract_log_target_with_alias(entry: &AuditEntry, node_alias: Option<&str>) -
             .and_then(|v| v.as_str())
             .or(entry.task_title.as_deref())
             .unwrap_or("task");
+        let sub_tag = args
+            .get("subpath")
+            .or_else(|| args.get("subPath"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("[{s}/] "))
+            .unwrap_or_default();
         let sub_cnt = args
             .get("subtasks")
             .and_then(|v| v.as_array())
@@ -5350,11 +5507,18 @@ fn extract_log_target_with_alias(entry: &AuditEntry, node_alias: Option<&str>) -
             .unwrap_or(0);
         if sub_cnt > 0 {
             return format!(
-                "{ws_prefix}{} (+{sub_cnt} subtasks)",
-                truncate_chars(title, 52)
+                "{ws_prefix}{sub_tag}{} (+{sub_cnt} subtasks)",
+                truncate_chars(title, 48)
             );
         }
-        return format!("{ws_prefix}{}", truncate_chars(title, 64));
+        return format!("{ws_prefix}{sub_tag}{}", truncate_chars(title, 60));
+    }
+    if entry.tool == "list_tasks" {
+        let st = args
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("active");
+        return format!("{ws_prefix}status={st}");
     }
     if entry.tool == "finish_task" {
         let status = args
@@ -5406,6 +5570,14 @@ fn extract_table_log_target_with_alias(entry: &AuditEntry, node_alias: Option<&s
             .and_then(|v| v.as_str())
             .or(entry.task_title.as_deref())
             .unwrap_or("task");
+        let sub_tag = args
+            .get("subpath")
+            .or_else(|| args.get("subPath"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("[{s}/] "))
+            .unwrap_or_default();
         let sub_cnt = args
             .get("subtasks")
             .and_then(|v| v.as_array())
@@ -5413,11 +5585,18 @@ fn extract_table_log_target_with_alias(entry: &AuditEntry, node_alias: Option<&s
             .unwrap_or(0);
         if sub_cnt > 0 {
             return format!(
-                "{ws_prefix}{} (+{sub_cnt} subtasks)",
-                truncate_chars(title, 48)
+                "{ws_prefix}{sub_tag}{} (+{sub_cnt} subtasks)",
+                truncate_chars(title, 44)
             );
         }
-        return format!("{ws_prefix}{}", truncate_chars(title, 60));
+        return format!("{ws_prefix}{sub_tag}{}", truncate_chars(title, 56));
+    }
+    if entry.tool == "list_tasks" {
+        let st = args
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("active");
+        return format!("{ws_prefix}status={st}");
     }
     if entry.tool == "finish_task" {
         let status = args
@@ -6471,6 +6650,101 @@ mod tests {
             task_modal.task_lineage.as_deref(),
             Some("Audit worker crate")
         );
+
+        app.shutdown_all();
+    }
+
+    #[test]
+    fn task_tree_auto_expand_can_collapse_all_and_task_deletion_persists_dismissals() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut cfg = Config::default();
+        cfg.security.allowed_roots = vec![tmp.path().to_path_buf()];
+        cfg.server.allow_unauthenticated = true;
+        cfg.audit.log_file = None;
+        let cfg_path = tmp.path().join("waldo.toml");
+        cfg.save_to_file(&cfg_path).unwrap();
+
+        let mut app = WaldoGuiApp::new(cfg, Some(cfg_path.clone()), false).unwrap();
+
+        // 1. Before any user interaction, untouched state allows initial auto-expand fallback.
+        assert!(!app.task_expand_touched);
+        assert!(!app.log_task_expand_touched);
+        assert!(app.expanded_task_ids.is_empty());
+
+        // Clicking the auto-expanded default task (`tsk-auto1`) on first click must collapse it
+        // cleanly (leaving `expanded_task_ids` empty AND `task_expand_touched = true`), rather than
+        // accidentally inserting it or re-triggering `auto_expand`!
+        app.toggle_managed_task_expanded("tsk-auto1", Some("tsk-auto1"));
+        assert!(app.task_expand_touched);
+        assert!(
+            app.expanded_task_ids.is_empty(),
+            "collapsing the auto-expanded task must leave zero expanded tasks"
+        );
+
+        // Clicking a different task on first interaction in Activity -> By Task preserves the
+        // initial auto-expanded item while also opening the newly clicked item, then allows collapsing both.
+        app.toggle_log_task_group_expanded("tsk-other", Some("tsk-auto2"));
+        assert!(app.log_task_expand_touched);
+        assert!(app.expanded_task_ids.contains("tsk-auto2"));
+        assert!(app.expanded_task_ids.contains("tsk-other"));
+        app.toggle_log_task_group_expanded("tsk-auto2", Some("tsk-auto2"));
+        app.toggle_log_task_group_expanded("tsk-other", Some("tsk-auto2"));
+        assert!(
+            app.expanded_task_ids.is_empty(),
+            "collapsing all items in Activity -> By Task must keep expanded_task_ids empty"
+        );
+
+        // 2. Register a parent task + 2 active subtasks via `start_task` (simulating a forcibly stopped agent),
+        // then manually delete the parent subtree from GUI and verify both live registry eviction
+        // and persisted `ui.json` dismissal for historical audit-reconstructed tasks.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let outcome = rt
+            .block_on(app.registry.call_detailed_with_context(
+                "start_task",
+                json!({
+                    "title": "Stuck parent agent task",
+                    "subtasks": [
+                        { "title": "Stuck subagent A", "read_only": true },
+                        { "title": "Stuck subagent B", "read_only": true }
+                    ]
+                }),
+                None,
+                None,
+            ))
+            .unwrap();
+        let meta = outcome.task_meta.expect("task_meta");
+        let parent_id = meta.task_id.expect("parent_id");
+        assert_eq!(meta.spawned_subtasks.len(), 2);
+        let child1_id = meta.spawned_subtasks[0].task_id.clone();
+        let child2_id = meta.spawned_subtasks[1].task_id.clone();
+        assert_eq!(app.total_mesh_active_task_count(), 3);
+
+        // Master-Detail workbench selection & detail log accordion state
+        app.select_managed_task(&parent_id);
+        assert_eq!(app.selected_task_id.as_deref(), Some(parent_id.as_str()));
+        app.toggle_task_detail_log_expanded(&child1_id);
+        assert!(app.expanded_task_detail_logs.contains(&child1_id));
+        app.toggle_task_detail_log_expanded(&child1_id);
+        assert!(!app.expanded_task_detail_logs.contains(&child1_id));
+        app.toggle_task_detail_log_expanded(&child1_id);
+
+        app.delete_task_records_from_gui(vec![
+            parent_id.clone(),
+            child1_id.clone(),
+            child2_id.clone(),
+        ]);
+        assert_eq!(app.selected_task_id, None);
+        assert!(!app.expanded_task_detail_logs.contains(&child1_id));
+        assert_eq!(app.total_mesh_active_task_count(), 0);
+        assert!(app.registry.tasks_snapshot().is_empty());
+        assert!(app.dismissed_task_ids.contains(&parent_id));
+        assert!(app.dismissed_task_ids.contains(&child1_id));
+        assert!(app.dismissed_task_ids.contains(&child2_id));
+
+        app.flush_ui_state();
+        let reloaded_ui = PersistedUiState::load_or_default(&ui_state_path_for_config(&cfg_path));
+        assert!(reloaded_ui.dismissed_task_ids.contains(&parent_id));
+        assert!(reloaded_ui.dismissed_task_ids.contains(&child1_id));
 
         app.shutdown_all();
     }

@@ -5,12 +5,12 @@ use crate::config::{SecurityMode, TaskTrackingMode, generate_random_secret};
 use crate::gui::assets::{IconName, svg_icon};
 use crate::gui::components::{
     ButtonSize, ButtonVariant, SettingsWorkbenchFooter, ToggleBadgeTone, apply_stateful_corners,
-    key_hint, render_access_toggle_chip, render_alert_dialog_overlay, render_animated_progress_bar,
-    render_hero_surface_with_glow, render_modal_overlay, render_pill_item,
-    render_sliding_pill_group, render_status_dot, render_toggle_option_card, render_waldo_logo,
-    settings_kv_row, settings_nav_item, settings_page_header, settings_section_card,
-    settings_workbench_modal, surface_card, theme_swatch_card, waldo_button,
-    waldo_button_with_spinner,
+    inline_kpi_item, inline_kpi_numeral, key_hint, render_access_toggle_chip,
+    render_alert_dialog_overlay, render_animated_progress_bar, render_hero_surface_with_glow,
+    render_modal_overlay, render_pill_item, render_progress_bar, render_sliding_pill_group,
+    render_status_dot, render_toggle_option_card, render_waldo_logo, settings_kv_row,
+    settings_nav_item, settings_page_header, settings_section_card, surface_card,
+    theme_swatch_card, waldo_button, waldo_button_with_spinner,
 };
 use crate::gui::views::WaldoGuiView;
 use crate::gui::{
@@ -75,6 +75,7 @@ impl WaldoGuiView {
 
     pub(crate) fn render_workspaces_view(
         &mut self,
+        layout: crate::gui::shell::Viewport,
         t: &Theme,
         wide: bool,
         cx: &mut Context<Self>,
@@ -485,16 +486,41 @@ impl WaldoGuiView {
             .flex()
             .flex_col()
             .child(top_bar)
-            .children(cards)
+            .map(|col| {
+                if !wide {
+                    return col.children(cards);
+                }
+                let cols = layout.workspace_columns(cards.len());
+                let mut cards = cards.into_iter();
+                let mut col = col;
+                while cards.len() > 0 {
+                    let slots = crate::gui::shell::empty_slots(cols, cards.len().min(cols));
+                    let row = div()
+                        .w_full()
+                        .flex()
+                        .gap(ui_length(14.))
+                        .children(
+                            cards
+                                .by_ref()
+                                .take(cols)
+                                .map(|card| div().flex_1().min_w_0().child(card)),
+                        )
+                        .children((0..slots).map(|_| div().flex_1().min_w_0()));
+                    col = col.child(row);
+                }
+                col
+            })
     }
 
     // =========================================================================
-    // View 3A: Dedicated Task Management Center (Live Session Registry + Audit Tree)
+    // View 3A: Dedicated Task Management Center (Master-Detail Workbench · Scheme A)
     // =========================================================================
 
     pub(crate) fn render_tasks_view(
         &mut self,
+        layout: crate::gui::shell::Viewport,
         t: &Theme,
+        pulse: Option<f32>,
         wide: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -508,11 +534,14 @@ impl WaldoGuiView {
             node_id: String,
             node_alias: String,
             workspace_alias: String,
+            subpath: Option<String>,
             read_only: bool,
             client_label: Option<String>,
             recent_touched_files: Vec<String>,
             latest_clock: SharedString,
             latest_utc: Option<DateTime<Utc>>,
+            earliest_utc: Option<DateTime<Utc>>,
+            spawn_index: Option<usize>,
             calls: usize,
             mutations: usize,
             blocked: usize,
@@ -528,7 +557,9 @@ impl WaldoGuiView {
             task_status_filter,
             task_node_scope,
             task_search_raw,
-            expanded_task_ids,
+            selected_task_id,
+            expanded_detail_logs,
+            dismissed_task_ids,
             syncing_remote,
             local_node_id,
             local_node_alias,
@@ -600,7 +631,9 @@ impl WaldoGuiView {
                 g.task_status_filter,
                 g.task_node_scope.clone(),
                 g.task_search.trim().to_lowercase(),
-                g.expanded_task_ids.clone(),
+                g.selected_task_id.clone(),
+                g.expanded_task_detail_logs.clone(),
+                g.dismissed_task_ids.clone(),
                 g.remote_logs_syncing,
                 g.config.cluster.node_id.clone(),
                 g.config.cluster.node_alias.clone(),
@@ -631,12 +664,11 @@ impl WaldoGuiView {
         // 1. Merge local live TaskRegistry + real-time synced peer `tracked_tasks` + historical audit logs
         let mut nodes: std::collections::HashMap<String, ManagedTaskNode> =
             std::collections::HashMap::with_capacity(live_tasks.len() + 48);
-        let mut has_terminal_live_tasks = false;
         let mut next_seed_order = 0usize;
 
         for rec in &live_tasks {
-            if rec.status != TaskStatus::Active {
-                has_terminal_live_tasks = true;
+            if dismissed_task_ids.contains(&rec.task_id) {
+                continue;
             }
             let clock_str = rec
                 .last_active_wall_utc
@@ -670,11 +702,14 @@ impl WaldoGuiView {
                         rec.node_alias.clone()
                     },
                     workspace_alias: rec.workspace_alias.clone(),
+                    subpath: rec.subpath.clone(),
                     read_only: rec.read_only,
                     client_label: client_lbl,
                     recent_touched_files: rec.recent_touched_files.clone(),
                     latest_clock: SharedString::from(clock_str),
                     latest_utc: Some(rec.last_active_wall_utc),
+                    earliest_utc: Some(rec.created_wall_utc),
+                    spawn_index: None,
                     calls: 0,
                     mutations: 0,
                     blocked: 0,
@@ -693,7 +728,7 @@ impl WaldoGuiView {
                 continue;
             }
             for dto in &hub.tracked_tasks {
-                if nodes.contains_key(&dto.task_id) {
+                if dismissed_task_ids.contains(&dto.task_id) || nodes.contains_key(&dto.task_id) {
                     continue;
                 }
                 let eff_nid = if dto.target_node_id.eq_ignore_ascii_case(&local_node_id)
@@ -745,11 +780,14 @@ impl WaldoGuiView {
                         node_id: eff_nid,
                         node_alias: eff_nalias,
                         workspace_alias: dto.workspace_alias.clone(),
+                        subpath: dto.subpath.clone(),
                         read_only: dto.read_only,
                         client_label: client_lbl,
                         recent_touched_files: Vec::new(),
                         latest_clock: SharedString::from(clock_str),
                         latest_utc: created_utc,
+                        earliest_utc: created_utc,
+                        spawn_index: None,
                         calls: 0,
                         mutations: 0,
                         blocked: 0,
@@ -776,6 +814,9 @@ impl WaldoGuiView {
             let Some(tid) = tid_opt else {
                 continue;
             };
+            if dismissed_task_ids.contains(tid) {
+                continue;
+            }
             order_offset = order_offset.max(next_seed_order);
             let ws_arg = item
                 .entry
@@ -790,6 +831,15 @@ impl WaldoGuiView {
                         .unwrap_or(raw)
                         .to_string()
                 });
+            let sub_arg = item
+                .entry
+                .arguments
+                .get("subpath")
+                .or_else(|| item.entry.arguments.get("subPath"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
             let ro_arg = item
                 .entry
                 .arguments
@@ -814,11 +864,14 @@ impl WaldoGuiView {
                     node_id: item.effective_node_id.clone(),
                     node_alias: peer_alias_lookup(&item.effective_node_id),
                     workspace_alias: ws_arg.clone().unwrap_or_default(),
+                    subpath: sub_arg.clone(),
                     read_only: ro_arg,
                     client_label: Some(client_label.clone()),
                     recent_touched_files: Vec::new(),
                     latest_clock: item.clock_time.clone(),
                     latest_utc: item.parsed_utc,
+                    earliest_utc: item.parsed_utc,
+                    spawn_index: None,
                     calls: 0,
                     mutations: 0,
                     blocked: 0,
@@ -842,17 +895,25 @@ impl WaldoGuiView {
             {
                 node_entry.workspace_alias = ws_name;
             }
+            if node_entry.subpath.is_none()
+                && let Some(sp_name) = sub_arg
+            {
+                node_entry.subpath = Some(sp_name);
+            }
             if node_entry.client_label.is_none() && !client_label.is_empty() {
                 node_entry.client_label = Some(client_label.clone());
             }
             if ro_arg && !node_entry.read_only {
                 node_entry.read_only = true;
             }
-            if let Some(ts) = item.parsed_utc
-                && node_entry.latest_utc.is_none_or(|cur| ts > cur)
-            {
-                node_entry.latest_utc = Some(ts);
-                node_entry.latest_clock = item.clock_time.clone();
+            if let Some(ts) = item.parsed_utc {
+                if node_entry.latest_utc.is_none_or(|cur| ts > cur) {
+                    node_entry.latest_utc = Some(ts);
+                    node_entry.latest_clock = item.clock_time.clone();
+                }
+                if node_entry.earliest_utc.is_none_or(|cur| ts < cur) {
+                    node_entry.earliest_utc = Some(ts);
+                }
             }
             if item.is_mutation
                 && let Some(path_str) = item
@@ -928,7 +989,7 @@ impl WaldoGuiView {
                 let parent_ws = node_entry.workspace_alias.clone();
                 let parent_client = node_entry.client_label.clone();
 
-                for sub_val in spawned {
+                for (sub_idx, sub_val) in spawned.iter().enumerate() {
                     let Some(sub_tid) = sub_val
                         .get("task_id")
                         .and_then(|v| v.as_str())
@@ -937,12 +998,21 @@ impl WaldoGuiView {
                     else {
                         continue;
                     };
+                    if dismissed_task_ids.contains(sub_tid) {
+                        continue;
+                    }
                     let sub_title = sub_val
                         .get("title")
                         .and_then(|v| v.as_str())
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .unwrap_or(sub_tid);
+                    let sub_subpath = sub_val
+                        .get("subpath")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
                     let sub_entry =
                         nodes
                             .entry(sub_tid.to_string())
@@ -956,11 +1026,14 @@ impl WaldoGuiView {
                                 node_id: parent_nid.clone(),
                                 node_alias: parent_nalias.clone(),
                                 workspace_alias: parent_ws.clone(),
+                                subpath: sub_subpath.clone(),
                                 read_only: false,
                                 client_label: parent_client.clone(),
                                 recent_touched_files: Vec::new(),
                                 latest_clock: parent_clock.clone(),
                                 latest_utc: parent_utc,
+                                earliest_utc: parent_utc,
+                                spawn_index: Some(sub_idx),
                                 calls: 0,
                                 mutations: 0,
                                 blocked: 0,
@@ -971,6 +1044,9 @@ impl WaldoGuiView {
                             });
                     if sub_entry.parent_task_id.is_none() {
                         sub_entry.parent_task_id = Some(parent_id_owned.clone());
+                    }
+                    if sub_entry.spawn_index.is_none() {
+                        sub_entry.spawn_index = Some(sub_idx);
                     }
                     if sub_entry.title == sub_entry.task_id {
                         sub_entry.title = sub_title.to_string();
@@ -1013,7 +1089,7 @@ impl WaldoGuiView {
             .collect();
 
         for link in child_links {
-            if link.cid == link.pid {
+            if link.cid == link.pid || dismissed_task_ids.contains(&link.pid) {
                 continue;
             }
             let parent = nodes
@@ -1028,11 +1104,14 @@ impl WaldoGuiView {
                     node_id: link.nid,
                     node_alias: link.nalias,
                     workspace_alias: String::new(),
+                    subpath: None,
                     read_only: false,
                     client_label: None,
                     recent_touched_files: Vec::new(),
                     latest_clock: link.clock,
                     latest_utc: link.utc_opt,
+                    earliest_utc: link.utc_opt,
+                    spawn_index: None,
                     calls: 0,
                     mutations: 0,
                     blocked: 0,
@@ -1076,19 +1155,33 @@ impl WaldoGuiView {
             }
         }
 
-        // 3. Filter matching tasks (and retain ancestors/descendants of matched tasks so tree lineage stays coherent)
+        // 3. Filter matching tasks (pulling ancestors/descendants so root tasks carry complete subtask trees)
+        let now_utc = Utc::now();
+        let idle_mins_for = |n: &ManagedTaskNode| -> Option<u64> {
+            if n.status_slug != "active" {
+                return None;
+            }
+            let last_ts = n.latest_utc.or(n.earliest_utc)?;
+            let mins = (now_utc - last_ts).num_minutes();
+            (mins >= 10).then_some(mins as u64)
+        };
+
         let matches_predicates = |n: &ManagedTaskNode| -> bool {
             if !task_node_scope.matches(&n.node_id) {
                 return false;
             }
+            let is_stale_active = idle_mins_for(n).is_some();
             let status_ok = match task_status_filter {
                 TaskStatusFilter::All => true,
                 TaskStatusFilter::Active => n.status_slug == "active",
                 TaskStatusFilter::Completed => n.status_slug == "completed",
-                TaskStatusFilter::Issues => matches!(
-                    n.status_slug.as_str(),
-                    "failed" | "cancelled" | "canceled" | "expired"
-                ),
+                TaskStatusFilter::Issues => {
+                    is_stale_active
+                        || matches!(
+                            n.status_slug.as_str(),
+                            "failed" | "cancelled" | "canceled" | "expired"
+                        )
+                }
             };
             if !status_ok {
                 return false;
@@ -1099,6 +1192,9 @@ impl WaldoGuiView {
             n.task_id.to_lowercase().contains(&task_search_raw)
                 || n.title.to_lowercase().contains(&task_search_raw)
                 || n.workspace_alias.to_lowercase().contains(&task_search_raw)
+                || n.subpath
+                    .as_deref()
+                    .is_some_and(|sp| sp.to_lowercase().contains(&task_search_raw))
                 || n.node_alias.to_lowercase().contains(&task_search_raw)
                 || n.client_label
                     .as_deref()
@@ -1131,10 +1227,10 @@ impl WaldoGuiView {
                 hops += 1;
             }
         }
-        // When searching by parent title/ID (with status filter All), include its children too
-        if !task_search_raw.is_empty() && task_status_filter == TaskStatusFilter::All {
+        // Always include descendants of visible root tasks so the right detail workbench shows all subtasks
+        {
             let mut desc_queue: std::collections::VecDeque<String> =
-                direct_matches.iter().cloned().collect();
+                visible_ids.iter().cloned().collect();
             while let Some(cur) = desc_queue.pop_front() {
                 if let Some(n) = nodes.get(&cur) {
                     for cid in &n.child_ids {
@@ -1150,21 +1246,30 @@ impl WaldoGuiView {
             .iter()
             .map(|(k, n)| (k.clone(), n.first_seen_order))
             .collect();
-        let latest_utc_map: std::collections::HashMap<String, Option<DateTime<Utc>>> = nodes
+        let child_sort_meta: std::collections::HashMap<
+            String,
+            (Option<usize>, Option<DateTime<Utc>>),
+        > = nodes
             .iter()
-            .map(|(k, n)| (k.clone(), n.latest_utc))
+            .map(|(k, n)| (k.clone(), (n.spawn_index, n.earliest_utc)))
             .collect();
         for n in nodes.values_mut() {
             n.child_ids.sort_by(|a, b| {
-                let ua = latest_utc_map.get(a).copied().flatten();
-                let ub = latest_utc_map.get(b).copied().flatten();
-                ub.cmp(&ua).then_with(|| {
-                    first_seen_map
-                        .get(a)
-                        .copied()
-                        .unwrap_or(usize::MAX)
-                        .cmp(&first_seen_map.get(b).copied().unwrap_or(usize::MAX))
+                let (sa, ea) = child_sort_meta.get(a).copied().unwrap_or((None, None));
+                let (sb, eb) = child_sort_meta.get(b).copied().unwrap_or((None, None));
+                match (sa, sb) {
+                    (Some(ia), Some(ib)) => ia.cmp(&ib),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                }
+                .then_with(|| match (ea, eb) {
+                    (Some(ta), Some(tb)) => ta.cmp(&tb),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
                 })
+                .then_with(|| a.cmp(b))
             });
         }
 
@@ -1195,7 +1300,27 @@ impl WaldoGuiView {
                         .unwrap_or(usize::MAX)
                         .cmp(&first_seen_map.get(b).copied().unwrap_or(usize::MAX))
                 })
+                .then_with(|| a.cmp(b))
         });
+
+        let finished_task_ids: Vec<String> = {
+            let mut ids: Vec<String> = nodes
+                .values()
+                .filter(|n| {
+                    if n.status_slug == "active" {
+                        return false;
+                    }
+                    // Only clear terminal tasks whose parent isn't still active, or subtasks whose parent is also terminal
+                    n.parent_task_id
+                        .as_ref()
+                        .and_then(|pid| nodes.get(pid))
+                        .is_none_or(|p| p.status_slug != "active")
+                })
+                .map(|n| n.task_id.clone())
+                .collect();
+            ids.sort();
+            ids
+        };
 
         // 4. Toolbar: Search + Status Filter Pills + Expand/Collapse + Clear Finished + Refresh
         let radius = if wide { 15.0 } else { 18.0 };
@@ -1248,54 +1373,14 @@ impl WaldoGuiView {
             status_filter_pills,
         );
 
-        let all_visible_vec: Vec<String> = visible_ids.iter().cloned().collect();
-        let all_expanded = !all_visible_vec.is_empty()
-            && all_visible_vec
-                .iter()
-                .all(|id| expanded_task_ids.contains(id));
         let toolbar_btn_size = if wide {
             ButtonSize::Normal
         } else {
             ButtonSize::Small
         };
-        let expand_toggle_btn = (!all_visible_vec.is_empty()).then(|| {
-            let ids_for_click = all_visible_vec.clone();
-            waldo_button(
-                "tasks-expand-toggle-btn",
-                t,
-                if all_expanded {
-                    tr.tasks_btn_collapse_all
-                } else {
-                    tr.tasks_btn_expand_all
-                },
-                ButtonVariant::Outline,
-                toolbar_btn_size,
-                Some(if all_expanded {
-                    IconName::CollapseAll
-                } else {
-                    IconName::ExpandAll
-                }),
-                false,
-                false,
-                None,
-                cx.listener(move |this, _, _, cx| {
-                    let mut g = this.app.lock().expect("app lock");
-                    if all_expanded {
-                        for id in &ids_for_click {
-                            g.expanded_task_ids.remove(id);
-                        }
-                    } else {
-                        for id in &ids_for_click {
-                            g.expanded_task_ids.insert(id.clone());
-                        }
-                    }
-                    drop(g);
-                    cx.notify();
-                }),
-            )
-        });
 
-        let clear_finished_btn = has_terminal_live_tasks.then(|| {
+        let clear_finished_btn = (!finished_task_ids.is_empty()).then(|| {
+            let ids_to_clear = finished_task_ids.clone();
             waldo_button(
                 "tasks-clear-finished-btn",
                 t,
@@ -1306,11 +1391,11 @@ impl WaldoGuiView {
                 false,
                 false,
                 None,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(move |this, _, _, cx| {
                     this.app
                         .lock()
                         .expect("app lock")
-                        .clear_finished_tasks_from_gui();
+                        .clear_finished_tasks_from_gui(ids_to_clear.clone());
                     cx.notify();
                 }),
             )
@@ -1352,7 +1437,6 @@ impl WaldoGuiView {
                         .child(self.task_search_input.clone()),
                 )
                 .child(div().w(px(272.0)).flex_none().child(status_pills_track))
-                .when_some(expand_toggle_btn, |row, btn| row.child(btn))
                 .when_some(clear_finished_btn, |row, btn| row.child(btn))
                 .child(refresh_btn)
                 .into_any_element()
@@ -1372,7 +1456,6 @@ impl WaldoGuiView {
                         .items_center()
                         .justify_end()
                         .gap(px(8.0))
-                        .when_some(expand_toggle_btn, |row, btn| row.child(btn))
                         .when_some(clear_finished_btn, |row, btn| row.child(btn))
                         .child(refresh_btn),
                 )
@@ -1567,351 +1650,1176 @@ impl WaldoGuiView {
                 .child(empty_card);
         }
 
-        // 8. Iterative DFS plan across `visible_ids` with cycle safety
-        let mut rendered_ids: std::collections::HashSet<String> =
-            std::collections::HashSet::with_capacity(visible_ids.len());
-        let mut render_plan: Vec<(String, usize, bool, bool)> =
-            Vec::with_capacity(visible_ids.len());
-
-        let mut fallback_ids: Vec<String> = visible_ids.iter().cloned().collect();
-        fallback_ids.sort_by_key(|id| first_seen_map.get(id).copied().unwrap_or(usize::MAX));
-        let mut seed_queue: Vec<(String, bool)> = root_ids
-            .iter()
-            .enumerate()
-            .map(|(i, id)| (id.clone(), i == 0))
-            .collect();
-        for fid in fallback_ids {
-            seed_queue.push((fid, false));
-        }
-
-        for (seed_id, is_first_root) in seed_queue {
-            if rendered_ids.contains(&seed_id) || !visible_ids.contains(&seed_id) {
-                continue;
+        // 8. Master-Detail Workbench (Scheme A · Perch Suite §7.2 Master-Detail Studio Pattern)
+        let collect_subtree_ids = |start_id: &str| -> Vec<String> {
+            let mut out = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            let mut queue = std::collections::VecDeque::new();
+            if seen.insert(start_id.to_string()) {
+                queue.push_back(start_id.to_string());
             }
-            let add_top_divider = !render_plan.is_empty();
-            let mut first_emitted = false;
-            let mut stack: Vec<(String, usize, bool)> = vec![(seed_id, 0usize, is_first_root)];
-            while let Some((cur_id, depth, on_first_spine)) = stack.pop() {
-                if !visible_ids.contains(&cur_id) || !rendered_ids.insert(cur_id.clone()) {
-                    continue;
-                }
-                let Some(cur_node) = nodes.get(&cur_id) else {
-                    continue;
-                };
-                let divider = !first_emitted && add_top_divider;
-                first_emitted = true;
-                let visible_children: Vec<&String> = cur_node
-                    .child_ids
-                    .iter()
-                    .filter(|cid| visible_ids.contains(*cid))
-                    .collect();
-                let auto_expand = on_first_spine && visible_children.is_empty();
-                render_plan.push((cur_id, depth, auto_expand, divider));
-                for (child_idx, cid) in visible_children.into_iter().enumerate().rev() {
-                    if !rendered_ids.contains(cid) {
-                        stack.push((cid.clone(), depth + 1, on_first_spine && child_idx == 0));
+            while let Some(cur) = queue.pop_front() {
+                out.push(cur.clone());
+                if let Some(n) = nodes.get(&cur) {
+                    for cid in &n.child_ids {
+                        if seen.insert(cid.clone()) {
+                            queue.push_back(cid.clone());
+                        }
                     }
                 }
             }
+            out
+        };
+
+        // Ensure cyclic / parentless edge cases still appear as selectable roots
+        if root_ids.is_empty() {
+            let mut fallback_roots: Vec<String> = visible_ids.iter().cloned().collect();
+            fallback_roots.sort_by(|a, b| {
+                first_seen_map
+                    .get(a)
+                    .copied()
+                    .unwrap_or(usize::MAX)
+                    .cmp(&first_seen_map.get(b).copied().unwrap_or(usize::MAX))
+                    .then_with(|| a.cmp(b))
+            });
+            if let Some(first) = fallback_roots.first() {
+                root_ids.push(first.clone());
+            }
         }
 
-        let mut task_rows_elements: Vec<AnyElement> = Vec::with_capacity(render_plan.len() * 2 + 2);
-        for (id, depth, auto_expand, divider) in render_plan {
-            let Some(cur_node) = nodes.get(&id) else {
+        // Resolve currently selected root task (resolving upward if `selected_task_id` points to a subtask)
+        let resolve_root_for = |tid: &str| -> Option<String> {
+            if root_ids.iter().any(|r| r == tid) {
+                return Some(tid.to_string());
+            }
+            let mut cur = nodes.get(tid)?.parent_task_id.clone();
+            let mut hops = 0usize;
+            while let Some(pid) = cur {
+                if root_ids.iter().any(|r| r == &pid) {
+                    return Some(pid);
+                }
+                if hops > 16 {
+                    break;
+                }
+                cur = nodes.get(&pid).and_then(|n| n.parent_task_id.clone());
+                hops += 1;
+            }
+            None
+        };
+
+        let active_root_id: String = selected_task_id
+            .as_deref()
+            .and_then(resolve_root_for)
+            .unwrap_or_else(|| root_ids[0].clone());
+
+        let format_elapsed_ms = |ms: u128| -> String {
+            if ms < 1_000 {
+                format!("{ms} ms")
+            } else if ms < 60_000 {
+                format!("{:.1}s", (ms as f64) / 1000.0)
+            } else {
+                let secs = ms / 1_000;
+                format!("{}m {}s", secs / 60, secs % 60)
+            }
+        };
+
+        let hover_row_bg = theme_color(
+            t,
+            Color::hex(0x09090b).alpha(0.03),
+            Color::hex(0xffffff).alpha(0.035),
+        );
+
+        // 8A. Left Master List (Strictly 2-line root items, zero jagged nested indentation)
+        let mut master_rows: Vec<AnyElement> = Vec::with_capacity(root_ids.len());
+        for rid in &root_ids {
+            let Some(rnode) = nodes.get(rid) else {
                 continue;
             };
-            if divider {
-                task_rows_elements.push(
+            let is_selected = rid == &active_root_id;
+            let subtree_ids = collect_subtree_ids(&rnode.task_id);
+            let stale_mins = idle_mins_for(rnode);
+            let is_live_active = rnode.status_slug == "active" && stale_mins.is_none();
+
+            let dot_color = if stale_mins.is_some() {
+                t.warning
+            } else {
+                match rnode.status_slug.as_str() {
+                    "completed" => t.success,
+                    "failed" => t.danger,
+                    "cancelled" | "canceled" => t.warning,
+                    "expired" => t.muted,
+                    _ => t.accent,
+                }
+            };
+
+            let base_scope_label = match (
+                rnode.node_alias.trim().is_empty(),
+                rnode.workspace_alias.trim().is_empty(),
+            ) {
+                (false, false) => format!("{}/{}", rnode.node_alias, rnode.workspace_alias),
+                (false, true) => rnode.node_alias.clone(),
+                (true, false) => rnode.workspace_alias.clone(),
+                (true, true) => String::new(),
+            };
+            let scope_label = match rnode.subpath.as_deref() {
+                Some(sp) if !base_scope_label.is_empty() => format!("{base_scope_label}:{sp}"),
+                Some(sp) => sp.to_string(),
+                None => base_scope_label,
+            };
+            let mut sub_line_parts: Vec<String> = Vec::with_capacity(2);
+            if !scope_label.is_empty() {
+                sub_line_parts.push(scope_label);
+            }
+            if let Some(ref cl) = rnode.client_label
+                && !cl.is_empty()
+            {
+                sub_line_parts.push(cl.clone());
+            }
+            let sub_line_left = if sub_line_parts.is_empty() {
+                lang.fmt_task_group_stats(rnode.calls, rnode.mutations, 0, rnode.total_ms)
+            } else {
+                sub_line_parts.join(" · ")
+            };
+
+            let direct_children: Vec<&ManagedTaskNode> = rnode
+                .child_ids
+                .iter()
+                .filter_map(|cid| nodes.get(cid))
+                .collect();
+            let total_subs = direct_children.len();
+            let done_subs = direct_children
+                .iter()
+                .filter(|c| c.status_slug != "active")
+                .count();
+
+            let row_bg = if is_selected {
+                t.selection
+            } else {
+                Color::TRANSPARENT
+            };
+            let row_bd = if is_selected {
+                t.accent.alpha(0.38)
+            } else {
+                Color::TRANSPARENT
+            };
+            let rid_for_select = rnode.task_id.clone();
+            let del_id = SharedString::from(format!("tasks-master-del-{}", rnode.task_id));
+
+            master_rows.push(
+                div()
+                    .id(SharedString::from(format!(
+                        "tasks-master-row-{}",
+                        rnode.task_id
+                    )))
+                    .w_full()
+                    .px(ui_length(12.0))
+                    .py(ui_length(10.0))
+                    .rounded(ui_length(11.0))
+                    .bg(row_bg)
+                    .border_1()
+                    .border_color(row_bd.to_hsla())
+                    .cursor_pointer()
+                    .when(!is_selected, |d| d.hover(move |s| s.bg(hover_row_bg)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.app
+                            .lock()
+                            .expect("app lock")
+                            .select_managed_task(&rid_for_select);
+                        cx.notify();
+                    }))
+                    .flex()
+                    .flex_col()
+                    .gap(ui_length(4.5))
+                    // Line 1: Status dot + Human title + Quick delete button
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(ui_length(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(ui_length(8.0))
+                                    .child(render_status_dot(dot_color, pulse, is_live_active))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(ui_length(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.text.to_hsla())
+                                            .truncate()
+                                            .child(rnode.title.clone()),
+                                    ),
+                            )
+                            .child(waldo_button(
+                                del_id,
+                                t,
+                                tr.tasks_tip_delete,
+                                ButtonVariant::Ghost,
+                                ButtonSize::Small,
+                                Some(IconName::Trash),
+                                true,
+                                false,
+                                Some(tr.tasks_tip_delete.into()),
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.app
+                                        .lock()
+                                        .expect("app lock")
+                                        .delete_task_records_from_gui(subtree_ids.clone());
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    // Line 2: Scope · Client + Right progress/stale badge & timestamp
+                    .child(
+                        div()
+                            .w_full()
+                            .pl(ui_length(16.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(ui_length(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(ui_length(11.5))
+                                    .text_color(t.muted.to_hsla())
+                                    .truncate()
+                                    .child(sub_line_left),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap(ui_length(6.0))
+                                    .when(stale_mins.is_some(), |row| {
+                                        row.child(
+                                            div()
+                                                .px(ui_length(5.5))
+                                                .py(ui_length(1.0))
+                                                .rounded(ui_length(5.0))
+                                                .bg(t.warning.alpha(0.15))
+                                                .text_size(ui_length(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(t.warning.to_hsla())
+                                                .child(tr.tasks_badge_stuck_short),
+                                        )
+                                    })
+                                    .when(stale_mins.is_none() && total_subs > 0, |row| {
+                                        row.child(
+                                            div()
+                                                .px(ui_length(5.5))
+                                                .py(ui_length(1.0))
+                                                .rounded(ui_length(5.0))
+                                                .bg(t.panel)
+                                                .border_1()
+                                                .border_color(t.border_subtle.to_hsla())
+                                                .font_family("monospace")
+                                                .text_size(ui_length(10.5))
+                                                .text_color(t.muted.to_hsla())
+                                                .child(format!("{done_subs}/{total_subs}")),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .font_family("monospace")
+                                            .text_size(ui_length(11.0))
+                                            .text_color(t.subtle_text.to_hsla())
+                                            .child(rnode.latest_clock.clone()),
+                                    ),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let master_card = surface_card(
+            t,
+            radius,
+            t.border,
+            div()
+                .w_full()
+                .p(ui_length(10.0))
+                .gap(ui_length(4.0))
+                .flex()
+                .flex_col()
+                .child(
                     div()
                         .w_full()
-                        .px(px(22.0))
-                        .child(div().w_full().h(px(1.0)).bg(t.border))
-                        .into_any_element(),
-                );
+                        .px(ui_length(8.0))
+                        .py(ui_length(4.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(ui_length(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.subtle_text.to_hsla())
+                                .child(lang.fmt_task_list_count(root_ids.len())),
+                        )
+                        .child(
+                            div()
+                                .text_size(ui_length(11.0))
+                                .text_color(t.subtle_text.to_hsla())
+                                .child(tr.tasks_master_hint_select),
+                        ),
+                )
+                .children(master_rows),
+        );
+
+        // 8B. Right Detail Workbench (Aggregated KPIs, Ordered Subtasks, Touched Files & Progressive Logs)
+        let render_compact_log_well =
+            |log_rows: &[(usize, std::sync::Arc<CachedLogItem>, String)],
+             well_key: &str,
+             cx: &mut Context<Self>|
+             -> AnyElement {
+                if log_rows.is_empty() {
+                    return div()
+                        .w_full()
+                        .px(ui_length(14.0))
+                        .py(ui_length(10.0))
+                        .rounded(ui_length(10.0))
+                        .bg(t.console_bg)
+                        .border_1()
+                        .border_color(t.border_subtle.to_hsla())
+                        .text_size(ui_length(12.0))
+                        .text_color(t.subtle_text.to_hsla())
+                        .child(tr.tasks_no_calls_yet)
+                        .into_any_element();
+                }
+
+                let tool_fg = theme_color(t, Color::hex(0x2f5e3e), Color::hex(0x6ed7b0));
+                let items: Vec<AnyElement> = log_rows
+                    .iter()
+                    .enumerate()
+                    .map(|(r_idx, (log_idx, item, _))| {
+                        let item_for_click = std::sync::Arc::clone(item);
+                        let (res_txt, res_fg) = if item.is_blocked {
+                            if item.entry.status == "denied" {
+                                (tr.status_denied.to_string(), t.warning)
+                            } else {
+                                (tr.status_error.to_string(), t.danger)
+                            }
+                        } else {
+                            (format!("{} ms", item.entry.duration_ms), t.muted)
+                        };
+
+                        div()
+                            .id(SharedString::from(format!(
+                                "task-wb-log-{well_key}-{log_idx}"
+                            )))
+                            .w_full()
+                            .px(ui_length(13.0))
+                            .py(ui_length(8.0))
+                            .when(r_idx > 0, |d| {
+                                d.border_t_1().border_color(t.border_subtle.to_hsla())
+                            })
+                            .gap(ui_length(10.0))
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_row_bg))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let mut g = this.app.lock().expect("app lock");
+                                g.inspect_log_entry(&item_for_click.entry);
+                                g.open_dialog(ActiveDialog::LogDetail);
+                                drop(g);
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .w(ui_length(82.0))
+                                    .flex_none()
+                                    .font_family("monospace")
+                                    .text_size(ui_length(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(tool_fg.to_hsla())
+                                    .truncate()
+                                    .child(item.tool_label.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_family("monospace")
+                                    .text_size(ui_length(12.0))
+                                    .text_color(t.text.alpha(0.92).to_hsla())
+                                    .truncate()
+                                    .child(item.table_target.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .font_family("monospace")
+                                    .text_size(ui_length(11.5))
+                                    .text_color(res_fg.to_hsla())
+                                    .child(res_txt),
+                            )
+                            .child(
+                                div()
+                                    .w(ui_length(62.0))
+                                    .flex_none()
+                                    .text_align(TextAlign::Right)
+                                    .font_family("monospace")
+                                    .text_size(ui_length(11.0))
+                                    .text_color(t.subtle_text.to_hsla())
+                                    .child(item.clock_time.clone()),
+                            )
+                            .into_any_element()
+                    })
+                    .collect();
+
+                div()
+                    .w_full()
+                    .rounded(ui_length(10.0))
+                    .bg(t.console_bg)
+                    .border_1()
+                    .border_color(t.border_subtle.to_hsla())
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .children(items)
+                    .into_any_element()
+            };
+
+        let detail_card: AnyElement = if let Some(sel_root) = nodes.get(&active_root_id) {
+            let subtree_ids = collect_subtree_ids(&sel_root.task_id);
+            let mut agg_calls = 0usize;
+            let mut agg_mutations = 0usize;
+            let mut agg_blocked = 0usize;
+            let mut agg_ms = 0u128;
+            let mut agg_files: Vec<String> = Vec::new();
+            for sid in &subtree_ids {
+                if let Some(sn) = nodes.get(sid) {
+                    agg_calls += sn.calls;
+                    agg_mutations += sn.mutations;
+                    agg_blocked += sn.blocked;
+                    agg_ms = agg_ms.saturating_add(sn.total_ms);
+                    for fp in &sn.recent_touched_files {
+                        if !agg_files.iter().any(|existing| existing == fp) && agg_files.len() < 12
+                        {
+                            agg_files.push(fp.clone());
+                        }
+                    }
+                }
             }
 
-            let indent_px = (depth.min(4) as f32) * 22.0;
-            let is_expanded = if expanded_task_ids.is_empty() {
-                auto_expand
-            } else {
-                expanded_task_ids.contains(&cur_node.task_id)
-            };
-            let (status_label, status_fg, status_bg) = match cur_node.status_slug.as_str() {
+            let stale_mins = idle_mins_for(sel_root);
+            let is_live_active = sel_root.status_slug == "active" && stale_mins.is_none();
+            let (status_label, status_fg, status_bg) = match sel_root.status_slug.as_str() {
                 "completed" => (tr.task_status_completed, t.success, t.success.alpha(0.14)),
                 "failed" => (tr.task_status_failed, t.danger, t.danger.alpha(0.14)),
                 "cancelled" | "canceled" => {
                     (tr.task_status_cancelled, t.warning, t.warning.alpha(0.14))
                 }
                 "expired" => (tr.task_status_expired, t.muted, t.border.alpha(0.45)),
+                _ if stale_mins.is_some() => {
+                    (tr.tasks_badge_stuck_short, t.warning, t.warning.alpha(0.15))
+                }
                 _ => (tr.task_status_active, t.accent, t.accent.alpha(0.14)),
             };
 
-            let scope_label = match (
-                cur_node.node_alias.trim().is_empty(),
-                cur_node.workspace_alias.trim().is_empty(),
+            let base_scope_badge = match (
+                sel_root.node_alias.trim().is_empty(),
+                sel_root.workspace_alias.trim().is_empty(),
             ) {
-                (false, false) => format!("{}/{}", cur_node.node_alias, cur_node.workspace_alias),
-                (false, true) => cur_node.node_alias.clone(),
-                (true, false) => cur_node.workspace_alias.clone(),
+                (false, false) => format!("{} / {}", sel_root.node_alias, sel_root.workspace_alias),
+                (false, true) => sel_root.node_alias.clone(),
+                (true, false) => sel_root.workspace_alias.clone(),
                 (true, true) => String::new(),
             };
-            let stats_str = lang.fmt_task_group_stats(
-                cur_node.calls,
-                cur_node.mutations,
-                cur_node.blocked,
-                cur_node.total_ms,
-            );
-            let child_count = cur_node.child_ids.len();
-            let hover_bg = theme_color(
-                t,
-                Color::hex(0x09090b).alpha(0.03),
-                Color::hex(0xffffff).alpha(0.035),
-            );
-            let chevron = if is_expanded { "▾" } else { "▸" };
-            let tid_for_expand = cur_node.task_id.clone();
+            let scope_badge = match sel_root.subpath.as_deref() {
+                Some(sp) if !base_scope_badge.is_empty() => format!("{base_scope_badge} · {sp}/"),
+                Some(sp) => format!("{sp}/"),
+                None => base_scope_badge,
+            };
 
-            let mut meta_parts: Vec<String> = Vec::with_capacity(3);
-            if !scope_label.is_empty() {
-                meta_parts.push(scope_label);
-            }
-            if let Some(ref cl) = cur_node.client_label
-                && !cl.is_empty()
+            // Flatten descendants in deterministic DFS order under `sel_root`
+            let mut ordered_descendants: Vec<(String, usize)> = Vec::new();
             {
-                meta_parts.push(cl.clone());
+                let mut stack: Vec<(String, usize)> = sel_root
+                    .child_ids
+                    .iter()
+                    .rev()
+                    .map(|cid| (cid.clone(), 0usize))
+                    .collect();
+                let mut visited = std::collections::HashSet::new();
+                visited.insert(sel_root.task_id.clone());
+                while let Some((cid, depth)) = stack.pop() {
+                    if !visited.insert(cid.clone()) {
+                        continue;
+                    }
+                    if let Some(cn) = nodes.get(&cid) {
+                        ordered_descendants.push((cid.clone(), depth));
+                        for grand in cn.child_ids.iter().rev() {
+                            if !visited.contains(grand) {
+                                stack.push((grand.clone(), depth + 1));
+                            }
+                        }
+                    }
+                }
             }
-            meta_parts.push(stats_str);
-            let meta_line = meta_parts.join(" · ");
 
-            let header_row = div()
-                .id(SharedString::from(format!(
-                    "managed-task-hdr-{}",
-                    cur_node.task_id
-                )))
+            let total_subs = ordered_descendants.len();
+            let done_subs = ordered_descendants
+                .iter()
+                .filter(|(cid, _)| nodes.get(cid).is_some_and(|n| n.status_slug != "active"))
+                .count();
+
+            // Stale / Force-stopped warning banner
+            let stale_banner = stale_mins.map(|mins| {
+                let ids_for_stale_del = subtree_ids.clone();
+                div()
+                    .w_full()
+                    .px(ui_length(14.0))
+                    .py(ui_length(10.0))
+                    .rounded(ui_length(10.0))
+                    .bg(t.warning.alpha(0.11))
+                    .border_1()
+                    .border_color(t.warning.alpha(0.32).to_hsla())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(ui_length(12.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(ui_length(8.5))
+                            .child(svg_icon(IconName::Warning, 15.0, t.warning))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(ui_length(12.0))
+                                    .text_color(t.warning.to_hsla())
+                                    .child(lang.fmt_task_stuck_idle_notice(mins)),
+                            ),
+                    )
+                    .child(waldo_button(
+                        "tasks-detail-remove-stale-btn",
+                        t,
+                        tr.tasks_btn_remove_stuck,
+                        ButtonVariant::Danger,
+                        ButtonSize::Small,
+                        Some(IconName::Trash),
+                        false,
+                        false,
+                        None,
+                        cx.listener(move |this, _, _, cx| {
+                            this.app
+                                .lock()
+                                .expect("app lock")
+                                .delete_task_records_from_gui(ids_for_stale_del.clone());
+                            cx.notify();
+                        }),
+                    ))
+                    .into_any_element()
+            });
+
+            // Header: Status capsule + Scope chip + Client + Title + Delete button
+            let ids_for_hdr_del = subtree_ids.clone();
+            let detail_header = div()
                 .w_full()
-                .pl(px(20.0 + indent_px))
-                .pr(px(20.0))
-                .py(px(12.0))
-                .gap(px(10.0))
                 .flex()
-                .items_center()
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.app
-                        .lock()
-                        .expect("app lock")
-                        .toggle_task_group_expanded(&tid_for_expand);
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .w(px(14.0))
-                        .flex_none()
-                        .text_size(px(12.0))
-                        .text_color(t.muted.to_hsla())
-                        .child(chevron),
-                )
+                .items_start()
+                .justify_between()
+                .gap(ui_length(12.0))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .gap(px(8.0))
                         .flex()
-                        .items_center()
+                        .flex_col()
+                        .gap(ui_length(7.0))
                         .child(
                             div()
-                                .min_w_0()
-                                .text_size(px(13.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(t.text.to_hsla())
-                                .truncate()
-                                .child(cur_node.title.clone()),
+                                .w_full()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(ui_length(8.0))
+                                .child(
+                                    div()
+                                        .px(ui_length(9.0))
+                                        .py(ui_length(2.5))
+                                        .rounded(px(999.0))
+                                        .bg(status_bg)
+                                        .flex()
+                                        .items_center()
+                                        .gap(ui_length(6.0))
+                                        .child(render_status_dot(status_fg, pulse, is_live_active))
+                                        .child(
+                                            div()
+                                                .text_size(ui_length(11.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(status_fg.to_hsla())
+                                                .child(status_label),
+                                        ),
+                                )
+                                .when(!scope_badge.is_empty(), |row| {
+                                    row.child(
+                                        div()
+                                            .px(ui_length(8.0))
+                                            .py(ui_length(2.0))
+                                            .rounded(ui_length(6.0))
+                                            .bg(t.panel)
+                                            .border_1()
+                                            .border_color(t.border_subtle.to_hsla())
+                                            .font_family("monospace")
+                                            .text_size(ui_length(11.5))
+                                            .text_color(t.muted.to_hsla())
+                                            .child(scope_badge),
+                                    )
+                                })
+                                .when(sel_root.read_only, |row| {
+                                    row.child(
+                                        div()
+                                            .px(ui_length(7.0))
+                                            .py(ui_length(2.0))
+                                            .rounded(ui_length(6.0))
+                                            .bg(t.warning.alpha(0.13))
+                                            .text_size(ui_length(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.warning.to_hsla())
+                                            .child(tr.tasks_badge_readonly),
+                                    )
+                                })
+                                .when_some(
+                                    sel_root.client_label.clone().filter(|s| !s.is_empty()),
+                                    |row, cl| {
+                                        row.child(
+                                            div()
+                                                .text_size(ui_length(12.0))
+                                                .text_color(t.muted.to_hsla())
+                                                .child(format!("{}{cl}", tr.tasks_client_prefix)),
+                                        )
+                                    },
+                                ),
                         )
-                        .when(child_count > 0, |row| {
-                            row.child(
-                                div()
-                                    .px(px(6.5))
-                                    .py(px(1.5))
-                                    .rounded(px(6.0))
-                                    .bg(t.panel)
-                                    .border_1()
-                                    .border_color(t.border.to_hsla())
-                                    .text_size(px(11.0))
-                                    .text_color(t.muted.to_hsla())
-                                    .flex_none()
-                                    .child(lang.fmt_task_subtasks_badge(child_count)),
-                            )
-                        })
-                        .when(cur_node.read_only, |row| {
-                            row.child(
-                                div()
-                                    .px(px(6.5))
-                                    .py(px(1.5))
-                                    .rounded(px(6.0))
-                                    .bg(t.warning.alpha(0.13))
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.warning.to_hsla())
-                                    .flex_none()
-                                    .child(tr.tasks_badge_readonly),
-                            )
-                        }),
+                        .child(
+                            div()
+                                .w_full()
+                                .text_size(ui_length(16.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(t.text.to_hsla())
+                                .child(sel_root.title.clone()),
+                        ),
                 )
-                .when(wide, |row| {
-                    row.child(
+                .child(waldo_button(
+                    "tasks-detail-delete-btn",
+                    t,
+                    tr.tasks_btn_delete_record,
+                    ButtonVariant::Outline,
+                    ButtonSize::Small,
+                    Some(IconName::Trash),
+                    false,
+                    false,
+                    Some(tr.tasks_tip_delete.into()),
+                    cx.listener(move |this, _, _, cx| {
+                        this.app
+                            .lock()
+                            .expect("app lock")
+                            .delete_task_records_from_gui(ids_for_hdr_del.clone());
+                        cx.notify();
+                    }),
+                ));
+
+            // Optical bottom-aligned KPI strip (§3.3)
+            let kpi_divider = || div().w(px(1.0)).h(ui_length(18.0)).flex_none().bg(t.border);
+            let blocked_color = if agg_blocked > 0 { t.warning } else { t.text };
+            let kpi_strip = div()
+                .w_full()
+                .px(ui_length(16.0))
+                .py(ui_length(12.0))
+                .rounded(ui_length(11.0))
+                .bg(t.panel)
+                .border_1()
+                .border_color(t.border_subtle.to_hsla())
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(ui_length(20.0))
+                .child(inline_kpi_item(
+                    t,
+                    inline_kpi_numeral(agg_calls.to_string(), t.text),
+                    tr.tasks_kpi_calls,
+                ))
+                .child(kpi_divider())
+                .child(inline_kpi_item(
+                    t,
+                    inline_kpi_numeral(agg_mutations.to_string(), t.text),
+                    tr.tasks_kpi_writes,
+                ))
+                .child(kpi_divider())
+                .child(inline_kpi_item(
+                    t,
+                    inline_kpi_numeral(agg_blocked.to_string(), blocked_color),
+                    tr.tasks_kpi_blocked,
+                ))
+                .child(kpi_divider())
+                .child(inline_kpi_item(
+                    t,
+                    inline_kpi_numeral(format_elapsed_ms(agg_ms), t.text),
+                    tr.tasks_kpi_elapsed,
+                ));
+
+            // Subtask Steps Matrix (Deterministic order, expandable tool-call well per subtask)
+            let subtasks_section: Option<AnyElement> = (total_subs > 0).then(|| {
+                let ratio = (done_subs as f32) / (total_subs.max(1) as f32);
+                let mut sub_cards: Vec<AnyElement> = Vec::with_capacity(total_subs);
+
+                for (step_idx, (cid, depth)) in ordered_descendants.iter().enumerate() {
+                    let Some(sub_node) = nodes.get(cid) else {
+                        continue;
+                    };
+                    let sub_open = expanded_detail_logs.contains(cid);
+                    let (sub_lbl, sub_fg) = match sub_node.status_slug.as_str() {
+                        "completed" => (tr.task_status_completed, t.success),
+                        "failed" => (tr.task_status_failed, t.danger),
+                        "cancelled" | "canceled" => (tr.task_status_cancelled, t.warning),
+                        "expired" => (tr.task_status_expired, t.muted),
+                        _ => (tr.task_status_active, t.accent),
+                    };
+                    let cid_for_toggle = cid.clone();
+                    let sub_del_ids = collect_subtree_ids(cid);
+                    let sub_del_btn_id =
+                        SharedString::from(format!("tasks-sub-del-{}", sub_node.task_id));
+                    let extra_indent = ((*depth).min(3) as f32) * 16.0;
+
+                    let mut sub_card = div()
+                        .w_full()
+                        .ml(ui_length(extra_indent))
+                        .rounded(ui_length(11.0))
+                        .bg(t.panel)
+                        .border_1()
+                        .border_color(t.border_subtle.to_hsla())
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "tasks-sub-hdr-{}",
+                                    sub_node.task_id
+                                )))
+                                .w_full()
+                                .px(ui_length(13.0))
+                                .py(ui_length(10.0))
+                                .gap(ui_length(10.0))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_row_bg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.app
+                                        .lock()
+                                        .expect("app lock")
+                                        .toggle_task_detail_log_expanded(&cid_for_toggle);
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(ui_length(10.0))
+                                        .child(
+                                            div()
+                                                .w(ui_length(22.0))
+                                                .h(ui_length(22.0))
+                                                .rounded(ui_length(6.0))
+                                                .bg(t.surface)
+                                                .border_1()
+                                                .border_color(t.border.to_hsla())
+                                                .flex_none()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .font_family("monospace")
+                                                .text_size(ui_length(11.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(t.muted.to_hsla())
+                                                .child((step_idx + 1).to_string()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(ui_length(2.5))
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(ui_length(7.0))
+                                                        .child(
+                                                            div()
+                                                                .min_w_0()
+                                                                .text_size(ui_length(12.5))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(t.text.to_hsla())
+                                                                .truncate()
+                                                                .child(sub_node.title.clone()),
+                                                        )
+                                                        .when(sub_node.read_only, |r| {
+                                                            r.child(
+                                                                div()
+                                                                    .px(ui_length(5.5))
+                                                                    .py(ui_length(1.0))
+                                                                    .rounded(ui_length(5.0))
+                                                                    .bg(t.surface)
+                                                                    .text_size(ui_length(10.5))
+                                                                    .text_color(t.muted.to_hsla())
+                                                                    .flex_none()
+                                                                    .child(tr.tasks_badge_readonly),
+                                                            )
+                                                        }),
+                                                )
+                                                .when_some(
+                                                    sub_node.summary.clone(),
+                                                    |col, sum_txt| {
+                                                        col.child(
+                                                            div()
+                                                                .w_full()
+                                                                .text_size(ui_length(11.5))
+                                                                .text_color(t.muted.to_hsla())
+                                                                .truncate()
+                                                                .child(sum_txt),
+                                                        )
+                                                    },
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .gap(ui_length(8.0))
+                                        .child(
+                                            div()
+                                                .font_family("monospace")
+                                                .text_size(ui_length(11.5))
+                                                .text_color(t.subtle_text.to_hsla())
+                                                .child(format!(
+                                                    "{} · {}",
+                                                    sub_node.calls,
+                                                    format_elapsed_ms(sub_node.total_ms)
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(ui_length(8.0))
+                                                .py(ui_length(2.0))
+                                                .rounded(px(999.0))
+                                                .bg(t.surface)
+                                                .flex()
+                                                .items_center()
+                                                .gap(ui_length(5.0))
+                                                .child(
+                                                    div()
+                                                        .w(ui_length(6.0))
+                                                        .h(ui_length(6.0))
+                                                        .rounded_full()
+                                                        .bg(sub_fg),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(ui_length(11.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(sub_fg.to_hsla())
+                                                        .child(sub_lbl),
+                                                ),
+                                        )
+                                        .child(waldo_button(
+                                            sub_del_btn_id,
+                                            t,
+                                            tr.tasks_tip_delete,
+                                            ButtonVariant::Ghost,
+                                            ButtonSize::Small,
+                                            Some(IconName::Trash),
+                                            true,
+                                            false,
+                                            Some(tr.tasks_tip_delete.into()),
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.app
+                                                    .lock()
+                                                    .expect("app lock")
+                                                    .delete_task_records_from_gui(
+                                                        sub_del_ids.clone(),
+                                                    );
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(svg_icon(
+                                            if sub_open {
+                                                IconName::ChevronDown
+                                            } else {
+                                                IconName::ChevronRight
+                                            },
+                                            13.5,
+                                            t.muted,
+                                        )),
+                                ),
+                        );
+
+                    if sub_open {
+                        sub_card = sub_card.child(
+                            div()
+                                .w_full()
+                                .px(ui_length(11.0))
+                                .pb(ui_length(11.0))
+                                .child(render_compact_log_well(&sub_node.rows, cid, cx)),
+                        );
+                    }
+
+                    sub_cards.push(sub_card.into_any_element());
+                }
+
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(ui_length(9.0))
+                    .child(
                         div()
-                            .max_w(px(320.0))
-                            .flex_none()
-                            .text_size(px(12.0))
-                            .text_color(t.muted.to_hsla())
-                            .truncate()
-                            .child(meta_line.clone()),
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(ui_length(12.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(ui_length(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(ui_length(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.text.to_hsla())
+                                            .child(tr.tasks_section_subtasks),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family("monospace")
+                                            .text_size(ui_length(11.5))
+                                            .text_color(t.muted.to_hsla())
+                                            .child(
+                                                lang.fmt_task_subtask_progress(
+                                                    done_subs, total_subs,
+                                                ),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w(ui_length(116.0))
+                                    .flex_none()
+                                    .child(render_progress_bar(t.panel, t.accent, ratio)),
+                            ),
                     )
-                })
-                .child(
-                    div()
-                        .px(px(8.0))
-                        .py(px(2.0))
-                        .rounded(px(999.0))
-                        .bg(status_bg)
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(status_fg.to_hsla())
-                        .flex_none()
-                        .child(status_label),
-                )
-                .child(
-                    div()
-                        .w(px(68.0))
-                        .flex_none()
-                        .text_align(TextAlign::Right)
-                        .font_family("monospace")
-                        .text_size(px(12.0))
-                        .text_color(t.muted.to_hsla())
-                        .child(cur_node.latest_clock.clone()),
-                );
+                    .children(sub_cards)
+                    .into_any_element()
+            });
 
-            let mut block = div().w_full().flex().flex_col().child(header_row);
-            if !wide {
-                block = block.child(
-                    div()
-                        .w_full()
-                        .pl(px(44.0 + indent_px))
-                        .pr(px(20.0))
-                        .pb(px(8.0))
-                        .text_size(px(12.0))
-                        .text_color(t.muted.to_hsla())
-                        .child(meta_line),
-                );
-            }
-
-            if let Some(ref sum) = cur_node.summary {
-                block = block.child(
-                    div()
-                        .w_full()
-                        .pl(px(44.0 + indent_px))
-                        .pr(px(22.0))
-                        .pb(px(8.0))
-                        .text_size(px(12.0))
-                        .text_color(t.muted.to_hsla())
-                        .child(sum.clone()),
-                );
-            }
-
-            if is_expanded && !cur_node.recent_touched_files.is_empty() {
-                let file_chips: Vec<AnyElement> = cur_node
-                    .recent_touched_files
+            // Modified Files Section
+            let files_section: Option<AnyElement> = (!agg_files.is_empty()).then(|| {
+                let chips: Vec<AnyElement> = agg_files
                     .iter()
-                    .take(6)
                     .map(|fp| {
                         div()
-                            .px(px(7.0))
-                            .py(px(2.0))
-                            .rounded(px(5.0))
-                            .bg(t.panel)
+                            .px(ui_length(8.5))
+                            .py(ui_length(3.5))
+                            .rounded(ui_length(6.0))
+                            .bg(t.console_bg)
                             .border_1()
-                            .border_color(t.border.to_hsla())
+                            .border_color(t.border_subtle.to_hsla())
                             .font_family("monospace")
-                            .text_size(px(11.0))
-                            .text_color(t.text.alpha(0.88).to_hsla())
+                            .text_size(ui_length(11.5))
+                            .text_color(t.secondary_foreground.to_hsla())
                             .child(fp.clone())
                             .into_any_element()
                     })
                     .collect();
 
-                block = block.child(
-                    div()
-                        .w_full()
-                        .pl(px(44.0 + indent_px))
-                        .pr(px(22.0))
-                        .pb(px(10.0))
-                        .gap(px(6.0))
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(t.muted.to_hsla())
-                                .child(format!("{}:", tr.tasks_touched_files_label)),
-                        )
-                        .children(file_chips),
-                );
-            }
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(ui_length(7.0))
+                    .child(
+                        div()
+                            .text_size(ui_length(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.muted.to_hsla())
+                            .child(format!(
+                                "{} ({})",
+                                tr.tasks_touched_files_label,
+                                agg_files.len()
+                            )),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_wrap()
+                            .gap(ui_length(6.0))
+                            .children(chips),
+                    )
+                    .into_any_element()
+            });
 
-            if is_expanded && !cur_node.rows.is_empty() {
-                let row_bg = theme_color(
-                    t,
-                    Color::hex(0x09090b).alpha(0.018),
-                    Color::hex(0xffffff).alpha(0.02),
-                );
-                block = block.child(
-                    div()
-                        .w_full()
-                        .pl(px(18.0 + indent_px))
-                        .bg(row_bg)
-                        .flex()
-                        .flex_col()
-                        .children(cur_node.rows.iter().map(|(log_idx, item, client_label)| {
-                            if wide {
-                                self.render_audit_table_row_with_task_badge(
-                                    t,
-                                    ("managed-task-call", *log_idx),
-                                    item,
-                                    client_label,
-                                    lang,
-                                    None,
-                                    false,
-                                    cx,
-                                )
-                            } else {
-                                self.render_compact_activity_row_with_task_badge(
-                                    t,
-                                    ("managed-task-call-compact", *log_idx),
-                                    item,
-                                    Utc::now(),
-                                    lang,
-                                    false,
-                                    cx,
-                                )
-                            }
-                        })),
-                );
-            }
+            // L3 Progressive Disclosure: Parent / Standalone Task Tool Calls
+            let root_log_key = format!("root:{}", sel_root.task_id);
+            let root_logs_open = total_subs == 0
+                && !expanded_detail_logs.contains(&format!("closed_root:{}", sel_root.task_id))
+                || (total_subs > 0 && expanded_detail_logs.contains(&root_log_key));
+            let toggle_key_for_click = if total_subs == 0 {
+                format!("closed_root:{}", sel_root.task_id)
+            } else {
+                root_log_key.clone()
+            };
 
-            task_rows_elements.push(block.into_any_element());
-        }
-
-        let tasks_card = surface_card(
-            t,
-            radius,
-            t.border,
-            div()
+            let root_logs_section = div()
                 .w_full()
                 .flex()
                 .flex_col()
-                .children(task_rows_elements),
-        );
+                .gap(ui_length(8.0))
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "tasks-root-logs-toggle-{}",
+                            sel_root.task_id
+                        )))
+                        .w_full()
+                        .px(ui_length(13.0))
+                        .py(ui_length(9.0))
+                        .rounded(ui_length(9.0))
+                        .bg(t.console_bg)
+                        .border_1()
+                        .border_color(t.border_subtle.to_hsla())
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_row_bg))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.app
+                                .lock()
+                                .expect("app lock")
+                                .toggle_task_detail_log_expanded(&toggle_key_for_click);
+                            cx.notify();
+                        }))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(ui_length(8.0))
+                                .child(svg_icon(IconName::Terminal, 13.5, t.muted))
+                                .child(
+                                    div()
+                                        .text_size(ui_length(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.muted.to_hsla())
+                                        .child(lang.fmt_task_root_logs_toggle(
+                                            sel_root.rows.len(),
+                                            root_logs_open,
+                                        )),
+                                ),
+                        )
+                        .child(svg_icon(
+                            if root_logs_open {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            },
+                            13.5,
+                            t.muted,
+                        )),
+                )
+                .when(root_logs_open, |col| {
+                    col.child(render_compact_log_well(
+                        &sel_root.rows,
+                        &sel_root.task_id,
+                        cx,
+                    ))
+                });
+
+            surface_card(
+                t,
+                radius,
+                t.border,
+                div()
+                    .w_full()
+                    .p(ui_length(20.0))
+                    .gap(ui_length(16.0))
+                    .flex()
+                    .flex_col()
+                    .when_some(stale_banner, |col, b| col.child(b))
+                    .child(detail_header)
+                    .when_some(sel_root.summary.clone(), |col, sum| {
+                        col.child(
+                            div()
+                                .w_full()
+                                .text_size(ui_length(12.5))
+                                .line_height(ui_length(18.5))
+                                .text_color(t.muted.to_hsla())
+                                .child(sum),
+                        )
+                    })
+                    .child(kpi_strip)
+                    .when_some(subtasks_section, |col, s| col.child(s))
+                    .when_some(files_section, |col, f| col.child(f))
+                    .child(root_logs_section),
+            )
+            .into_any_element()
+        } else {
+            div().into_any_element()
+        };
+
+        let workbench_layout: AnyElement = if wide {
+            div()
+                .w_full()
+                .gap(ui_length(14.0))
+                .flex()
+                .items_start()
+                .child(
+                    div()
+                        .w(ui_length(layout.task_width()))
+                        .flex_none()
+                        .child(master_card),
+                )
+                .child(div().flex_1().min_w_0().child(detail_card))
+                .into_any_element()
+        } else {
+            div()
+                .w_full()
+                .gap(ui_length(14.0))
+                .flex()
+                .flex_col()
+                .child(master_card)
+                .child(detail_card)
+                .into_any_element()
+        };
 
         div()
             .w_full()
@@ -1920,7 +2828,7 @@ impl WaldoGuiView {
             .flex_col()
             .child(toolbar)
             .when_some(node_scope_bar, |col, bar| col.child(bar))
-            .child(tasks_card)
+            .child(workbench_layout)
     }
 
     // =========================================================================
@@ -1940,6 +2848,7 @@ impl WaldoGuiView {
             log_filter,
             log_view_mode,
             expanded_task_ids,
+            log_task_expand_touched,
             log_node_scope,
             syncing_remote,
             local_node_alias,
@@ -2017,6 +2926,7 @@ impl WaldoGuiView {
                 g.log_filter,
                 g.log_view_mode,
                 g.expanded_task_ids.clone(),
+                g.log_task_expand_touched,
                 g.log_node_scope.clone(),
                 g.remote_logs_syncing,
                 g.config.cluster.node_alias.clone(),
@@ -2158,6 +3068,103 @@ impl WaldoGuiView {
                 .into_any_element()
         });
 
+        let log_task_group_keys: Vec<String> = if log_view_mode == LogViewMode::Tasks {
+            let mut set = std::collections::HashSet::new();
+            let mut has_untracked = false;
+            for (_, item, _) in &visible_rows {
+                let tid_opt = item
+                    .entry
+                    .task_id
+                    .as_deref()
+                    .or_else(|| item.entry.arguments.get("task_id").and_then(|v| v.as_str()))
+                    .or_else(|| item.entry.arguments.get("taskId").and_then(|v| v.as_str()))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(tid) = tid_opt {
+                    set.insert(tid.to_string());
+                    if let Some(ref pid) = item.entry.parent_task_id
+                        && !pid.trim().is_empty()
+                    {
+                        set.insert(pid.trim().to_string());
+                    }
+                    if item.entry.tool == "start_task"
+                        && !item.is_blocked
+                        && let Some(spawned) = item
+                            .entry
+                            .arguments
+                            .get("spawned_subtasks")
+                            .and_then(|v| v.as_array())
+                    {
+                        for sub_val in spawned {
+                            if let Some(sub_tid) = sub_val
+                                .get("task_id")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                set.insert(sub_tid.to_string());
+                            }
+                        }
+                    }
+                } else {
+                    has_untracked = true;
+                }
+            }
+            if !set.is_empty() && has_untracked {
+                set.insert("__untracked__".to_string());
+            }
+            let mut v: Vec<String> = set.into_iter().collect();
+            v.sort();
+            v
+        } else {
+            Vec::new()
+        };
+
+        let log_expand_toggle_btn = (!log_task_group_keys.is_empty()).then(|| {
+            let all_exp = log_task_group_keys
+                .iter()
+                .all(|k| expanded_task_ids.contains(k));
+            let keys_for_click = log_task_group_keys.clone();
+            waldo_button(
+                "logs-tasks-expand-toggle-btn",
+                t,
+                if all_exp {
+                    tr.tasks_btn_collapse_all
+                } else {
+                    tr.tasks_btn_expand_all
+                },
+                ButtonVariant::Outline,
+                if wide {
+                    ButtonSize::Normal
+                } else {
+                    ButtonSize::Small
+                },
+                Some(if all_exp {
+                    IconName::CollapseAll
+                } else {
+                    IconName::ExpandAll
+                }),
+                false,
+                false,
+                None,
+                cx.listener(move |this, _, _, cx| {
+                    let mut g = this.app.lock().expect("app lock");
+                    g.log_task_expand_touched = true;
+                    if all_exp {
+                        for k in &keys_for_click {
+                            g.expanded_task_ids.remove(k);
+                        }
+                    } else {
+                        for k in &keys_for_click {
+                            g.expanded_task_ids.insert(k.clone());
+                        }
+                    }
+                    drop(g);
+                    cx.notify();
+                }),
+            )
+        });
+
         let toolbar: AnyElement = if wide {
             div()
                 .w_full()
@@ -2172,6 +3179,7 @@ impl WaldoGuiView {
                 )
                 .child(div().w(px(144.0)).flex_none().child(view_mode_pills))
                 .child(div().w(px(248.0)).flex_none().child(filter_pills))
+                .when_some(log_expand_toggle_btn, |row, btn| row.child(btn))
                 .child(refresh_btn)
                 .into_any_element()
         } else {
@@ -2206,7 +3214,14 @@ impl WaldoGuiView {
                                         .child(lang.fmt_compact_logs_counts(total, blocked)),
                                 ),
                         )
-                        .child(refresh_btn),
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .when_some(log_expand_toggle_btn, |row, btn| row.child(btn))
+                                .child(refresh_btn),
+                        ),
                 )
                 .child(self.log_search_input.clone())
                 .child(
@@ -2226,6 +3241,7 @@ impl WaldoGuiView {
                 t,
                 &visible_rows,
                 &expanded_task_ids,
+                log_task_expand_touched,
                 lang,
                 wide,
                 cx,
@@ -2363,11 +3379,13 @@ impl WaldoGuiView {
         render_sliding_pill_group(t, "log_view_mode_slot", mode_idx, items)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_audit_tasks_tree_card(
         &self,
         t: &Theme,
         visible_rows: &[(usize, std::sync::Arc<CachedLogItem>, String)],
         expanded_task_ids: &std::collections::HashSet<String>,
+        log_task_expand_touched: bool,
         lang: Language,
         wide: bool,
         cx: &mut Context<Self>,
@@ -2380,6 +3398,9 @@ impl WaldoGuiView {
             cascaded_finish: bool,
             summary: Option<String>,
             latest_clock: SharedString,
+            earliest_utc: Option<DateTime<Utc>>,
+            earliest_order: usize,
+            spawn_index: Option<usize>,
             calls: usize,
             mutations: usize,
             blocked: usize,
@@ -2423,6 +3444,9 @@ impl WaldoGuiView {
                     cascaded_finish: false,
                     summary: None,
                     latest_clock: item.clock_time.clone(),
+                    earliest_utc: item.parsed_utc,
+                    earliest_order: order_idx,
+                    spawn_index: None,
                     calls: 0,
                     mutations: 0,
                     blocked: 0,
@@ -2431,6 +3455,15 @@ impl WaldoGuiView {
                     rows: Vec::new(),
                     child_ids: Vec::new(),
                 });
+
+            if order_idx > bucket.earliest_order {
+                bucket.earliest_order = order_idx;
+            }
+            if let Some(ts) = item.parsed_utc
+                && bucket.earliest_utc.is_none_or(|cur| ts < cur)
+            {
+                bucket.earliest_utc = Some(ts);
+            }
 
             if bucket.parent_task_id.is_none() && item.entry.parent_task_id.is_some() {
                 bucket.parent_task_id = item.entry.parent_task_id.clone();
@@ -2493,7 +3526,8 @@ impl WaldoGuiView {
             {
                 let parent_id_owned = tid.to_string();
                 let parent_clock = item.clock_time.clone();
-                for sub_val in spawned {
+                let parent_utc = item.parsed_utc;
+                for (sub_idx, sub_val) in spawned.iter().enumerate() {
                     let Some(sub_tid) = sub_val
                         .get("task_id")
                         .and_then(|v| v.as_str())
@@ -2519,6 +3553,9 @@ impl WaldoGuiView {
                                 cascaded_finish: false,
                                 summary: None,
                                 latest_clock: parent_clock.clone(),
+                                earliest_utc: parent_utc,
+                                earliest_order: order_idx,
+                                spawn_index: Some(sub_idx),
                                 calls: 0,
                                 mutations: 0,
                                 blocked: 0,
@@ -2529,6 +3566,9 @@ impl WaldoGuiView {
                             });
                     if sub_bucket.parent_task_id.is_none() {
                         sub_bucket.parent_task_id = Some(parent_id_owned.clone());
+                    }
+                    if sub_bucket.spawn_index.is_none() {
+                        sub_bucket.spawn_index = Some(sub_idx);
                     }
                     if sub_bucket.title == sub_bucket.task_id {
                         sub_bucket.title = sub_title.to_string();
@@ -2559,44 +3599,63 @@ impl WaldoGuiView {
         }
 
         // Link child subtasks to parent tasks when parent exists in `buckets`; synthesize placeholder parent if only children exist in current filter window.
-        let child_to_parent: Vec<(String, String, usize, SharedString)> = buckets
+        struct BucketChildLink {
+            cid: String,
+            pid: String,
+            order_idx: usize,
+            early_ord: usize,
+            early_utc: Option<DateTime<Utc>>,
+            clock: SharedString,
+        }
+
+        let child_to_parent: Vec<BucketChildLink> = buckets
             .values()
             .filter_map(|b| {
-                b.parent_task_id.as_ref().map(|pid| {
-                    (
-                        b.task_id.clone(),
-                        pid.clone(),
-                        b.first_seen_order,
-                        b.latest_clock.clone(),
-                    )
+                b.parent_task_id.as_ref().map(|pid| BucketChildLink {
+                    cid: b.task_id.clone(),
+                    pid: pid.clone(),
+                    order_idx: b.first_seen_order,
+                    early_ord: b.earliest_order,
+                    early_utc: b.earliest_utc,
+                    clock: b.latest_clock.clone(),
                 })
             })
             .collect();
 
-        for (cid, pid, order_idx, clock) in child_to_parent {
-            if cid == pid {
+        for link in child_to_parent {
+            if link.cid == link.pid {
                 continue;
             }
-            let parent = buckets.entry(pid.clone()).or_insert_with(|| TaskBucket {
-                task_id: pid.clone(),
-                parent_task_id: None,
-                title: pid.clone(),
-                status_slug: "active".to_string(),
-                cascaded_finish: false,
-                summary: None,
-                latest_clock: clock,
-                calls: 0,
-                mutations: 0,
-                blocked: 0,
-                total_ms: 0,
-                first_seen_order: order_idx,
-                rows: Vec::new(),
-                child_ids: Vec::new(),
-            });
-            if order_idx < parent.first_seen_order {
-                parent.first_seen_order = order_idx;
+            let parent = buckets
+                .entry(link.pid.clone())
+                .or_insert_with(|| TaskBucket {
+                    task_id: link.pid.clone(),
+                    parent_task_id: None,
+                    title: link.pid.clone(),
+                    status_slug: "active".to_string(),
+                    cascaded_finish: false,
+                    summary: None,
+                    latest_clock: link.clock,
+                    earliest_utc: link.early_utc,
+                    earliest_order: link.early_ord,
+                    spawn_index: None,
+                    calls: 0,
+                    mutations: 0,
+                    blocked: 0,
+                    total_ms: 0,
+                    first_seen_order: link.order_idx,
+                    rows: Vec::new(),
+                    child_ids: Vec::new(),
+                });
+            if link.order_idx < parent.first_seen_order {
+                parent.first_seen_order = link.order_idx;
             }
-            parent.child_ids.push(cid);
+            if link.early_ord > parent.earliest_order {
+                parent.earliest_order = link.early_ord;
+            }
+            if !parent.child_ids.contains(&link.cid) {
+                parent.child_ids.push(link.cid);
+            }
         }
 
         // Propagate terminal status transitively to all still-active descendants when an ancestor ran `finish_task(cascade: true)`
@@ -2627,13 +3686,58 @@ impl WaldoGuiView {
             }
         }
 
+        #[derive(Clone, Copy)]
+        struct BucketSortKey {
+            spawn_index: Option<usize>,
+            earliest_utc: Option<DateTime<Utc>>,
+            earliest_order: usize,
+        }
+
         let first_seen_map: std::collections::HashMap<String, usize> = buckets
             .iter()
             .map(|(k, c)| (k.clone(), c.first_seen_order))
             .collect();
+        let child_sort_meta: std::collections::HashMap<String, BucketSortKey> = buckets
+            .iter()
+            .map(|(k, c)| {
+                (
+                    k.clone(),
+                    BucketSortKey {
+                        spawn_index: c.spawn_index,
+                        earliest_utc: c.earliest_utc,
+                        earliest_order: c.earliest_order,
+                    },
+                )
+            })
+            .collect();
         for b in buckets.values_mut() {
-            b.child_ids
-                .sort_by_key(|cid| first_seen_map.get(cid).copied().unwrap_or(usize::MAX));
+            b.child_ids.sort_by(|a, b| {
+                let ka = child_sort_meta.get(a).copied().unwrap_or(BucketSortKey {
+                    spawn_index: None,
+                    earliest_utc: None,
+                    earliest_order: 0,
+                });
+                let kb = child_sort_meta.get(b).copied().unwrap_or(BucketSortKey {
+                    spawn_index: None,
+                    earliest_utc: None,
+                    earliest_order: 0,
+                });
+                match (ka.spawn_index, kb.spawn_index) {
+                    (Some(ia), Some(ib)) => ia.cmp(&ib),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                }
+                .then_with(|| match (ka.earliest_utc, kb.earliest_utc) {
+                    (Some(ta), Some(tb)) => ta.cmp(&tb),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                })
+                // `visible_rows` is ordered newest-first, so larger `earliest_order` means an older first call.
+                .then_with(|| kb.earliest_order.cmp(&ka.earliest_order))
+                .then_with(|| a.cmp(b))
+            });
         }
 
         let mut root_ids: Vec<String> = buckets
@@ -2645,20 +3749,80 @@ impl WaldoGuiView {
             })
             .map(|b| b.task_id.clone())
             .collect();
-        root_ids.sort_by_key(|id| {
-            buckets
-                .get(id)
-                .map(|b| b.first_seen_order)
-                .unwrap_or(usize::MAX)
+        root_ids.sort_by(|a, b| {
+            let oa = buckets
+                .get(a)
+                .map(|x| x.first_seen_order)
+                .unwrap_or(usize::MAX);
+            let ob = buckets
+                .get(b)
+                .map(|x| x.first_seen_order)
+                .unwrap_or(usize::MAX);
+            oa.cmp(&ob).then_with(|| a.cmp(b))
         });
+
+        // Iterative depth-first tree plan supporting arbitrary subtask nesting depth with cycle protection
+        let mut rendered_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::with_capacity(buckets.len());
+        let mut render_plan: Vec<(String, usize, bool, bool)> = Vec::with_capacity(buckets.len());
+
+        let mut all_ids_ordered: Vec<String> = buckets.keys().cloned().collect();
+        all_ids_ordered.sort_by(|a, b| {
+            first_seen_map
+                .get(a)
+                .copied()
+                .unwrap_or(usize::MAX)
+                .cmp(&first_seen_map.get(b).copied().unwrap_or(usize::MAX))
+                .then_with(|| a.cmp(b))
+        });
+        let mut seed_queue: Vec<(String, bool)> = root_ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (id.clone(), i == 0))
+            .collect();
+        for fallback_id in all_ids_ordered {
+            seed_queue.push((fallback_id, false));
+        }
+
+        for (seed_id, is_first_root) in seed_queue {
+            if rendered_ids.contains(&seed_id) {
+                continue;
+            }
+            let add_top_divider = !render_plan.is_empty();
+            let mut first_emitted = false;
+            let mut stack: Vec<(String, usize, bool)> = vec![(seed_id, 0usize, is_first_root)];
+            while let Some((cur_id, depth, on_first_spine)) = stack.pop() {
+                if !rendered_ids.insert(cur_id.clone()) {
+                    continue;
+                }
+                let Some(cur_bucket) = buckets.get(&cur_id) else {
+                    continue;
+                };
+                let divider = !first_emitted && add_top_divider;
+                first_emitted = true;
+                let auto_expand = on_first_spine && cur_bucket.child_ids.is_empty();
+                render_plan.push((cur_id, depth, auto_expand, divider));
+                for (child_idx, cid) in cur_bucket.child_ids.iter().enumerate().rev() {
+                    if !rendered_ids.contains(cid) {
+                        stack.push((cid.clone(), depth + 1, on_first_spine && child_idx == 0));
+                    }
+                }
+            }
+        }
+
+        let auto_expanded_default_id: Option<String> = render_plan
+            .iter()
+            .find(|(_, _, auto_exp, _)| *auto_exp)
+            .map(|(id, _, _, _)| id.clone());
 
         let render_bucket_block = |bucket: &TaskBucket,
                                    indent_px: f32,
                                    auto_expand_default: bool,
+                                   auto_def_id: Option<String>,
                                    cx: &mut Context<Self>|
          -> AnyElement {
             let key = bucket.task_id.clone();
-            let is_expanded = if expanded_task_ids.is_empty() {
+            let is_expanded = if !log_task_expand_touched && expanded_task_ids.is_empty() {
                 auto_expand_default
             } else {
                 expanded_task_ids.contains(&key)
@@ -2700,7 +3864,7 @@ impl WaldoGuiView {
                     this.app
                         .lock()
                         .expect("app lock")
-                        .toggle_task_group_expanded(&key_for_click);
+                        .toggle_log_task_group_expanded(&key_for_click, auto_def_id.as_deref());
                     cx.notify();
                 }))
                 .child(
@@ -2796,48 +3960,6 @@ impl WaldoGuiView {
             block.into_any_element()
         };
 
-        // Iterative depth-first tree plan supporting arbitrary subtask nesting depth with cycle protection
-        let mut rendered_ids: std::collections::HashSet<String> =
-            std::collections::HashSet::with_capacity(buckets.len());
-        let mut render_plan: Vec<(String, usize, bool, bool)> = Vec::with_capacity(buckets.len());
-
-        let mut all_ids_ordered: Vec<String> = buckets.keys().cloned().collect();
-        all_ids_ordered.sort_by_key(|id| first_seen_map.get(id).copied().unwrap_or(usize::MAX));
-        let mut seed_queue: Vec<(String, bool)> = root_ids
-            .iter()
-            .enumerate()
-            .map(|(i, id)| (id.clone(), i == 0))
-            .collect();
-        for fallback_id in all_ids_ordered {
-            seed_queue.push((fallback_id, false));
-        }
-
-        for (seed_id, is_first_root) in seed_queue {
-            if rendered_ids.contains(&seed_id) {
-                continue;
-            }
-            let add_top_divider = !render_plan.is_empty();
-            let mut first_emitted = false;
-            let mut stack: Vec<(String, usize, bool)> = vec![(seed_id, 0usize, is_first_root)];
-            while let Some((cur_id, depth, on_first_spine)) = stack.pop() {
-                if !rendered_ids.insert(cur_id.clone()) {
-                    continue;
-                }
-                let Some(cur_bucket) = buckets.get(&cur_id) else {
-                    continue;
-                };
-                let divider = !first_emitted && add_top_divider;
-                first_emitted = true;
-                let auto_expand = on_first_spine && cur_bucket.child_ids.is_empty();
-                render_plan.push((cur_id, depth, auto_expand, divider));
-                for (child_idx, cid) in cur_bucket.child_ids.iter().enumerate().rev() {
-                    if !rendered_ids.contains(cid) {
-                        stack.push((cid.clone(), depth + 1, on_first_spine && child_idx == 0));
-                    }
-                }
-            }
-        }
-
         let mut group_elements: Vec<AnyElement> = Vec::with_capacity(render_plan.len() * 2 + 2);
         for (id, depth, auto_expand, divider) in render_plan {
             let Some(cur_bucket) = buckets.get(&id) else {
@@ -2853,13 +3975,20 @@ impl WaldoGuiView {
                 );
             }
             let indent = (depth.min(4) as f32) * 20.0;
-            group_elements.push(render_bucket_block(cur_bucket, indent, auto_expand, cx));
+            group_elements.push(render_bucket_block(
+                cur_bucket,
+                indent,
+                auto_expand,
+                auto_expanded_default_id.clone(),
+                cx,
+            ));
         }
 
         if !untracked_rows.is_empty() {
             let untrk_key = "__untracked__";
             let is_exp = expanded_task_ids.contains(untrk_key);
             let untrk_chevron = if is_exp { "▾" } else { "▸" };
+            let auto_def_untrk = auto_expanded_default_id.clone();
             let untrk_stats = lang.fmt_task_group_stats(
                 untracked_rows.len(),
                 untracked_rows
@@ -2892,11 +4021,14 @@ impl WaldoGuiView {
                     .flex()
                     .items_center()
                     .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, _, cx| {
                         this.app
                             .lock()
                             .expect("app lock")
-                            .toggle_task_group_expanded("__untracked__");
+                            .toggle_log_task_group_expanded(
+                                "__untracked__",
+                                auto_def_untrk.as_deref(),
+                            );
                         cx.notify();
                     }))
                     .child(
@@ -4331,6 +5463,7 @@ impl WaldoGuiView {
 
     fn render_settings_appearance_pane(
         &mut self,
+        layout: crate::gui::shell::Viewport,
         t: &Theme,
         wide: bool,
         cx: &mut Context<Self>,
@@ -4398,7 +5531,8 @@ impl WaldoGuiView {
             .collect();
 
         let mut theme_grid = div().w_full().flex().flex_col().gap(ui_length(10.0));
-        for pair in filtered_themes.chunks(2) {
+        let cols = layout.theme_columns();
+        for pair in filtered_themes.chunks(cols) {
             let mut row = div().w_full().flex().gap(ui_length(10.0));
             for &cand in pair {
                 let swatch_p = cand.palette();
@@ -4422,7 +5556,7 @@ impl WaldoGuiView {
                     }),
                 ));
             }
-            if pair.len() == 1 {
+            for _ in 0..crate::gui::shell::empty_slots(cols, pair.len()) {
                 row = row.child(div().flex_1().min_w_0());
             }
             theme_grid = theme_grid.child(row);
@@ -5896,6 +7030,7 @@ impl WaldoGuiView {
 
     pub(crate) fn render_active_modal_layer(
         &mut self,
+        layout: crate::gui::shell::Viewport,
         t: &Theme,
         wide: bool,
         scrim_corners: Corners<Pixels>,
@@ -5946,6 +7081,7 @@ impl WaldoGuiView {
             move |progress, interactive, _window, cx| {
                 view_entity.update(cx, |this, cx| {
                     this.dispatch_modal_dialog(
+                        layout,
                         &theme_copy,
                         wide,
                         dialog_to_render,
@@ -5963,6 +7099,7 @@ impl WaldoGuiView {
     #[allow(clippy::too_many_arguments)]
     fn dispatch_modal_dialog(
         &mut self,
+        layout: crate::gui::shell::Viewport,
         t: &Theme,
         wide: bool,
         dialog: ActiveDialog,
@@ -5972,9 +7109,15 @@ impl WaldoGuiView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match dialog {
-            ActiveDialog::Settings => {
-                self.render_settings_modal(t, wide, progress, interactive, scrim_corners, cx)
-            }
+            ActiveDialog::Settings => self.render_settings_modal(
+                layout,
+                t,
+                wide,
+                progress,
+                interactive,
+                scrim_corners,
+                cx,
+            ),
             ActiveDialog::LogDetail => {
                 self.render_log_detail_modal(t, progress, interactive, scrim_corners, cx)
             }
@@ -6035,8 +7178,10 @@ impl WaldoGuiView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_settings_modal(
         &mut self,
+        layout: crate::gui::shell::Viewport,
         t: &Theme,
         wide: bool,
         progress: f32,
@@ -6171,7 +7316,7 @@ impl WaldoGuiView {
         };
 
         let raw_pane = match settings_tab {
-            SettingsTab::Appearance => self.render_settings_appearance_pane(t, wide, cx),
+            SettingsTab::Appearance => self.render_settings_appearance_pane(layout, t, wide, cx),
             SettingsTab::ServerAuth => self.render_settings_server_pane(t, wide, cx),
             SettingsTab::Diagnostics => self.render_settings_diagnostics_pane(t, cx),
             SettingsTab::Updates => self.render_settings_updates_pane(t, cx),
@@ -6192,7 +7337,8 @@ impl WaldoGuiView {
             },
         );
 
-        settings_workbench_modal(
+        let (width, height) = layout.settings_size();
+        super::workbench::settings_workbench_modal_sized(
             t,
             "modal-settings",
             if zh { "软件设置" } else { "Preferences" },
@@ -6210,6 +7356,8 @@ impl WaldoGuiView {
             progress,
             interactive,
             scrim_corners,
+            width,
+            height,
             cx.listener(|this, _, window, cx| {
                 this.app
                     .lock()
@@ -6449,6 +7597,7 @@ impl WaldoGuiView {
             endpoint,
             raw_query,
             local_node_id,
+            dismissed_task_ids,
             workspaces,
             peers,
             remote_hubs,
@@ -6464,6 +7613,7 @@ impl WaldoGuiView {
                 g.mcp_endpoint_url(),
                 g.command_query.trim().to_string(),
                 g.config.cluster.node_id.clone(),
+                g.dismissed_task_ids.clone(),
                 g.config.workspaces.clone(),
                 g.cluster_snapshot.peers.clone(),
                 g.cluster_snapshot.peer_hub_snapshots.clone(),
@@ -6714,7 +7864,11 @@ impl WaldoGuiView {
         }
 
         let mut seen_palette_tids = std::collections::HashSet::new();
-        for tsk in live_tasks.into_iter().take(12) {
+        for tsk in live_tasks
+            .into_iter()
+            .filter(|t| !dismissed_task_ids.contains(&t.task_id))
+            .take(12)
+        {
             seen_palette_tids.insert(tsk.task_id.clone());
             let st_lbl = match tsk.status {
                 TaskStatus::Active => tr.task_status_active,
@@ -6737,7 +7891,12 @@ impl WaldoGuiView {
             if hub.hub_node_id.eq_ignore_ascii_case(&local_node_id) {
                 continue;
             }
-            for dto in hub.tracked_tasks.into_iter().take(8) {
+            for dto in hub
+                .tracked_tasks
+                .into_iter()
+                .filter(|d| !dismissed_task_ids.contains(&d.task_id))
+                .take(8)
+            {
                 if !seen_palette_tids.insert(dto.task_id.clone()) {
                     continue;
                 }
@@ -6841,8 +8000,10 @@ impl WaldoGuiView {
                 WaldoPaletteAction::JumpTask(task_id) => {
                     g.active_tab = NavTab::Tasks;
                     g.task_status_filter = TaskStatusFilter::All;
-                    g.task_search = task_id.clone();
-                    g.expanded_task_ids.insert(task_id);
+                    g.task_node_scope = AuditNodeScope::All;
+                    g.task_search.clear();
+                    g.select_managed_task(&task_id);
+                    g.expanded_task_detail_logs.insert(task_id);
                     sync_needed = true;
                 }
                 WaldoPaletteAction::SearchLogs(query) => {

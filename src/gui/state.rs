@@ -76,6 +76,8 @@ pub struct PersistedUiState {
     pub auto_check_updates: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skipped_update_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dismissed_task_ids: Vec<String>,
 }
 
 impl Default for PersistedUiState {
@@ -91,6 +93,7 @@ impl Default for PersistedUiState {
             close_action: CloseAction::Ask,
             auto_check_updates: true,
             skipped_update_version: None,
+            dismissed_task_ids: Vec::new(),
         }
     }
 }
@@ -109,6 +112,15 @@ impl PersistedUiState {
             let trimmed = v.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
         });
+        let mut seen = std::collections::HashSet::new();
+        self.dismissed_task_ids.retain(|id| {
+            let trimmed = id.trim();
+            !trimmed.is_empty() && seen.insert(trimmed.to_owned())
+        });
+        if self.dismissed_task_ids.len() > 1024 {
+            let drop_cnt = self.dismissed_task_ids.len() - 1024;
+            self.dismissed_task_ids.drain(0..drop_cnt);
+        }
         self
     }
 
